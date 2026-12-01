@@ -132,6 +132,10 @@ type overriddenTool struct {
 
 func (o *overriddenTool) Description() string         { return o.desc }
 func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
+func (o *overriddenTool) IsHiddenAlias() bool {
+	h, ok := o.CoreTool.(hiddenAliasMarker)
+	return ok && h.IsHiddenAlias()
+}
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)
@@ -207,12 +211,15 @@ func isEmptyJSON(raw json.RawMessage) bool {
 // permission all delegate to the wrapped tool, so an alias is behaviourally
 // identical — it only repairs exact-match dispatch lookup (norma's execOne does
 // reg.Get(use.Name), no case folding). See issue #19.
+type hiddenAliasMarker interface{ IsHiddenAlias() bool }
+
 type aliasTool struct {
 	actool.CoreTool
 	name string
 }
 
-func (a *aliasTool) Name() string { return a.name }
+func (a *aliasTool) Name() string        { return a.name }
+func (a *aliasTool) IsHiddenAlias() bool { return true }
 
 // toolAliasNames returns the lowercase / snake_case / UPPER spellings a CamelCase
 // tool name is commonly confused with, dropping the original and duplicates. A
@@ -261,9 +268,9 @@ func camelToSnake(s string) string {
 
 // addToolAliases registers drift-tolerant aliases for every CamelCase tool. Each
 // alias is added to the returned tool list (so exact-match dispatch finds it) and
-// its name is appended to deferred (so the schema is withheld and the model keeps
-// seeing only the official CamelCase names — no duplicate exposure, no token
-// waste). Names already taken by a real tool are skipped, so nothing is shadowed.
+// its name is returned in hiddenAliases (so the schema is withheld without
+// polluting DeferredTools or extra-tool search). Names already taken by a real
+// tool or deferred tool are skipped, so nothing is shadowed.
 func addToolAliases(tools []actool.CoreTool, deferred []string) ([]actool.CoreTool, []string, map[string]string) {
 	taken := map[string]bool{}
 	for _, t := range tools {
@@ -273,7 +280,7 @@ func addToolAliases(tools []actool.CoreTool, deferred []string) ([]actool.CoreTo
 		taken[n] = true
 	}
 	out := tools
-	extra := deferred
+	var hidden []string
 	aliases := make(map[string]string)
 	for _, t := range tools {
 		for _, alias := range toolAliasNames(t.Name()) {
@@ -282,9 +289,9 @@ func addToolAliases(tools []actool.CoreTool, deferred []string) ([]actool.CoreTo
 			}
 			taken[alias] = true
 			out = append(out, &aliasTool{CoreTool: t, name: alias})
-			extra = append(extra, alias)
+			hidden = append(hidden, alias)
 			aliases[alias] = t.Name()
 		}
 	}
-	return out, extra, aliases
+	return out, hidden, aliases
 }

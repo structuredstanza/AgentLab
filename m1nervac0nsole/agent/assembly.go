@@ -18,7 +18,8 @@ import (
 type DeferredInfo struct {
 	FindingGuidance string            // derived from the final permitted tools, including DB overrides
 	ToolAliases     map[string]string // immutable registered alias -> policy identity
-	Deferred        []string          // all MCP tool names (schema withheld)
+	Deferred        []string          // discoverable deferred tool names (schema withheld)
+	HiddenTools     []string          // hidden compatibility alias names (not exposed in Deferred or search)
 	GlobalNames     []string          // MCP names to list in the system-prompt block
 	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
 	UnlockSkill     func(skillName string)
@@ -63,10 +64,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	// Register lowercase/snake_case aliases for the CamelCase built-ins (Bash →
-	// bash, WebFetch → web_fetch) and defer them, so a model that drifts to the
-	// model-conventional spelling still hits the handler while the model keeps
-	// seeing only the official names. See issue #19.
-	out, def.Deferred, def.ToolAliases = addToolAliases(out, def.Deferred)
+	// bash, WebFetch → web_fetch) as hidden aliases, so a model that drifts to
+	// model-conventional spellings still hits the handler without polluting
+	// DeferredTools or SearchExtraTools discovery. See issue #19.
+	out, def.HiddenTools, def.ToolAliases = addToolAliases(out, def.Deferred)
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
@@ -81,6 +82,11 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
 
 type guardedTool struct{ actool.CoreTool }
+
+func (g *guardedTool) IsHiddenAlias() bool {
+	h, ok := g.CoreTool.(hiddenAliasMarker)
+	return ok && h.IsHiddenAlias()
+}
 
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {

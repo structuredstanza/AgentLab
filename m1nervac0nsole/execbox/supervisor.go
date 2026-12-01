@@ -1101,8 +1101,11 @@ func (s *session) teardownResources() {
 func (s *session) chownWorkspace() error {
 	uid, gid := s.cfg.SessionUID, s.cfg.SessionGID
 	for _, root := range s.spec.Writable {
-		err := filepath.Walk(root, func(path string, _ os.FileInfo, err error) error {
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
+				return nil
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Uid == uint32(uid) && st.Gid == uint32(gid) {
 				return nil
 			}
 			_ = os.Lchown(path, uid, gid)

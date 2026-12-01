@@ -620,3 +620,56 @@ func TestInsertAssetsPortsCarryModelProvenance(t *testing.T) {
 		t.Fatalf("insert_assets must record its ports as model assertions: %v", ports)
 	}
 }
+
+type stubRecordedAuthorizer struct {
+	allowIP net.IP
+}
+
+func (s stubRecordedAuthorizer) Authorize(context.Context, netpolicy.Session, netpolicy.Destination) netpolicy.Decision {
+	return netpolicy.Decision{Allow: false, Reason: "denied"}
+}
+
+func (s stubRecordedAuthorizer) AuthorizeRecorded(_ context.Context, _ netpolicy.Session, d netpolicy.Destination, addrs []net.IP) netpolicy.Decision {
+	for _, ip := range addrs {
+		if ip.Equal(s.allowIP) && d.Port == 443 {
+			return netpolicy.Decision{Allow: true}
+		}
+	}
+	return netpolicy.Decision{Allow: false, Reason: "denied"}
+}
+
+func TestResolveDialHostDoesNotAliasRecorded(t *testing.T) {
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(7)
+
+	ip1 := net.ParseIP("198.51.100.1")
+	ip2 := net.ParseIP("198.51.100.2")
+	recorded := []net.IP{ip1, ip2}
+
+	res, dec, err := ts.resolveDialHost(context.Background(), stubRecordedAuthorizer{allowIP: ip2}, "example.internal", 443, recorded)
+	if err != nil || !dec.Allow {
+		t.Fatalf("resolveDialHost = (%+v, %+v, %v), want Allow", res, dec, err)
+	}
+	if len(res.addrs) != 1 || !res.addrs[0].Equal(ip2) {
+		t.Fatalf("resolved.addrs = %v, want [%v]", res.addrs, ip2)
+	}
+	// recorded[0] must remain ip1 (not overwritten by ip2 via recorded[:0]).
+	if !recorded[0].Equal(ip1) || !recorded[1].Equal(ip2) {
+		t.Fatalf("recorded mutated in place: got %v, want [%v %v]", recorded, ip1, ip2)
+	}
+}
+
+func TestUnmarshalArgs(t *testing.T) {
+	var a struct {
+		Q string `json:"q"`
+	}
+	if err := unmarshalArgs(nil, &a); err != nil {
+		t.Fatalf("empty input failed: %v", err)
+	}
+	if err := unmarshalArgs([]byte("   "), &a); err != nil {
+		t.Fatalf("whitespace input failed: %v", err)
+	}
+	if err := unmarshalArgs([]byte(`{"q":`), &a); err == nil {
+		t.Fatal("expected error for malformed JSON")
+	}
+}

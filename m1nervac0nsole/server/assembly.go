@@ -531,6 +531,19 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				}
 			}
 		}
+		hasListTools := false
+		hasDescribeTool := false
+		for _, t := range out {
+			switch t.Name() {
+			case "list_tools":
+				hasListTools = true
+			case "describe_tool":
+				hasDescribeTool = true
+			}
+		}
+		if hasListTools && !hasDescribeTool {
+			out = append(out, describeManifestTool())
+		}
 		return out
 	}
 }

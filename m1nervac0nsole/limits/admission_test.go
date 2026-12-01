@@ -7,10 +7,20 @@ import (
 // The three spellings of one host must share one bucket, or a tool that varies
 // case or appends a trailing dot multiplies the operator's stated ceiling.
 func TestNormalizeCollapsesHostSpellings(t *testing.T) {
-	for _, in := range []string{"EXAMPLE.com", "example.com.", "example.com", "http://example.com/x", "example.com:8080"} {
+	for _, in := range []string{"EXAMPLE.com", "example.com.", "example.com", "http://example.com/x", "example.com:8080", "http://user:pass@example.com:8080/x"} {
 		if got := normalize(in); got != "example.com" {
 			t.Errorf("normalize(%q) = %q, want example.com", in, got)
 		}
+	}
+}
+
+// Distinct CIDR ranges must keep distinct buckets.
+func TestNormalizePreservesDistinctCIDRs(t *testing.T) {
+	if got := normalize("10.0.0.0/24"); got != "10.0.0.0/24" {
+		t.Fatalf("normalize(10.0.0.0/24) = %q", got)
+	}
+	if normalize("10.0.0.0/24") == normalize("10.0.0.0/16") {
+		t.Fatal("distinct CIDRs collapsed to one bucket")
 	}
 }
 

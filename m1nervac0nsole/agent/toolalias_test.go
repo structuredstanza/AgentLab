@@ -93,14 +93,19 @@ func TestAugmentToolsRegistersAliases(t *testing.T) {
 			t.Errorf("assembled worker missing %q", want)
 		}
 	}
-	deferredSet := map[string]bool{}
+	hiddenSet := map[string]bool{}
+	for _, n := range def.HiddenTools {
+		hiddenSet[n] = true
+	}
+	if !hiddenSet["bash"] || !hiddenSet["read"] || !hiddenSet["ls"] {
+		t.Errorf("aliases not hidden (would duplicate schemas): %v", def.HiddenTools)
+	}
+	if hiddenSet["Bash"] {
+		t.Error("official Bash name must NOT be hidden")
+	}
 	for _, n := range def.Deferred {
-		deferredSet[n] = true
-	}
-	if !deferredSet["bash"] || !deferredSet["read"] || !deferredSet["ls"] {
-		t.Errorf("aliases not deferred (would duplicate schemas): %v", def.Deferred)
-	}
-	if deferredSet["Bash"] {
-		t.Error("official Bash name must NOT be deferred")
+		if n == "bash" || n == "read" || n == "ls" {
+			t.Errorf("alias %q leaked into def.Deferred: %v", n, def.Deferred)
+		}
 	}
 }

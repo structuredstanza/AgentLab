@@ -108,3 +108,61 @@ func TestSandboxBlindNote(t *testing.T) {
 		}
 	}
 }
+
+func TestListToolsFiltersByCategoryAcceptsAndDescribeTool(t *testing.T) {
+	byCategory := listToolsText(t, `{"category":"web"}`)
+	if !strings.Contains(byCategory, "- ffuf") {
+		t.Fatalf("category=web missing ffuf:\n%s", byCategory)
+	}
+	if strings.Contains(byCategory, "- nmap") {
+		t.Fatalf("category=web unexpectedly included scan tool nmap:\n%s", byCategory)
+	}
+	if strings.Contains(byCategory, "    params:") {
+		t.Fatalf("list_tools catalog should omit inline params dump:\n%s", byCategory)
+	}
+
+	byAccepts := listToolsText(t, `{"accepts":"cidr"}`)
+	if !strings.Contains(byAccepts, "- nmap") {
+		t.Fatalf("accepts=cidr missing nmap:\n%s", byAccepts)
+	}
+
+	viaListTool := listToolsText(t, `{"tool":"nmap"}`)
+	res, err := describeManifestTool().Call(context.Background(), json.RawMessage(`{"tool":"nmap"}`), nil)
+	if err != nil {
+		t.Fatalf("describe_tool: %v", err)
+	}
+	descText := res.Flatten()
+	if viaListTool != descText {
+		t.Fatalf("list_tools(tool=nmap) != describe_tool(tool=nmap)")
+	}
+	if !strings.Contains(descText, "Params:") || !strings.Contains(descText, "nmap (") {
+		t.Fatalf("describe_tool missing param section:\n%s", descText)
+	}
+
+	badRes, err := (&Server{}).toolDescribeManifest().Call(context.Background(), json.RawMessage(`{"tool":"no-such-tool"}`), nil)
+	if err != nil {
+		t.Fatalf("describe_tool unknown unexpected err: %v", err)
+	}
+	if !badRes.IsError || !strings.Contains(badRes.Flatten(), "unknown tool") {
+		t.Fatalf("expected unknown tool error, got: %+v", badRes)
+	}
+}
+
+func TestCappedBufferBoundsMemory(t *testing.T) {
+	cb := &cappedBuffer{max: 10}
+	if _, err := cb.Write([]byte("123456")); err != nil {
+		t.Fatal(err)
+	}
+	if cb.truncated {
+		t.Fatal("truncated should be false before cap")
+	}
+	if _, err := cb.Write([]byte("7890abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	if !cb.truncated {
+		t.Fatal("truncated should be true after exceeding cap")
+	}
+	if got := cb.buf.String(); got != "1234567890" {
+		t.Fatalf("buf = %q, want 1234567890", got)
+	}
+}

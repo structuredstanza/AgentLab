@@ -114,6 +114,21 @@ func (c *socketClient) SetDirectLane(ctx context.Context, s netpolicy.Session, l
 	return fmt.Errorf("execbox: set lane: unexpected frame %q", f.Type)
 }
 
+// MaxRunOnceMemoryBytes caps how much stdout/stderr RunOnce buffers in memory.
+// Disk artifacts still capture the full stream.
+const MaxRunOnceMemoryBytes = 32 << 20
+
+func appendCapped(dst, src []byte, limit int) ([]byte, bool) {
+	if len(dst) >= limit {
+		return dst, len(src) > 0
+	}
+	avail := limit - len(dst)
+	if len(src) <= avail {
+		return append(dst, src...), false
+	}
+	return append(dst, src[:avail]...), true
+}
+
 // RunOnce starts a process, waits for it and returns its combined output.
 //
 // A one-shot run has no caller writing stdin, so a non-TTY program is told its
@@ -143,12 +158,14 @@ func (c *socketClient) RunOnce(ctx context.Context, s netpolicy.Session, spec Sp
 		return Result{}, fmt.Errorf("execbox: start: %w", err)
 	}
 	var out, stdout, stderr []byte
+	var truncated bool
 	var art *artifact
 	res := Result{ExitCode: -1}
 	finish := func(code int, exited bool, accepted *int64, outcome string, runErr error) (Result, error) {
 		res.ExitCode = code
 		res.Output, res.Stdout, res.Stderr = out, stdout, stderr
 		res.Exited, res.StdinEOF, res.StdinAccepted = exited, eof, accepted
+		res.Truncated = truncated
 		if art != nil {
 			var exit *int
 			if exited {
@@ -157,6 +174,7 @@ func (c *socketClient) RunOnce(ctx context.Context, s netpolicy.Session, spec Sp
 			res.Artifact = art.Finish(artifactFinish{
 				ExitCode: exit, Outcome: outcome, Err: errText(runErr),
 				StdinAccepted: accepted, Complete: exited,
+				TimedOut: outcome == OutcomeTimeout, Truncated: truncated,
 			})
 		}
 		return res, runErr
@@ -183,17 +201,23 @@ func (c *socketClient) RunOnce(ctx context.Context, s netpolicy.Session, spec Sp
 				art.SetEOF()
 			}
 		case frameStdout:
-			out = append(out, f.Data...)
+			var cut bool
+			out, cut = appendCapped(out, f.Data, MaxRunOnceMemoryBytes)
+			truncated = truncated || cut
 			if split {
-				stdout = append(stdout, f.Data...)
+				stdout, cut = appendCapped(stdout, f.Data, MaxRunOnceMemoryBytes)
+				truncated = truncated || cut
 			}
 			if art != nil {
 				_, _ = art.Stdout().Write(f.Data)
 			}
 		case frameStderr:
-			out = append(out, f.Data...)
+			var cut bool
+			out, cut = appendCapped(out, f.Data, MaxRunOnceMemoryBytes)
+			truncated = truncated || cut
 			if split {
-				stderr = append(stderr, f.Data...)
+				stderr, cut = appendCapped(stderr, f.Data, MaxRunOnceMemoryBytes)
+				truncated = truncated || cut
 			}
 			if art != nil {
 				if aw := art.Stderr(); aw != nil {
@@ -228,6 +252,7 @@ func (c *socketClient) run(ctx context.Context, s netpolicy.Session, spec Spec, 
 	if err != nil {
 		return nil, err
 	}
+	stopStart := context.AfterFunc(ctx, func() { _ = w.c.Close() })
 	req := request{Op: opStart, Session: sessionToWire(s), Spec: &spec}
 	if len(files) > 0 {
 		err = w.writeWithFDs(req, files)
@@ -235,22 +260,30 @@ func (c *socketClient) run(ctx context.Context, s netpolicy.Session, spec Spec, 
 		err = w.write(req)
 	}
 	if err != nil {
+		stopStart()
 		w.c.Close()
 		return nil, fmt.Errorf("execbox: start: %w", err)
 	}
 	var f frame
 	if err := w.read(&f); err != nil {
+		stopStart()
 		w.c.Close()
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("execbox: start: %w", err)
 	}
 	if f.Type == frameError {
+		stopStart()
 		w.c.Close()
 		return nil, frameErr(f)
 	}
 	if f.Type != frameReady {
+		stopStart()
 		w.c.Close()
 		return nil, fmt.Errorf("execbox: start: unexpected frame %q", f.Type)
 	}
+	stopStart()
 	p := &process{w: w, merged: spec.MergeStderr, tty: spec.TTY, ctx: ctx, done: make(chan struct{})}
 	p.outR, p.outW = io.Pipe()
 	if !spec.MergeStderr {
@@ -352,9 +385,11 @@ func (p *process) finish(code int, err error) {
 		if err == nil {
 			exit = &code
 		}
+		outcome := p.outcome(err)
 		p.art.Finish(artifactFinish{
-			ExitCode: exit, Outcome: p.outcome(err), Err: errText(err),
+			ExitCode: exit, Outcome: outcome, Err: errText(err),
 			StdinAccepted: p.stdinAccepted, Complete: err == nil,
+			TimedOut: outcome == OutcomeTimeout,
 		})
 	}
 	_ = p.outW.Close()

@@ -448,3 +448,33 @@ func TestInsertAssetsRejectsHostnameIPPerItem(t *testing.T) {
 		t.Fatalf("rejected hostname still stored in assets.ip (%d rows)", stored)
 	}
 }
+
+func TestInsertAssetsEndpointIPFallback(t *testing.T) {
+	d := testDB(t)
+	defer d.Close()
+
+	ts := NewToolSet(nil, "")
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	defer d.Exec(`DELETE FROM assets WHERE url='https://endpoint-ip-fallback.test/api/v1' OR ip='198.51.100.44' OR domain='endpoint-ip-fallback.test'`)
+
+	out := callInsertAssets(t, ts, map[string]any{
+		"assets": []any{
+			map[string]any{
+				"type":   "endpoint",
+				"url":    "https://endpoint-ip-fallback.test/api/v1",
+				"method": "GET",
+				"ip":     "198.51.100.44",
+			},
+		},
+	})
+	if errs, _ := out["errors"].([]any); len(errs) > 0 {
+		t.Fatalf("unexpected errors: %v", errs)
+	}
+	var storedIP string
+	if err := d.QueryRow(`SELECT ip FROM assets WHERE type='endpoint' AND url='https://endpoint-ip-fallback.test/api/v1'`).Scan(&storedIP); err != nil {
+		t.Fatal(err)
+	}
+	if storedIP != "198.51.100.44" {
+		t.Fatalf("endpoint ip = %q, want 198.51.100.44", storedIP)
+	}
+}

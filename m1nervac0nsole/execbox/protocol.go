@@ -134,6 +134,7 @@ func (w *wireConn) readFirst(v any) ([]int, error) {
 			if err == io.EOF {
 				break
 			}
+			closeFDs(fds)
 			return nil, err
 		}
 		if err := json.Unmarshal(bytes.TrimSpace(whole.Bytes()), v); err != nil {

@@ -103,7 +103,7 @@ func (t *ToolSet) resolveDialHost(ctx context.Context, az netpolicy.Authorizer, 
 	}
 	if ra, ok := az.(recordedAuthorizer); ok && t.taskID > 0 {
 		var allowed netpolicy.Decision
-		addrs := recorded[:0]
+		addrs := make([]net.IP, 0, len(recorded))
 		sess := dialSession(t.taskID)
 		for i, ip := range recorded {
 			if dec := ra.AuthorizeRecorded(ctx, sess, d, recorded[i:i+1]); dec.Allow {
@@ -521,8 +521,13 @@ func str(desc string) map[string]any { return map[string]any{"type": "string", "
 func intp(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
-func idp(desc string) map[string]any {
-	return map[string]any{"type": "integer", "description": desc}
+
+func unmarshalArgs(in json.RawMessage, dst any) error {
+	trimmed := strings.TrimSpace(string(in))
+	if trimmed == "" {
+		return json.Unmarshal([]byte("{}"), dst)
+	}
+	return json.Unmarshal([]byte(trimmed), dst)
 }
 
 func readTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
@@ -791,30 +796,28 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// drop the coverage metrics such as denominator/tested/pct/by_type/note, to avoid cluttering the context and to avoid inducing
 	// add_task_scope/list_untested_assets are hidden.
 	if t.as != nil && t.ts != nil && t.taskID > 0 {
-		{
-			m := map[string]any{}
-			if !t.coverageDisabled {
-				if cov, err := t.as.TaskCoverageWithSources(t.taskID); err == nil {
-					m["denominator"] = cov.Denominator
-					m["tested"] = cov.Tested
-					m["by_type"] = cov.ByType
-					m["note"] = "coverage: asset test coverage (across interfaces and other related assets), a rough estimate for reference only. Includes the scope and fact anchors of this task and directly linked tasks; linked scope is read-only. Container-type assets and large enumerations make it read low, so do not conclude testing is complete from it. Use add_task_scope to add to this task's scope, and list_untested_assets to see untested assets [usually do not call list_untested_assets; just proceed with the task];"
-					if cov.Denominator == 0 {
-						m["pct"] = nil
-						m["status"] = "scope not anchored"
-					} else {
-						m["pct"] = cov.Pct
-					}
+		m := map[string]any{}
+		if !t.coverageDisabled {
+			if cov, err := t.as.TaskCoverageWithSources(t.taskID); err == nil {
+				m["denominator"] = cov.Denominator
+				m["tested"] = cov.Tested
+				m["by_type"] = cov.ByType
+				m["note"] = "coverage: asset test coverage (across interfaces and other related assets), a rough estimate for reference only. Includes the scope and fact anchors of this task and directly linked tasks; linked scope is read-only. Container-type assets and large enumerations make it read low, so do not conclude testing is complete from it. Use add_task_scope to add to this task's scope, and list_untested_assets to see untested assets [usually do not call list_untested_assets; just proceed with the task];"
+				if cov.Denominator == 0 {
+					m["pct"] = nil
+					m["status"] = "scope not anchored"
+				} else {
+					m["pct"] = cov.Pct
 				}
 			}
-			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
-				// Only provide the total host count; do not flatten the host list into graph_overview (in large-scope tasks it is a large set of strings
-				// Large strings that are repeated everywhere carry limited value for planning decisions); for specific hosts, query with list_assets as needed.
-				m["host_count"] = len(hosts)
-			}
-			if len(m) > 0 {
-				out["coverage"] = m
-			}
+		}
+		if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
+			// Only provide the total host count; do not flatten the host list into graph_overview (in large-scope tasks it is a large set of strings
+			// Large strings that are repeated everywhere carry limited value for planning decisions); for specific hosts, query with list_assets as needed.
+			m["host_count"] = len(hosts)
+		}
+		if len(m) > 0 {
+			out["coverage"] = m
 		}
 	}
 	// target_liveness: hosts a direct probe could not reach. It exists so a
@@ -1223,7 +1226,7 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "List the [confirmed vulnerabilities] of this task and directly linked tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+status). Entries from linked tasks carry source_task_id/inherited=true and are read-only. This contains only vulnerabilities; for ordinary exploration facts use list_facts, for details use node_detail(id).",
+	return t.readExpTool("list_findings", "List confirmed findings for this task and directly linked tasks; use node_detail(id) for full evidence.",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -1261,7 +1264,7 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 const factsPageSize = 20
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return t.readExpTool("list_facts", "Paginated list of the [exploration facts/conclusions] of this task and directly linked tasks, newest first (compact: id+summary+state; long summaries are truncated, use node_detail(id) for the full text). All parameters are optional: limit (default 20, max 100), before (cursor: pass the next_before returned by the previous page to get an older page; omit or 0 = newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}: total is the count after filtering; when has_more=true, use next_before to fetch the next page. Entries from linked tasks carry source_task_id/inherited=true and are read-only. For vulnerabilities see list_findings.",
+	return t.readExpTool("list_facts", "List paginated exploration facts (newest first, cursor via next_before, keyword filter q); use node_detail(id) for full text.",
 		obj(map[string]any{
 			"limit":  intp("Number of results to return, default 20, max 100"),
 			"before": intp("Pagination cursor: only return older facts with an id less than this value; omit or 0 = newest page"),
@@ -1273,7 +1276,9 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 				Before int64  `json:"before"`
 				Q      string `json:"q"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			limit := a.Limit
 			if limit <= 0 {
 				limit = factsPageSize
@@ -1298,13 +1303,15 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 }
 
 func (t *ToolSet) nodeDetail() actool.CoreTool {
-	return t.readExpTool("node_detail", "Get the full content of an exploration-graph node by id from this task or directly linked tasks. Inherited nodes carry source_task_id/inherited=true and are read-only. Only accepts exploration-node ids returned by list_facts/list_findings/graph_overview; for assets use list_assets/asset_neighbors.",
-		obj(map[string]any{"id": idp("exploration graph node id (not an asset id)")}, "id"),
+	return t.readExpTool("node_detail", "Get the full payload of an exploration-graph node by id from this task or a directly linked task.",
+		obj(map[string]any{"id": intp("exploration graph node id (not an asset id)")}, "id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				ID json.RawMessage `json:"id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			id := pid(a.ID)
 			if id <= 0 {
 				return actool.Errorf("id is required"), nil
@@ -1397,8 +1404,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
-	return t.writeExpTool("add_intent", "Generate an [exploration direction], write it to the frontier, and link it into the exploration chain. An intent is an open exploration direction, not a fixed type: describe in one sentence via summary what to explore, verify, or exploit.\n"+
-		"★Prefer batching: submit the several new directions from one round together in the intents array (saves round trips compared with one call each). Returns an ids array of the same length and order as intents (failed items have id=0; see errors for details). For a single item, omit intents and give summary at the top level.",
+	return t.writeExpTool("add_intent", "Create one or more queued exploration intents on the frontier, anchored to asset_ids and parent fact/finding ids.",
 		obj(map[string]any{
 			"intents":    map[string]any{"type": "array", "description": "[Preferred] Array of new exploration directions, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority). Returns ids of the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"summary":    str("[Single] One-sentence description of this exploration direction: what to do and why. A clearly stated direction is enough; it does not depend on asset ids."),
@@ -1411,7 +1417,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				Intents    []intentItem `json:"intents"`
 				intentItem              // Single-item mode: top-level summary/asset_ids/parent_ids/priority
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			batch := len(a.Intents) > 0
 			items := a.Intents
 			if !batch {
@@ -1534,10 +1542,10 @@ func (t *ToolSet) allGoalsMet(goalID int64) (int, bool) {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call this when you judge that a finding or fact proves a goal has been achieved: link the evidence node to the goal node and mark the goal met.",
+	return t.writeExpTool("prove_goal", "Link a finding or fact node as proof of a goal node and mark the goal met.",
 		obj(map[string]any{
-			"goal_id":     idp("goal node id"),
-			"evidence_id": idp("id of the finding/fact node that proves it"),
+			"goal_id":     intp("goal node id"),
+			"evidence_id": intp("id of the finding/fact node that proves it"),
 			"reason":      str("Why this evidence satisfies the goal"),
 		}, "goal_id", "evidence_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1546,7 +1554,9 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				EvidenceID json.RawMessage `json:"evidence_id"`
 				Reason     string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			goal, ev := pid(a.GoalID), pid(a.EvidenceID)
 			if goal == 0 || ev == 0 {
 				return actool.Errorf("goal_id and evidence_id are required"), nil
@@ -1596,11 +1606,13 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[Immediately end the entire task]: call this only when you have confirmed that [all goals of the task are truly achieved and the whole task is complete] (note: this means the task as a [whole]; achieving just one goal, one flag, or one vulnerability does [not count], and in that case use prove_goal to mark that goal instead). ⚠️It is not for [ending the current planning round]: if there are no new intents to dispatch this round, or you are waiting on worker output, just [end this round directly without calling this tool] (zero intents is completely normal). For normal completion, prefer prove_goal to prove goals one by one; goal_met is only a way to bypass per-goal proof and close out the whole task directly.",
+	return writeTool("goal_met", "Close out the entire task when all task goals are confirmed achieved (never use just to end one round; prefer prove_goal per goal).",
 		obj(map[string]any{"reason": str("Reason for achievement (must be evidence that the goal was truly achieved, not a reason such as 'no new directions this round' that merely ends the round)")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			if paused := t.pausedIntentIDs(); len(paused) > 0 {
 				return actool.Errorf(fmt.Sprintf("cannot complete the task: intent(s) %v are still paused. Resume them, or call kill_work on each with a reason, first.", paused)), nil
 			}
@@ -1613,11 +1625,11 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 // --- worker write tools ---
 
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "Record a confirmed vulnerability; provide verifiable evidence such as command output and logs in evidence, and attach browser_screenshot paths in screenshot_paths so the UI renders them. Pass the current intent_id in task context. No evidence kind is mandatory. For an HTTP finding whose request is repeatable and non-destructive, RECOMMENDED: replay it through the recorder (curl via the proxy env) and cite that exchange in traffic_ids. For non-HTTP or destructive findings, cite artifacts (exec artifact ids from your tool results) and flows (host/port/proto; the window defaults to this intent's run time), which pin the matching packets from the capture. The returned finding_id is the independent vulnerability record ID; finding_node_id is the exploration node ID (the first line keeps this node number).", obj(map[string]any{
+	return writeTool("report_finding", "Record a confirmed vulnerability with verifiable evidence and optional traffic_ids, artifacts, flows, or screenshot_paths.", obj(map[string]any{
 		"vulnclass": str("Vulnerability class"), "name": str("Vulnerability name"), "severity": str("critical|high|medium|low"), "summary": str("Finding summary"),
-		"intent_id": idp("Intent id of the current task"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Affected asset ids"},
+		"intent_id": intp("Intent id of the current task"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Affected asset ids"},
 		"evidence":         str("Evidence/PoC text"),
-		"evidence_hint_id": idp("Optional: id of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried over automatically. Cannot reference inherited hints or hints belonging to other vulnerabilities"),
+		"evidence_hint_id": intp("Optional: id of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried over automatically. Cannot reference inherited hints or hints belonging to other vulnerabilities"),
 		"screenshot_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional. Paths returned by browser_screenshot (tasks/<taskId>/screenshots/<name>.png), recorded as renderable evidence. Each must exist as a file of at most 10 MB; at most 10 paths. A bad path refuses the whole report."},
 		"traffic_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional shorthand for traffic_refs: real exchange IDs from traffic_search, bound as proof."},
 		"artifacts":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional. Exec artifact ids (exec-artifacts/<id>) from the [exec artifact: ...] line of your tool results, anchored by the hash of their manifest. At most 10."},
@@ -1821,17 +1833,11 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
-	return t.writeExpTool("record_fact", "Record exploration facts/conclusions in the exploration graph and link them to the intent that produced them (intent_id). Use this to record exploration results—including positive conclusions such as fingerprints/enumeration and negative conclusions such as 'port is closed', 'parameter is not injectable', or 'no login entry point was found'.\n"+
-		"⚠️Combine multiple observations from one exploration into a single fact rather than splitting them. When possible, represent them together in one fact: summary = a one-sentence conclusion; detail = related details (which may include multiple items). Example: a fingerprinting intent should produce one fact {summary:'Identified the technology stack and response characteristics of site X', detail:'nginx 1.25 / Vue3 / 200 / title=.. / body_len=..'}, rather than separate facts for the status code, fingerprint, and title. An intent usually produces one fact; splitting too finely makes the graph grow without limit.\n"+
-		"★Use the facts array to write multiple distinct conclusions in one call (each may omit intent_id and use the top-level intent_id by default). The returned ids array has the same length and order as facts.\n"+
-		"⚠️Only record conclusions you actually saw in tool output; do not guess. evidence and confidence help prevent inaccurate conclusions from polluting the graph:\n"+
-		"  · evidence = one key line supporting this conclusion (the command plus the one or two most convincing output lines). Keep it concise—the details belong in detail; do not paste large output blocks here.\n"+
-		"  · confidence = observed (directly visible in the output) | inferred (deduced from evidence).\n"+
-		"  · **For negative conclusions** (not injectable / port closed / no entry point found, etc.), record only an observation plus a tentative interpretation: state what you actually saw; the planner decides whether to abandon the direction based on the full picture. Always provide evidence. Mark as inferred if testing was incomplete or evidence is weak (including a single probe or an uncertain impression); use observed only when testing was exhaustive and the result was directly seen.",
+	return t.writeExpTool("record_fact", "Record one or more exploration facts (positive or negative observations) anchored to intent_id with observed|inferred confidence.",
 		obj(map[string]any{
 			"facts":      map[string]any{"type": "array", "description": "[Use when there are multiple distinct conclusions] Array of facts. Each element has the same fields as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids); if intent_id is omitted, the top-level intent_id is used. Returned ids match this array in length and order.", "items": map[string]any{"type": "object"}},
 			"summary":    str("A one-sentence summary of the exploration conclusion (an overview of detail)"),
-			"intent_id":  idp("ID of the intent that produced this fact (the intent assigned to you; the default for each item in a batch)"),
+			"intent_id":  intp("ID of the intent that produced this fact (the intent assigned to you; the default for each item in a batch)"),
 			"detail":     str("Details related to this fact: include the multiple observations from this exploration here"),
 			"evidence":   str("One key line of evidence: the command plus the one or two output lines that best support the conclusion. Keep it concise; do not paste large output blocks (put details in detail)."),
 			"confidence": str("observed (directly visible in the output) | inferred (deduced from evidence). Label negative conclusions honestly."),
@@ -1842,7 +1848,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				Facts    []factItem `json:"facts"`
 				factItem            // Single-item mode + batch default intent_id
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {
@@ -1970,9 +1978,7 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 // A tool for supplementing targets at agent runtime — the same managed tool, whose description/schema can be edited on the web side and bound per agent.
 func (t *ToolSet) setGoals() actool.CoreTool {
 	return writeTool("set_goals",
-		"Adds exploration goals (goal) to [this task]. A goal is a final deliverable/verifiable result, not an attack step or reconnaissance action.\n"+
-			"★Prefer batching: put multiple goals in the goals array and submit them in one call; returns ids of the same length and order (failed items have id=0; see errors for details). For a single goal, omit goals and give text at the top level.\n"+
-			"vulnclass is optional: the matching vulnerability class (e.g. SQLi/IDOR); leave empty for business-logic goals. Whether a goal is achieved is determined by the system and marked met; this tool only adds goals.",
+		"Add one or more verifiable exploration goals (optionally tagged with vulnclass) to the current task.",
 		obj(map[string]any{
 			"goals":     map[string]any{"type": "array", "description": "[Preferred] Array of goals to add, processed in order. Each element: text (required, one independent, verifiable final goal) + vulnclass (optional). Returns ids of the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"text":      str("[single] One independent, verifiable final goal"),
@@ -1986,7 +1992,9 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 				Goals    []goalItem `json:"goals"`
 				goalItem            // Single-item mode: top-level text/vulnclass
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			batch := len(a.Goals) > 0
 			items := a.Goals
 			if !batch {
@@ -2062,10 +2070,7 @@ func (t *ToolSet) addOneConstraint(it constraintItem) (int64, error) {
 // Edit descriptions/schema and bind per agent. Constraints are injected into the planner/worker system prompts to bound the exploration scope.
 func (t *ToolSet) setConstraints() actool.CoreTool {
 	return writeTool("set_constraints",
-		"Adds operation constraints to [this task] to define the exploration boundary: type=allow (operations that are permitted) or deny (operations that are forbidden).\n"+
-			"A constraint is a rule about which operations may or may not be performed (e.g. 'only test the current port, do not scan other ports', 'do not perform write operations on production databases', 'only passive reconnaissance is allowed'); it is not a goal, nor an attack step.\n"+
-			"★Prefer batching: put multiple constraints in the constraints array and submit them in one call; returns ids of the same length and order (failed items have id=0; see errors for details). For a single constraint, omit constraints and give text/type at the top level.\n"+
-			"Only record constraints explicitly stated in the task goal/description; do not invent any. When unsure of the type, use deny (more conservative).",
+		"Add allow or deny operational constraints explicitly stated for this task (defaults to deny when omitted).",
 		obj(map[string]any{
 			"constraints": map[string]any{"type": "array", "description": "[Preferred] Array of constraints to add, processed in order. Each element: text (required, one constraint) + type (allow|deny). Returns ids of the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"text":        str("[single] Content of one operation constraint"),
@@ -2079,7 +2084,9 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 				Constraints    []constraintItem `json:"constraints"`
 				constraintItem                  // Single-record mode: top-level text/type
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			batch := len(a.Constraints) > 0
 			items := a.Constraints
 			if !batch {
@@ -2110,9 +2117,7 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 }
 
 func (t *ToolSet) addHint() actool.CoreTool {
-	return t.writeExpTool("add_hint", "Attaches strategic hints from a human or the main agent to the exploration graph; the planner will read them when it next generates intents.\n"+
-		"★Prefer batching: put multiple hints in the hints array and submit them in one call (saves round trips compared with one call per hint). Returns an ids array of the same length and order as hints (failed items have id=0; see errors for details). For a single hint, omit hints and give text at the top level.\n"+
-		"supersedes: ids of earlier hints of this task that this hint replaces; they are marked consumed and stop reaching the planner.",
+	return t.writeExpTool("add_hint", "Attach one or more strategic hints (with optional asset_ids, traffic_refs, or supersedes) for the planner.",
 		obj(map[string]any{
 			"hints":        map[string]any{"type": "array", "description": "[Preferred] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/asset_ids/traffic_refs/supersedes). Returns ids of the same length and order as this array.", "items": obj(map[string]any{"text": str("Hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema(), "supersedes": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Ids of earlier hints of this task that this hint replaces (they become consumed)"}})},
 			"text":         str("[single] Hint content, e.g. 'focus on authenticated APIs'"),
@@ -2125,7 +2130,9 @@ func (t *ToolSet) addHint() actool.CoreTool {
 				Hints    []hintItem `json:"hints"`
 				hintItem            // Single-record mode: top-level text/asset_ids
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			batch := len(a.Hints) > 0
 			items := a.Hints
 			if !batch {
@@ -2173,9 +2180,9 @@ func (t *ToolSet) addHint() actool.CoreTool {
 // killWorkTool lets the planner terminate a running work or cancel an intent
 // that has not started yet, by intent id.
 func (t *ToolSet) killWorkTool() actool.CoreTool {
-	return t.writeExpTool("kill_work", "Stops one intent (work) of this task. A running work is terminated (marked stopped, not re-claimed); an intent that has not started (open/queued/paused) is cancelled through the same audited path the operator uses. Use this to halt off-track exploration or to retract work that a new hint now forbids. reason is required and recorded as the cancellation reason. Use get_worker_output first to see what a running work is doing before deciding.",
+	return t.writeExpTool("kill_work", "Stop a running, paused, queued, or open intent of this task with an audited cancellation reason.",
 		obj(map[string]any{
-			"intent_id": idp("Intent id to stop (= work handle)"),
+			"intent_id": intp("Intent id to stop (= work handle)"),
 			"reason":    str("Why this direction is being stopped; recorded on the intent so the cancellation is auditable"),
 		}, "intent_id", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2186,7 +2193,9 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 				IntentID json.RawMessage `json:"intent_id"`
 				Reason   string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id is required"), nil
@@ -2219,9 +2228,9 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 // which re-plans its next step (already-gathered context is kept). For in-intent
 // nudges ("stop doing X, focus on Y"); if the whole direction is wrong use kill_work + a new intent.
 func (t *ToolSet) steerWorkTool() actool.CoreTool {
-	return t.writeExpTool("steer_work", "Injects corrective instructions into a running intent (work) in real time without interrupting it or losing existing progress: the worker receives your instructions before its next action and adjusts accordingly. Use this for in-intent corrections such as 'stop going down X, focus on Y'; if the whole direction is wrong, use kill_work and then open a new intent. Consider first using get_worker_output to see what it is doing.",
+	return t.writeExpTool("steer_work", "Queue a live mid-run steering instruction for a running intent before its next tool call without stopping it.",
 		obj(map[string]any{
-			"intent_id": idp("Intent id to correct (= work handle)"),
+			"intent_id": intp("Intent id to correct (= work handle)"),
 			"message":   str("Corrective instruction for the worker, stating clearly what to stop and what to switch to"),
 		}, "intent_id", "message"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2232,7 +2241,9 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 				IntentID json.RawMessage `json:"intent_id"`
 				Message  string          `json:"message"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id is required"), nil
@@ -2253,13 +2264,15 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 
 // getWorkerOutput returns a work's final (or, up to the point of abort, its) conclusion text by intent id.
 func (t *ToolSet) getWorkerOutput() actool.CoreTool {
-	return t.readExpTool("get_worker_output", "Get the final output conclusion of an intent (work) in this task or a directly related task. Results from related tasks carry source_task_id/inherited=true and are read-only. A normally finished work returns its summary; a stopped or failed work returns its last output up to the point it was aborted.",
-		obj(map[string]any{"intent_id": idp("Intent id (= work handle)")}, "intent_id"),
+	return t.readExpTool("get_worker_output", "Get the final or last-recorded output conclusion for an intent in this task or a directly related task.",
+		obj(map[string]any{"intent_id": intp("Intent id (= work handle)")}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				IntentID json.RawMessage `json:"intent_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id is required"), nil
@@ -2335,15 +2348,11 @@ func traceSteps(acts []db.Activity) []map[string]any {
 // few specific steps. Thinking steps are excluded everywhere.
 func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 	return t.readExpTool("get_worker_trace",
-		"View the execution process of an intent (work), as opposed to get_worker_output, which only gives the final conclusion. Three usages:\n"+
-			"① Pass only intent_id → returns the summary stream of each step of the work (summary ≤100 chars, including step_id; only an outline of actions, without full output);\n"+
-			"② intent_id + q → returns only summaries of steps matching the keyword (searches both summaries and full output; still only summary—use ③ to see content);\n"+
-			"③ intent_id + step_ids → returns the full content (detail) of these steps; at most 5 per call—extra ids return only the first 5, and notice/omitted_step_ids lists the ones not fetched.\n"+
-			"Typical flow: first locate suspicious step_ids with ① / ②, then use ③ to fetch their full output. Thinking steps are excluded. Historical traces of directly related tasks are supported; their results carry source_task_id/inherited=true and are read-only.",
+		"Inspect an intent's execution steps (summary stream, keyword search via q, or up to 5 full step details via step_ids).",
 		obj(map[string]any{
-			"intent_id": idp("Intent id (= work handle)"),
+			"intent_id": intp("Intent id (= work handle)"),
 			"q":         str("Keyword: returns only steps whose summary/full output match it (optional; mutually exclusive with step_ids)"),
-			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "step_id(s) whose full content to fetch (from ①/② results; at most 5 per call—extra ids return only the first 5, the rest are listed in omitted_step_ids)"},
+			"step_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "step_id(s) whose full content to fetch (from summary results; at most 5 per call)"},
 			"limit":     intp("Maximum number of results for the summary stream/search (optional)"),
 		}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2353,7 +2362,9 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				StepIDs  []json.RawMessage `json:"step_ids"`
 				Limit    int               `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id is required"), nil
@@ -2444,9 +2455,7 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 // summaries (≤100 chars), each tagged with its intent_id for follow-up drill-down.
 func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 	return t.readExpTool("search_all_worker_traces",
-		"[Not recommended in most cases, since the system already provides most of this information] Searches the execution traces of OTHER works in this task by keyword (q), to recover something a worker saw but did not record in a fact (a path, token, error, etc.). "+
-			"Steps of your own intent are excluded automatically (they are already in your context). "+
-			"Returns only summaries (summary ≤100 chars) of matching steps, each with intent_id; then use get_worker_trace(intent_id, step_ids=[...]) to fetch full content.",
+		"Search other workers' step summaries and outputs by keyword q (returning intent_id and step_id for get_worker_trace).",
 		obj(map[string]any{
 			"q":     str("Keyword (searched in the summaries and full output of all work steps)"),
 			"limit": intp("Maximum number of results, default 100 (optional)"),
@@ -2456,7 +2465,9 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 				Q     string `json:"q"`
 				Limit int    `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			if strings.TrimSpace(a.Q) == "" {
 				return actool.Errorf("q is required"), nil
 			}
@@ -2493,9 +2504,7 @@ func (t *ToolSet) searchAllWorkerTraces() actool.CoreTool {
 // no process to inspect).
 func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 	return t.readExpTool("list_worker_traces",
-		"[Not recommended in most cases, since the system already provides most of this information] Lists the indexed works (intents) already run in this task: intent_id + one-line direction (summary) + status. "+
-			"You (the worker) cannot see the exploration graph; use this to find which works are worth reviewing, then call get_worker_trace(intent_id) to see their steps and get_worker_trace(intent_id, step_ids=[...]) for details. "+
-			"Lists only executed works (running/done/exhausted/blocked/stopped), not open works that have not run yet. Note: your task boundary is still the intent you were assigned; looking at other works is only to reuse observations and avoid duplicate work.",
+		"List executed intents (intent_id, summary, state) in this task, optionally filtered by summary keyword q.",
 		obj(map[string]any{
 			"q":     str("Filter by summary keyword (optional)"),
 			"limit": intp("Maximum number of results, default 50 (optional)"),
@@ -2505,7 +2514,9 @@ func (t *ToolSet) listWorkerTraces() actool.CoreTool {
 				Q     string `json:"q"`
 				Limit int    `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			limit := a.Limit
 			if limit <= 0 {
 				limit = 50
@@ -2572,7 +2583,7 @@ const (
 // is refused instead of probed.
 func (t *ToolSet) tcpProbe() actool.CoreTool {
 	return writeTool("tcp_probe",
-		"Check whether a TCP port on a host actually accepts a connection, by dialling it directly (no HTTP proxy). Use this instead of a proxied curl/nc for availability: a proxy answers CONNECT before it dials the target, so through it a dead host still looks open. Reports connected / refused / timed-out / dns-failure, and records the result as target liveness (a failure marks the host unreachable in graph_overview until a later successful probe clears it). A successful probe also records the port with provenance=probe on the host's IP asset.",
+		"Direct policy-checked TCP dial to host:port (bypassing HTTP proxies), recording liveness and open-port provenance.",
 		obj(map[string]any{
 			"host":            str("Hostname or IP address to dial"),
 			"port":            intp("TCP port (1-65535)"),
@@ -2823,7 +2834,7 @@ func (t *ToolSet) recordPortScanTally(addr string, tl *portScanTally) (map[strin
 // portScanWorkers bounds descriptors, not request rate or port count.
 func (t *ToolSet) portScan() actool.CoreTool {
 	return writeTool("port_scan",
-		"TCP connect port scan dialled from the backend, each destination authorized by the task's network policy. Use when the scoped subprocess VPN direct lane is unavailable (no live tun0). With the lane available, run_tool nmap supports SYN, TCP connect and UDP scans as uid 1000 with CAP_NET_RAW; raw Nmap commands need --privileged -Pn (the manifest supplies these flags), never sudo or root. Do not tunnel port scans through an HTTP proxy. host may be an IP or a hostname; ports is a comma list with ranges (\"22,80,8000-8100\", \"1-65535\") or \"top\" (about 100 common ports). A name resolving to several addresses scans the first and lists the rest as other_addresses; set all_addresses to scan every one. Reports open ports plus refused / timed_out / error / not_authorized counts, and records open ports (provenance=probe) and host liveness unless the replies likely came from a middlebox.",
+		"Direct policy-checked TCP connect scan across comma/range ports or 'top' (prefers direct backend dials over proxied scans).",
 		obj(map[string]any{
 			"host":          str("IP address or hostname to scan"),
 			"ports":         str("Ports to scan: comma list with ranges, e.g. \"22,80,8000-8100\" or \"1-65535\", or \"top\""),
@@ -2860,13 +2871,38 @@ func (t *ToolSet) portScan() actool.CoreTool {
 			if err := policy.refresh(ctx); err != nil {
 				return actool.Errorf("port_scan refused: " + err.Error()), nil
 			}
-			// The pre-resolution check is port-aware (rules may list ports), so
-			// take the first port the policy admits; each port is re-judged below.
+			// The pre-resolution check is port-aware (rules may list ports), so collect
+			// the union of allowed addresses across ports; each port is re-judged below.
 			recorded := t.recordedDialAddrs(host)
 			var resolved dialResolution
 			var dec netpolicy.Decision
+			seenIP := map[string]bool{}
 			for _, p := range ports {
-				if resolved, dec, err = t.resolveDialHost(ctx, policy.snapshot.Load(), host, p, recorded); err != nil || dec.Allow {
+				r, d, rerr := t.resolveDialHost(ctx, policy.snapshot.Load(), host, p, recorded)
+				if rerr != nil {
+					if !dec.Allow {
+						err = rerr
+					}
+					continue
+				}
+				if !d.Allow {
+					if !dec.Allow {
+						dec = d
+					}
+					continue
+				}
+				err = nil
+				dec = d
+				resolved.literal = resolved.literal || r.literal
+				resolved.recorded = resolved.recorded || r.recorded
+				for _, ip := range r.addrs {
+					k := ip.String()
+					if !seenIP[k] {
+						seenIP[k] = true
+						resolved.addrs = append(resolved.addrs, ip)
+					}
+				}
+				if !r.recorded || (len(recorded) > 0 && len(resolved.addrs) >= len(recorded)) {
 					break
 				}
 			}

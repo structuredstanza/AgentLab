@@ -47,6 +47,11 @@ type Options struct {
 	// after discovery via SearchExtraTools. When non-empty the SDK auto-adds those
 	// two access tools. Empty = classic behavior (all tool schemas sent).
 	DeferredTools []string
+	// HiddenTools names tools whose schemas are withheld from both the model
+	// and SearchExtraTools discovery while remaining directly callable (e.g.
+	// compatibility aliases). Tools implementing IsHiddenAlias() bool are also
+	// partitioned into HiddenTools automatically.
+	HiddenTools []string
 	// UnlockSet gates which deferred tools are currently callable via
 	// ExecuteExtraTool. Nil + non-empty DeferredTools → the SDK seeds one with all
 	// DeferredTools unlocked. Hosts doing skill-gated disclosure pass their own set
@@ -260,11 +265,47 @@ type Session struct {
 	messages  []llm.Message
 	usage     llm.Usage
 
-	sessionID string
-	store     *transcript.Store
-	writer    *transcript.Writer
-	tasks     *tool.Manager
-	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	sessionID     string
+	store         *transcript.Store
+	writer        *transcript.Writer
+	tasks         *tool.Manager
+	unlock        *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	deferredTools []string
+	hiddenTools   []string
+}
+
+type hiddenAliasTool interface{ IsHiddenAlias() bool }
+
+func partitionDeferredAndHidden(reg *tool.Registry, deferred, hidden []string) (visibleDeferred, hiddenTools []string) {
+	hiddenSet := make(map[string]bool, len(hidden))
+	addHidden := func(name string) {
+		if name == "" || hiddenSet[name] {
+			return
+		}
+		hiddenSet[name] = true
+		hiddenTools = append(hiddenTools, name)
+	}
+	for _, name := range hidden {
+		addHidden(name)
+	}
+	if reg != nil {
+		for _, s := range reg.Schemas() {
+			if t, ok := reg.Get(s.Name); ok {
+				if ha, ok := t.(hiddenAliasTool); ok && ha.IsHiddenAlias() {
+					addHidden(s.Name)
+				}
+			}
+		}
+	}
+	seenDeferred := make(map[string]bool, len(deferred))
+	for _, name := range deferred {
+		if name == "" || hiddenSet[name] || seenDeferred[name] {
+			continue
+		}
+		seenDeferred[name] = true
+		visibleDeferred = append(visibleDeferred, name)
+	}
+	return visibleDeferred, hiddenTools
 }
 
 // NewSession builds a Session, applying defaults.
@@ -337,15 +378,17 @@ func NewSession(opts Options) *Session {
 		}
 	}
 	s.registry = tool.NewRegistry(tools...)
-	// Deferred tools: withhold their schemas (harness filters by opts.DeferredTools)
-	// but keep them callable via the two always-loaded access tools. Both close over
-	// the registry (which already holds the deferred tools) and are added to it.
-	if len(opts.DeferredTools) > 0 {
+	s.deferredTools, s.hiddenTools = partitionDeferredAndHidden(s.registry, opts.DeferredTools, opts.HiddenTools)
+	// Deferred tools: withhold their schemas (harness filters by s.deferredTools
+	// and s.hiddenTools) while keeping discoverable deferred tools callable via
+	// the two always-loaded access tools. Hidden tools stay callable directly
+	// without polluting SearchExtraTools results.
+	if len(s.deferredTools) > 0 {
 		s.unlock = opts.UnlockSet
 		if s.unlock == nil {
-			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
+			s.unlock = tool.NewUnlockSet(s.deferredTools...)
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
+		s.registry.Add(tool.NewSearchExtraTools(s.registry, s.deferredTools))
 		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))
 	}
 	if opts.Transcript != nil {
@@ -513,7 +556,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		Messages:                s.messages,
 		SystemReminder:          buildSystemReminder(reminderExtra),
 		Tools:                   s.registry,
-		DeferredTools:           s.opts.DeferredTools,
+		DeferredTools:           s.deferredTools,
+		HiddenTools:             s.hiddenTools,
 		MaxTokens:               s.opts.MaxTokens,
 		Temperature:             s.opts.Temperature,
 		MaxTurns:                s.opts.MaxTurns,

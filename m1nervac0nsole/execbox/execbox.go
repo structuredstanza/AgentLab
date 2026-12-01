@@ -138,6 +138,9 @@ type Result struct {
 	// Artifact is the relative pointer to this process's persistent capture, or
 	// "" when the run kept none.
 	Artifact string
+	// Truncated reports that in-memory Output/Stdout/Stderr exceeded the capture
+	// cap while any disk artifact still received the full stream.
+	Truncated bool
 }
 
 // Process is a running session. Run returns it as an io.ReadWriteCloser, the

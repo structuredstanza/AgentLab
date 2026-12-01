@@ -205,8 +205,3 @@ func lookup(expr, targetValue string, values map[string]string, proxy string) (s
 	}
 	return "", fmt.Errorf("unknown placeholder %q (expected target.value, useragent, proxy, or params.<name>)", expr)
 }
-
-// gatewayProxy is gone: the address a manifest tool is given is the run's own
-// proxy URL, passed to Resolve. A process-wide one cannot carry the per-session
-// credential the gateway requires, and a manifest run with no session renders no
-// proxy rather than a bare address the gateway would refuse.
