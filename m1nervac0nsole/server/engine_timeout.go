@@ -171,6 +171,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		}
 		state := t.lifecycleSnapshot()
 		if isTerminalStatus(state.Status) {
+			e.stopTaskRuntime(t)
 			return // already finished (goals met / failed) — nothing to time out
 		}
 		if e.deadlineFrozen(t) {
@@ -252,8 +253,10 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		log.Printf("[deadline] task %s failed to set terminal status: %v", t.ID, err)
 	case won:
 		log.Printf("[deadline] task %s wrap-up complete, terminal status=%s", t.ID, status)
+		e.stopTaskRuntime(t)
 	default:
 		log.Printf("[deadline] task %s was already in a terminal status during wrap-up, keeping original status", t.ID)
+		e.stopTaskRuntime(t)
 	}
 }
 

@@ -180,7 +180,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		SourceTaskIDs:      sourceIDs,
 		CompanyIDs:         lifecycle.CompanyIDs,
 		CoverageEnabled:    t.CoverageEnabled,
-		PlanQuietMode:      t.PlanQuietMode,
+		PlanQuietMode:      lifecycle.PlanQuietMode,
 		SpeedProfile:       db.SpeedProfileStandard,
 	}
 }

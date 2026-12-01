@@ -86,6 +86,47 @@ type Task struct {
 	trigMu          sync.Mutex
 	pendingTriggers []agent.TriggerEvent
 	churnFired      map[int64]bool // assets already announced as churned (one trigger per asset per task)
+
+	workWake   wakeSignal
+	planTodoMu sync.Mutex
+	planTodos  *actool.TodoStore
+}
+
+type wakeSignal struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (w *wakeSignal) waitCh() <-chan struct{} {
+	w.mu.Lock()
+	if w.ch == nil {
+		w.ch = make(chan struct{})
+	}
+	ch := w.ch
+	w.mu.Unlock()
+	return ch
+}
+
+func (w *wakeSignal) broadcast() {
+	w.mu.Lock()
+	if w.ch != nil {
+		close(w.ch)
+		w.ch = nil
+	}
+	w.mu.Unlock()
+}
+
+// PlanTodos returns the task-scoped planner todo store, creating it on first use.
+func (t *Task) PlanTodos() *actool.TodoStore {
+	if t == nil {
+		return nil
+	}
+	t.planTodoMu.Lock()
+	defer t.planTodoMu.Unlock()
+	if t.planTodos == nil {
+		t.planTodos = actool.NewTodoStore()
+	}
+	return t.planTodos
 }
 
 // taskLifecycleState is an internally consistent view of the mutable task
@@ -104,6 +145,7 @@ type taskLifecycleState struct {
 	CompletedAt   int64
 	FirstRunAt    int64
 	DeadlineAt    int64
+	PlanQuietMode bool
 	SourceTaskIDs []int64
 	CompanyIDs    []int64
 	CategoryID    *int64
@@ -132,6 +174,7 @@ func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 		CompletedAt:   t.CompletedAt,
 		FirstRunAt:    t.FirstRunAt,
 		DeadlineAt:    t.DeadlineAt,
+		PlanQuietMode: t.PlanQuietMode,
 		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
 		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
 		CategoryID:    cloneInt64Ptr(t.CategoryID),
@@ -157,6 +200,7 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompletedAt = state.CompletedAt
 	t.FirstRunAt = state.FirstRunAt
 	t.DeadlineAt = state.DeadlineAt
+	t.PlanQuietMode = state.PlanQuietMode
 	t.SourceTaskIDs = append(t.SourceTaskIDs[:0], state.SourceTaskIDs...)
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
@@ -696,30 +740,6 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	return nil
 }
 
-func decodeStrSlice(raw json.RawMessage) []string {
-	var out []string
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out)
-	}
-	return out
-}
-
-func decodeStrMap(raw json.RawMessage) map[string]string {
-	out := map[string]string{}
-	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &out)
-	}
-	return out
-}
-
-func encodeJSON(v any) json.RawMessage {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil
-	}
-	return b
-}
-
 // HostTools are runtime host-provided tools added to EVERY agent's base list (via
 // ToolAugment); the tools table then filters them per-agent binding. Currently the
 // traffic tools, gated by the global capture switch: empty when capture is off, so
@@ -1170,10 +1190,9 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		// Live switch (#86): runRound reads the flag via lifecycleSnapshot().
+		state.PlanQuietMode = updated.PlanQuietMode
 	})
-	// Live switch (#86): runRound reads the flag per round, so the next
-	// planning round (edge or heartbeat) already respects the new value.
-	task.PlanQuietMode = updated.PlanQuietMode
 	return task, nil
 }
 
@@ -1619,32 +1638,6 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 	return nil
 }
 
-// DequeueTask removes the concurrency hold. clearMode=false is used when a user
-// pauses a queued task so a later resume still knows whether bootstrap is needed.
-func (m *Manager) DequeueTask(id string, clearMode bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.Dequeue(n, clearMode); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Queued = false
-			state.QueuedAt = 0
-			if clearMode {
-				state.QueueMode = ""
-			}
-		})
-	}
-	m.mu.Unlock()
-	return nil
-}
-
 // TaskStatus returns a task's current in-memory status (empty if unknown).
 func (m *Manager) TaskStatus(id string) string {
 	m.mu.RLock()
@@ -1696,13 +1689,14 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 // won status on the live handle. won=false means another terminal already stuck.
 func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) {
 	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
+		m.taskStateMu.Unlock()
 		return false, err
 	}
 	won, err = m.pg.SetTerminalStatusGuarded(n, status)
 	if err != nil || !won {
+		m.taskStateMu.Unlock()
 		return won, err
 	}
 	m.mu.Lock()
@@ -1715,6 +1709,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		})
 	}
 	m.mu.Unlock()
+	m.taskStateMu.Unlock()
 	// Hints are consumed only on a successful finish: failed and timeout tasks
 	// can be revived (addGoal → reviveTask) and must resume with the operator's
 	// standing guidance.
@@ -1730,12 +1725,13 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
 	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
+		m.taskStateMu.Unlock()
 		return err
 	}
 	if err := m.pg.SetStatus(n, status); err != nil {
+		m.taskStateMu.Unlock()
 		return err
 	}
 	m.mu.Lock()
@@ -1754,6 +1750,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	m.taskStateMu.Unlock()
 	if pgdb.IsTerminal(status) {
 		if status == "done" {
 			m.consumeActiveHints(id)
@@ -1792,7 +1789,9 @@ func (m *Manager) consumeActiveHints(id string) {
 // update. The extraction is idempotent (evidence unique key), so a restart or a
 // manual backfill cannot inflate support.
 func (m *Manager) extractLessons(taskID int64) {
-	if _, err := m.pg.ExtractLessonsForTask(context.Background(), taskID); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := m.pg.ExtractLessonsForTask(ctx, taskID); err != nil {
 		log.Printf("[rsi] lesson extraction failed for task %d: %v", taskID, err)
 	}
 }
@@ -2123,12 +2122,21 @@ func (m *Manager) List() []*Task {
 }
 
 // Notify signals that the asset/exploration graph changed (debounced consumer
-// wakes the planner). Non-blocking.
+// wakes the planner) and wakes idle worker loops. Non-blocking.
 func (t *Task) Notify() {
 	select {
 	case t.notify <- struct{}{}:
 	default:
 	}
+	t.workWake.broadcast()
+}
+
+func (t *Task) workWakeCh() <-chan struct{} {
+	return t.workWake.waitCh()
+}
+
+func (t *Task) wakeWorkers() {
+	t.workWake.broadcast()
 }
 
 // NotifyDone is Notify plus a hint: a worker just finished intentID and that is
@@ -2139,6 +2147,17 @@ func (t *Task) NotifyDone(intentID int64) {
 	if intentID > 0 {
 		t.trigMu.Lock()
 		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID})
+		t.trigMu.Unlock()
+	}
+	t.Notify()
+}
+
+// NotifyOutcome records a structured worker outcome for intentID and wakes the planner.
+func (t *Task) NotifyOutcome(intentID int64, outcome agent.IntentOutcome) {
+	if intentID > 0 {
+		o := outcome
+		t.trigMu.Lock()
+		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "done", IntentID: intentID, Outcome: &o})
 		t.trigMu.Unlock()
 	}
 	t.Notify()
