@@ -17,6 +17,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
 	"github.com/structuredstanza/norma/llm"
+	actool "github.com/structuredstanza/norma/tool"
 	"github.com/structuredstanza/norma/transcript"
 )
 
@@ -1023,13 +1024,24 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // Experimental feature: noa context compression (platform-level switch, read per run)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
+	pl.SetTodoStoreResolver(func(int64) *actool.TodoStore { return t.PlanTodos() })
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // Operation-constraint injection planner (configurable, enabled by default)
 	// cold-digest §7: Background compaction of cold nodes. The engine is actually driven by the authoritative resolver through this per-task planner
 	// (agentsForTask), the Compactor must be wired in here. It goes through the planner provider chosen by task routing (§4: same model as the agent, resolved along the task's LLM chain), and compaction generates the body in one shot via Complete.
 	// Same model, parsed along with the task LLM chain; compression uses Complete to generate the body in one shot.
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	comp := agent.NewCompactor(plannerRuntime, "task-router")
+	if s.engine != nil {
+		comp.SetHooks(agent.CompactorHooks{
+			BeginOp:  func() bool { return s.engine.beginTaskOperation(t.ID) },
+			EndOp:    func() { s.engine.decInflight(t.ID) },
+			BeginLLM: func() { s.engine.BeginLLMCall(t.ID) },
+			EndLLM:   func() { s.engine.EndLLMCall(t.ID) },
+			RootCtx:  func() context.Context { return s.engine.compactionContext(s.ctx, t.ID) },
+		})
+	}
+	pl.SetCompactor(comp)
 	// RSI shadow mode: select evidence-backed lessons for this task. Off by
 	// default; shadow logs what would be shown, inject appends the block.
 	s.wireTaskLessons(t, wk, pl)

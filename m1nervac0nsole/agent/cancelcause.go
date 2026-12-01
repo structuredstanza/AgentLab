@@ -65,11 +65,9 @@ var (
 	AbortChatTurnFinished = cause("chat_turn_finished", "This conversation turn finished normally and released its context",
 		"This conversation turn finished normally and the server is releasing its context resources. This is not a run interruption; if it appears in an interruption message, cancellation raced with the wrap-up event.")
 
-	// Process-level and per-run hard backstop.
+	// Process-level shutdown.
 	AbortShutdown = cause("shutdown", "The backend process is shutting down",
 		"The backend process received SIGINT or SIGTERM and is restarting, updating, or shutting down. All running Agents are cancelled; leftover running intents are reset to open and re-executed after restart.")
-	AbortRunHardTimeout = cause("run_hard_timeout", "The single-run hard timeout backstop fired",
-		"The single run exceeded its soft wall-clock budget plus extra grace, meaning a model request or a tool did not return for a long time, so normal turn-boundary wrap-up could not run. Focus on the last tool call that had not returned before the interruption.")
 )
 
 // AbortReason resolves the named cause attached to a cancelled run context.

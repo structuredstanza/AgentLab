@@ -31,6 +31,16 @@ import (
 	"github.com/structuredstanza/norma/transcript"
 )
 
+// CompactorHooks connects background compaction to task admission, LLM call
+// accounting, and task-delete cancellation. All fields are optional.
+type CompactorHooks struct {
+	BeginOp  func() bool
+	EndOp    func()
+	BeginLLM func()
+	EndLLM   func()
+	RootCtx  func() context.Context
+}
+
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
 	prov     llm.Provider
@@ -39,10 +49,21 @@ type Compactor struct {
 	n, m     int           // minor / major thresholds (§7 N=20, M=8)
 	cooldown time.Duration // min gap between compactions per task (§7 60s)
 	maxDur   time.Duration // hard cap on one background compaction
+	hooks    CompactorHooks
 
 	mu      sync.Mutex
 	running map[int64]bool
 	lastRun map[int64]time.Time
+}
+
+// SetHooks attaches lifecycle and LLM accounting callbacks to the compactor.
+func (c *Compactor) SetHooks(h CompactorHooks) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.hooks = h
+	c.mu.Unlock()
 }
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
@@ -82,9 +103,32 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	if !c.tryStart(ts.ID()) {
 		return // already running, or within cooldown — derived state is eventually consistent; compress in the next round
 	}
+	c.mu.Lock()
+	hooks := c.hooks
+	c.mu.Unlock()
+	if hooks.BeginOp != nil && !hooks.BeginOp() {
+		c.finish(ts.ID())
+		return
+	}
+	base := context.WithoutCancel(ctx)
+	if hooks.RootCtx != nil {
+		if rc := hooks.RootCtx(); rc != nil {
+			base = rc
+		}
+	}
+	if base.Err() != nil {
+		if hooks.EndOp != nil {
+			hooks.EndOp()
+		}
+		c.finish(ts.ID())
+		return
+	}
 	go func() {
+		if hooks.EndOp != nil {
+			defer hooks.EndOp()
+		}
 		defer c.finish(ts.ID())
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
+		bg, cancel := context.WithTimeout(base, c.maxDur)
 		defer cancel()
 		// Compression is a bare provider call (compress calls prov.Complete directly), not going through agentcore
 		// session loop, so there is no session id on ctx; prompt caching/stickiness is done via the session-id header
@@ -526,7 +570,16 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 		MaxTokens: 1500,
 		Thinking:  "disabled",
 	}
+	c.mu.Lock()
+	hooks := c.hooks
+	c.mu.Unlock()
+	if hooks.BeginLLM != nil {
+		hooks.BeginLLM()
+	}
 	msg, _, _, err := c.prov.Complete(ctx, req)
+	if hooks.EndLLM != nil {
+		hooks.EndLLM()
+	}
 	if err != nil {
 		return "", err
 	}

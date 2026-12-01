@@ -32,7 +32,7 @@ func TestAbortCausePropagatesThroughRunContextChain(t *testing.T) {
 	workCtx, cancelWork := context.WithCancelCause(execCtx)
 	defer cancelWork(nil)
 	valued := context.WithValue(workCtx, key{}, "task-1")
-	runCtx, cancelRun := context.WithTimeoutCause(valued, time.Hour, AbortRunHardTimeout)
+	runCtx, cancelRun := context.WithTimeoutCause(valued, time.Hour, AbortSettleDrainTimeout)
 	defer cancelRun()
 
 	cancelExec(AbortPausedByUser)
@@ -131,7 +131,7 @@ func TestAbortCausesAreWellFormed(t *testing.T) {
 		AbortGoalMet, AbortSettleDrainTimeout, AbortKilledByPlanner, AbortKilledByOperator, AbortWorkPausedByUser,
 		AbortWorkCancelledByUser, AbortWorkFinished, AbortPausedRaceGuard,
 		AbortChatStoppedByUser, AbortChatPausedWithTask, AbortChatTurnFinished,
-		AbortShutdown, AbortRunHardTimeout,
+		AbortShutdown,
 	}
 	seen := map[string]bool{}
 	for _, abort := range all {

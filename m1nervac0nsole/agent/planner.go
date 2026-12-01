@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
@@ -56,8 +57,9 @@ type Planner struct {
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
-	todoMu sync.Mutex
-	todos  map[int64]*actool.TodoStore
+	todoMu      sync.Mutex
+	todos       map[int64]*actool.TodoStore
+	todoStoreFn func(int64) *actool.TodoStore
 }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
@@ -134,9 +136,20 @@ func (p *Planner) SetReflectionsProvider(fn func(ctx context.Context) string) {
 	p.reflections = fn
 }
 
+// SetTodoStoreResolver wires a persistent per-task TodoStore lookup so
+// rebuilding the planner bundle does not discard the multi-step plan scratchpad.
+func (p *Planner) SetTodoStoreResolver(fn func(expID int64) *actool.TodoStore) {
+	p.todoStoreFn = fn
+}
+
 // todoFor returns the task's persistent planning todo store, creating it on first
 // use. Shared across all of this task's planner wake-ups.
 func (p *Planner) todoFor(expID int64) *actool.TodoStore {
+	if p.todoStoreFn != nil {
+		if s := p.todoStoreFn(expID); s != nil {
+			return s
+		}
+	}
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
 	s := p.todos[expID]
@@ -191,17 +204,27 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 //	"churn"   — N (>= 3) intents targeting the same asset ended exhausted (AssetID/Count):
 //	            the approach keeps failing and a variant of it is not worth re-issuing.
+// IntentOutcome carries structured worker completion metadata for planner handoff.
+type IntentOutcome struct {
+	State          string
+	TerminalReason string
+	Writes         WriteCounts
+	BlockerCode    string
+	DeltaSummary   string
+}
+
 type TriggerEvent struct {
 	Kind     string
 	IntentID int64
 	Detail   string
-	Summary  string   // Dedicated to Kind=="cancelled": the intent summary captured before deletion (after a real deletion the node no longer exists and cannot be queried again)
-	Goals    []string // Only for Kind=="goal": the goal text(s) newly added by this set_goals call (1 or more)
-	OldGoal  string   // Dedicated to Kind=="goal_edited": the goal text before modification
-	NewGoal  string   // Dedicated to Kind=="goal_edited": the goal text after modification
-	Hints    []string // Kind=="hint" only: the hint text newly added by this add_hint call (1 or more entries)
-	AssetID  int64    // Kind=="churn" only: the asset whose intents kept ending exhausted
-	Count    int      // Kind=="churn" only: how many exhausted intents the asset accumulated
+	Summary  string         // Dedicated to Kind=="cancelled": the intent summary captured before deletion (after a real deletion the node no longer exists and cannot be queried again)
+	Goals    []string       // Only for Kind=="goal": the goal text(s) newly added by this set_goals call (1 or more)
+	OldGoal  string         // Dedicated to Kind=="goal_edited": the goal text before modification
+	NewGoal  string         // Dedicated to Kind=="goal_edited": the goal text after modification
+	Hints    []string       // Kind=="hint" only: the hint text newly added by this add_hint call (1 or more entries)
+	AssetID  int64          // Kind=="churn" only: the asset whose intents kept ending exhausted
+	Count    int            // Kind=="churn" only: how many exhausted intents the asset accumulated
+	Outcome  *IntentOutcome // Kind=="done" only: structured worker completion metadata
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
@@ -244,7 +267,22 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			}
 			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; its content was: %s; reason: %s. It is gone and will not run; re-plan accordingly.", ev.IntentID, sm, ev.Detail))
 		default: // "done"
-			b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) finished; its conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
+			if ev.Outcome != nil {
+				out := ev.Outcome.DeltaSummary
+				if out == "" {
+					out = workerOutput(ts, ev.IntentID)
+				}
+				meta := fmt.Sprintf("state=%s, wrote=%s", ev.Outcome.State, ev.Outcome.Writes)
+				if ev.Outcome.TerminalReason != "" {
+					meta += ", reason=" + ev.Outcome.TerminalReason
+				}
+				if ev.Outcome.BlockerCode != "" {
+					meta += ", blocker=" + ev.Outcome.BlockerCode
+				}
+				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) ended (%s); conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), meta, out))
+			} else {
+				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) finished; its conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
+			}
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("; fact ids newly produced by this intent: %s ", fids))
 			}
@@ -292,9 +330,10 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 		return "(failed to fetch output)"
 	}
 	var pick *db.Activity
-	for i := range acts {
+	for i := len(acts) - 1; i >= 0; i-- {
 		if acts[i].Kind == "result" {
 			pick = &acts[i]
+			break
 		} else if acts[i].Kind == "text" && pick == nil {
 			pick = &acts[i]
 		}
@@ -410,9 +449,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if origin, _ := ts.OriginFactID(); origin > 0 {
 		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 	}
-	// Domain tools + base default toolset (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
+	// Domain tools + read-only inspection SDK tools (Read/LS/Glob/Grep); write/shell tools stay with workers.
 	// When the asset coverage feature is disabled, strip add_task_scope/list_untested_assets (do not include in prompt).
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultToolsExcept("Write", "Edit", "MultiEdit", "Bash", "Sleep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -438,9 +477,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	system, boundary := deferredSystem(sysBody, def)
 	// The planner has no wall-clock budget of its own; when a deadline is set, clamp MaxDuration to the remaining time so that the planning round in progress
 	// wraps up when the task reaches its deadline (on timeout, use the task-timeout wording; on step exhaustion, use the per-run wording).
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	// On the final timeout verdict round (tc.Final), the deadline has already passed; leave MaxDuration unbounded so turn-1 tools are not aborted at 1s.
+	var maxDur time.Duration
+	var clamped bool
+	if !tc.Final {
+		maxDur, clamped = clampMaxDuration(tc.DeadlineUnix, 0)
+	}
 	settle := wrapupSettlement("planner", nil)
-	if tc.DeadlineUnix > 0 {
+	if tc.DeadlineUnix > 0 && !tc.Final {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	// The gateway accepts no anonymous request, so both the Bash env and WebFetch
@@ -475,8 +519,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// Planning to-do items shared across wake-ups, so that the serial chain persists across rounds (the session is new, but the store is not).
 		Todos: p.todoFor(ts.ID()),
-		// When the step budget for this round is hit, the SDK runs a wrap-up: it settles the conclusions already reached this round (dispatching add_intent where due, recording prove_goal where provable, and logging the serial chain via TodoWrite), rather than stopping the planning
-		// the provable prove_goal, and the serial chain recorded via TodoWrite), rather than stopping to plan — the planner will still be woken repeatedly afterward.
+		// When the step budget for this round is hit, the SDK runs a wrap-up: it settles the conclusions already reached this round (dispatching add_intent where due, recording prove_goal where provable, and logging the serial chain via TodoWrite), rather than stopping to plan — the planner will still be woken repeatedly afterward.
 		// When clamped (constrained by the task deadline), PromptByReason is used instead (see wrapupSettlementForTask).
 		Settlement:   settle,
 		NonStreaming: p.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete

@@ -384,18 +384,18 @@ const evidenceResearchGuidance = "\n\n**Evidence and research boundaries**:\n" +
 	"- Task WebFetch and Bash use testing scope; use the research browser for independent public-source review only. Never use it or any other route to repeat a blocked action. Report the actual policy, credential, DNS, TLS, or transport error.\n" +
 	"- When blocked, separate observed failure from inferred target properties and name the evidence needed. Tested asset coverage does not prove the absence of a vulnerability."
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+func workerStaticSystem(proxyAddr, caCert, dataDir string) string {
 	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir) + workerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
+	return body + workerTrafficBlock(caCert != "") + workerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
 }
 
-// renderIntentTask formats the claimed intent for the worker's launch USER message:
-// the intent is the worker's whole job. It used to live in the system prompt; it now
-// rides in the first user turn (together with the situational overview) so the system
-// prompt stays static/role-only — same move as the planner's situational block.
+func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+	return workerStaticSystem(proxyAddr, caCert, dataDir) + workerArtifactSpec(runDir)
+}
+
 // intentAssetIDs pulls the intent's target asset ids out of its payload
 // (planner's add_intent stores them as a numeric asset_ids array). nil on absence
 // or malformed payload.
@@ -426,9 +426,7 @@ func renderIntentTask(intent *db.Node, extra string) string {
 // purpose is letting the worker read context (existing facts/assets/hints)
 // so it avoids redundant work and doesn't re-derive what others already found.
 func renderWorkerGraphOverview(data map[string]any) string {
-	// coverage signals to the planner "which categories are undertested / whether to expand the scope", conflicting with the worker's duty to "only handle the assigned
-	// contradicts the responsibility boundary of "that intent only, don't chase uncovered points" → strip it from the worker's view. data is a new map dedicated to this worker; deleting keys does not affect the planner.
-	// A dedicated new map, so deleting keys does not affect the planner.
+	// coverage signals to the planner "which categories are undertested / whether to expand the scope", conflicting with the worker's duty to "only handle the assigned intent" -> strip it from the worker's view. data is a new map dedicated to this worker; deleting keys does not affect the planner.
 	delete(data, "coverage")
 	b, err := json.Marshal(data)
 	if err != nil {
@@ -450,6 +448,12 @@ func renderWorkerGraphOverview(data map[string]any) string {
 // explored but persisted nothing isn't mistaken for done, and the engine can log
 // facts/assets/findings separately instead of lumping them under "facts").
 func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string)) (harness.TerminalReason, WriteCounts, error) {
+	out, err := w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, "", "")
+	return harness.TerminalReason(out.TerminalReason), out.Writes, err
+}
+
+// ExecuteOutcome runs one intent and returns structured outcome metadata alongside any error.
+func (w *Worker) ExecuteOutcome(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string)) (IntentOutcome, error) {
 	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, "", "")
 }
 
@@ -458,10 +462,16 @@ func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.
 // agentcore records the message as a normal user turn when this Worker starts.
 // This keeps Worker continuation identical to the regular agent chat flow.
 func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	out, err := w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
+	return harness.TerminalReason(out.TerminalReason), out.Writes, err
+}
+
+// ExecuteWithMessageOutcome continues an intent conversation with a human-authored message and returns structured outcome metadata.
+func (w *Worker) ExecuteWithMessageOutcome(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (IntentOutcome, error) {
 	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
 }
 
-func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (IntentOutcome, error) {
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
@@ -498,18 +508,21 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir) + w.lessonsBlock
+	// Place task-invariant guidance and deferred tool catalog before DynamicBoundary
+	// so KV prefix caching carries across intents, then append per-intent dynamic
+	// context (runDir, intent payload, reflections, target assets) after the boundary.
+	staticPrefix := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir) + w.lessonsBlock
 	if w.wantConstraints() {
-		sysBody += constraintBlock(ts) // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
+		staticPrefix += constraintBlock(ts) // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
 	}
-	// Intent block → intent-anchored asset block → launch instruction are appended in order to the end of the system prompt (same append method as constraintBlock).
-	sysBody += renderIntentTask(intent, reflectionsBlock(ctx, w.reflections))
+	system, _ := deferredSystem(staticPrefix, def)
+	boundary := len(system)
+	dynamicTail := workerArtifactSpec(runDir) + renderIntentTask(intent, reflectionsBlock(ctx, w.reflections))
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
-					sysBody += "\n\nTarget assets for this intent's asset_ids:\n" + string(b)
+					dynamicTail += "\n\nTarget assets for this intent's asset_ids:\n" + string(b)
 				}
 				// These assets explicitly targeted by the intent are automatically included in the task's test scope (same approach as insertAssets
 				// conservative granularity). upsertTaskScope's ON CONFLICT DO NOTHING + uq_task_scope
@@ -523,8 +536,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	sysBody += "\n\nBegin the intent above: do only it, produce only facts, assets and findings, and stop when done."
-	system, boundary := deferredSystem(sysBody, def)
+	dynamicTail += "\n\nBegin the intent above: do only it, produce only facts, assets and findings, and stop when done."
+	system = append(system, dynamicTail)
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget and determines the wrap-up wording (see taskclock.go).
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -585,18 +598,19 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
 	}
 	intentID := intent.ID
+	var resultSummary string
 	emitWrap := func(r db.Activity) {
+		if r.Kind == "result" {
+			if strings.TrimSpace(r.Detail) != "" {
+				resultSummary = r.Detail
+			} else if strings.TrimSpace(r.Summary) != "" {
+				resultSummary = r.Summary
+			}
+		}
 		if emit != nil {
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)
 		}
-	}
-	// Intent / startup instructions / intent-anchoring assets have already been delivered via the system prompt (see sysBody assembly above).
-	// This startup user message carries only the [global situation overview]: degradable background information that can be dropped without harm.
-	// overview In the rare case that marshal fails and returns empty, fall back to a single launch phrase to avoid an empty user message on the first turn.
-	input := overview
-	if strings.TrimSpace(input) == "" {
-		input = "Begin the intent given in the system prompt: do only it, produce only facts, assets and findings, and stop when done."
 	}
 
 	// Experimental feature: when enabled, context compression is taken over by noa (archives are kept persistently under <workDir>/noa/<SessionID>).
@@ -630,31 +644,38 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			if rerr := s.Resume(opts.SessionID); rerr != nil {
 				log.Printf("[worker %s] intent %d: transcript %s is unreadable after repair (%v); starting a fresh one", name, intent.ID, opts.SessionID, rerr)
 				if qerr := quarantineTranscript(opts.Transcript, opts.SessionID); qerr != nil {
-					return "", WriteCounts{}, fmt.Errorf("transcript %s is unreadable (%w) and could not be moved aside: %v", opts.SessionID, rerr, qerr)
+					return IntentOutcome{}, fmt.Errorf("transcript %s is unreadable (%w) and could not be moved aside: %v", opts.SessionID, rerr, qerr)
 				}
 				if rerr := s.Resume(opts.SessionID); rerr != nil {
-					return "", WriteCounts{}, fmt.Errorf("transcript %s is unreadable (%w) even after being moved aside", opts.SessionID, rerr)
+					return IntentOutcome{}, fmt.Errorf("transcript %s is unreadable (%w) even after being moved aside", opts.SessionID, rerr)
 				}
 			}
 		}
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
-		if len(s.Messages()) > 0 && message == "" {
-			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
-			input = "Continue."
-		} else if len(s.Messages()) > 0 {
+		if len(s.Messages()) > 0 {
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
 		}
 	}
-	if message != "" {
-		if alreadyRecorded {
-			input = "Continue the new intent supplied by the last human chat input. Do not repeat actions already completed."
-		} else if len(s.Messages()) > 0 {
-			input = workerChatMarker(requestID) + "\n[New intent from human chat input]\n" + message +
-				"\n\nAct on this human input immediately; once done, decide from context whether the original task should continue."
-		} else {
-			input += "\n\n" + workerChatMarker(requestID) + "\n[New intent from human chat input]\n" + message +
-				"\n\nCarry out this human input first."
+	initialOverview := func() string {
+		if ov := renderWorkerGraphOverview(tsx.graphOverviewData()); strings.TrimSpace(ov) != "" {
+			return ov
 		}
+		return "Begin the intent given in the system prompt: do only it, produce only facts, assets and findings, and stop when done."
+	}
+	var input string
+	switch {
+	case len(s.Messages()) > 0 && message == "":
+		input = "Continue."
+	case message != "" && alreadyRecorded:
+		input = "Continue the new intent supplied by the last human chat input. Do not repeat actions already completed."
+	case message != "" && len(s.Messages()) > 0:
+		input = workerChatMarker(requestID) + "\n[New intent from human chat input]\n" + message +
+			"\n\nAct on this human input immediately; once done, decide from context whether the original task should continue."
+	case message != "":
+		input = initialOverview() + "\n\n" + workerChatMarker(requestID) + "\n[New intent from human chat input]\n" + message +
+			"\n\nCarry out this human input first."
+	default:
+		input = initialOverview()
 	}
 
 	// Budgets + settlement are owned by the SDK (MaxTurns/MaxDuration + Settlement):
@@ -663,6 +684,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
-	return reason, tsx.Writes(), err
+	finalText, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	summary := strings.TrimSpace(finalText)
+	if summary == "" {
+		summary = strings.TrimSpace(resultSummary)
+	}
+	if summary != "" {
+		summary = truncOutput(summary, 800)
+	}
+	return IntentOutcome{
+		TerminalReason: string(reason),
+		Writes:         tsx.Writes(),
+		DeltaSummary:   summary,
+	}, err
 }
