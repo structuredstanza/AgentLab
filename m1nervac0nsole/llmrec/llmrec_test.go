@@ -2,8 +2,10 @@ package llmrec
 
 import (
 	"context"
+	"encoding/json"
 	"iter"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
@@ -128,5 +130,53 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 		if count != 1 || input != 23 || output != 5 || worker != "btw" || status != wantStatus {
 			t.Fatalf("early=%v: count=%d usage=%d/%d worker=%q status=%q", early, count, input, output, worker, status)
 		}
+	}
+}
+
+func TestCompleteWithNilPGAndRecordingEnabledDoesNotPanic(t *testing.T) {
+	recorder := Wrap(completeProvider{}, nil, "model", "profile", "", "", nil)
+	msg, stopReason, _, err := recorder.Complete(context.Background(), llm.CompletionRequest{})
+	if err != nil {
+		t.Fatalf("Complete() error: %v", err)
+	}
+	if msg.Text() != "answer" || stopReason != "stop" {
+		t.Fatalf("unexpected Complete() output: text=%q stop=%q", msg.Text(), stopReason)
+	}
+}
+
+func TestStreamToolCallsAndWakeTupleHelpers(t *testing.T) {
+	if got := parseSessionIntent("exp12-worker-i99"); got != 99 {
+		t.Fatalf("parseSessionIntent()=%d want 99", got)
+	}
+	if got := parseSessionIntent("exp12-worker-i42-r3"); got != 42 {
+		t.Fatalf("parseSessionIntent(retry)=%d want 42", got)
+	}
+	if got := parseSessionIntent("exp12-planner"); got != 0 {
+		t.Fatalf("parseSessionIntent(planner)=%d want 0", got)
+	}
+
+	ctx := WithIntentID(context.Background(), 77)
+	if IntentIDFrom(ctx) != 77 {
+		t.Fatalf("IntentIDFrom()=%d want 77", IntentIDFrom(ctx))
+	}
+	ctx = WithTurnMetadata(ctx, TurnMetadata{IntentID: 77, TurnIndex: 2, ParentRecordID: 15, VerifierOutcome: "yield_fact"})
+	meta, ok := TurnMetadataFrom(ctx)
+	if !ok || meta.TurnIndex != 2 || meta.ParentRecordID != 15 || meta.VerifierOutcome != "yield_fact" {
+		t.Fatalf("TurnMetadataFrom()=(%+v, %v)", meta, ok)
+	}
+
+	var sb strings.Builder
+	sb.WriteString(`{"cmd":"id"}`)
+	msg := streamedToolMessage([]recordedToolStream{
+		{id: "tu_1", name: "bash", input: &sb},
+	})
+	raw := serializeResponse(msg, "hi", "think", llm.Usage{InputTokens: 3, OutputTokens: 2}, "tool_use", nil)
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	calls, ok := decoded["tool_calls"].([]any)
+	if !ok || len(calls) != 1 {
+		t.Fatalf("tool_calls missing from response_body: %s", raw)
 	}
 }

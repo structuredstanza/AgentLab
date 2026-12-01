@@ -151,6 +151,11 @@ type LLMRecord struct {
 	// records written before this was added, or when the call never reached HTTP.
 	RawRequest  string `json:"raw_request,omitempty"`
 	RawResponse string `json:"raw_response,omitempty"`
+	// Wake-phase tuple linkage for trajectory and contrastive-pair curation.
+	IntentID        int64  `json:"intent_id,omitempty"`
+	TurnIndex       int    `json:"turn_index,omitempty"`
+	ParentRecordID  int64  `json:"parent_record_id,omitempty"`
+	VerifierOutcome string `json:"verifier_outcome,omitempty"`
 }
 
 const llmRecordsSchema = `
@@ -171,12 +176,17 @@ CREATE TABLE IF NOT EXISTS llm_records (
     error         TEXT,
     request_body  TEXT,
     response_body TEXT,
-    raw_request   TEXT,
-    raw_response  TEXT
+    raw_request      TEXT,
+    raw_response     TEXT,
+    intent_id        BIGINT,
+    turn_index       INTEGER,
+    parent_record_id BIGINT,
+    verifier_outcome TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
 CREATE INDEX IF NOT EXISTS idx_llm_records_task ON llm_records(task_id);
+CREATE INDEX IF NOT EXISTS idx_llm_records_intent ON llm_records(intent_id) WHERE intent_id IS NOT NULL;
 `
 
 // llmRecordsMigrate adds new columns to existing tables.
@@ -186,6 +196,11 @@ ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS worker TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS profile_name TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_request TEXT;
 ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS raw_response TEXT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS intent_id BIGINT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS turn_index INTEGER;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS parent_record_id BIGINT;
+ALTER TABLE llm_records ADD COLUMN IF NOT EXISTS verifier_outcome TEXT;
+CREATE INDEX IF NOT EXISTS idx_llm_records_intent ON llm_records(intent_id) WHERE intent_id IS NOT NULL;
 `
 
 // EnsureLLMRecordsTable creates the llm_records table if it does not exist.
@@ -210,12 +225,13 @@ func (d *DB) EnsureLLMRecordsTable() error {
 // InsertLLMRecord stores one LLM call record.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
 	_, err := d.Exec(`
-INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response, intent_id, turn_index, parent_record_id, verifier_outcome)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
 		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
-		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse))
+		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse),
+		nullIfZero64(r.IntentID), nullIfZeroInt(r.TurnIndex), nullIfZero64(r.ParentRecordID), nullIfEmpty(r.VerifierOutcome))
 	return err
 }
 
@@ -255,7 +271,8 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 
 	dataQ := `SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
-		COALESCE(status,''), COALESCE(error,'')
+		COALESCE(status,''), COALESCE(error,''),
+		COALESCE(intent_id,0), COALESCE(turn_index,0), COALESCE(parent_record_id,0), COALESCE(verifier_outcome,'')
 		FROM llm_records ` + where + ` ORDER BY id DESC LIMIT $` + fmt.Sprintf("%d", argN) + ` OFFSET $` + fmt.Sprintf("%d", argN+1)
 	args = append(args, size, offset)
 
@@ -269,7 +286,8 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 	for rows.Next() {
 		var r LLMRecord
 		if err := rows.Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
-			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error); err != nil {
+			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error,
+			&r.IntentID, &r.TurnIndex, &r.ParentRecordID, &r.VerifierOutcome); err != nil {
 			return nil, 0, err
 		}
 		out = append(out, r)
@@ -331,11 +349,13 @@ func (d *DB) GetLLMRecord(id int64) (*LLMRecord, error) {
 	var reqBody, respBody, rawReq, rawResp sql.NullString
 	err := d.QueryRow(`SELECT id, ts, COALESCE(model,''), COALESCE(profile_name,''), COALESCE(session_id,''), COALESCE(task_id,''), COALESCE(worker,''),
 		COALESCE(latency_ms,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(cache_read,0), COALESCE(cache_write,0),
-		COALESCE(status,''), COALESCE(error,''), request_body, response_body, raw_request, raw_response
+		COALESCE(status,''), COALESCE(error,''), request_body, response_body, raw_request, raw_response,
+		COALESCE(intent_id,0), COALESCE(turn_index,0), COALESCE(parent_record_id,0), COALESCE(verifier_outcome,'')
 		FROM llm_records WHERE id=$1`, id).
 		Scan(&r.ID, &r.Ts, &r.Model, &r.ProfileName, &r.SessionID, &r.TaskID, &r.Worker, &r.LatencyMs,
 			&r.InputTokens, &r.OutputTokens, &r.CacheRead, &r.CacheWrite, &r.Status, &r.Error,
-			&reqBody, &respBody, &rawReq, &rawResp)
+			&reqBody, &respBody, &rawReq, &rawResp,
+			&r.IntentID, &r.TurnIndex, &r.ParentRecordID, &r.VerifierOutcome)
 	if err != nil {
 		return nil, err
 	}
@@ -351,4 +371,18 @@ func nullIfEmpty(s string) any {
 		return nil
 	}
 	return s
+}
+
+func nullIfZero64(v int64) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}
+
+func nullIfZeroInt(v int) any {
+	if v == 0 {
+		return nil
+	}
+	return v
 }

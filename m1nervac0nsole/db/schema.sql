@@ -1842,3 +1842,10 @@ CREATE INDEX IF NOT EXISTS idx_mcp_audit_token ON mcp_audit(token_id, created_at
 -- Profiles express operator intent without enforcing a request-rate ceiling.
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS speed_profile TEXT NOT NULL DEFAULT 'standard'
     CHECK (speed_profile IN ('stealth', 'careful', 'standard', 'unbound'));
+
+-- Wake-phase structured tuple linkage on llm_records (idempotent if llm_records
+-- has already been created by EnsureLLMRecordsTable).
+ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS intent_id BIGINT;
+ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS turn_index INTEGER;
+ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS parent_record_id BIGINT;
+ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS verifier_outcome TEXT;

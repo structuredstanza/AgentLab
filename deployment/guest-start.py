@@ -554,8 +554,7 @@ def sync_skills(src=f"{DIST}/skills", dst=SKILLS_DIR, manifest=SKILL_MANIFEST):
             except OSError:
                 break
             parent = os.path.dirname(parent)
-    with open(manifest, "w") as f:
-        json.dump(sorted(current), f)
+    write_file(manifest, json.dumps(sorted(current)))
     return len(current)
 
 
@@ -1003,7 +1002,10 @@ def main():
             if vpn is not None and vpn.poll() is not None:
                 raise Fatal(f"openvpn exited while m1nervac0nsole was running (rc={vpn.returncode}); m1nervac0nsole stopped to avoid traffic leaving outside the tunnel")
             if time.monotonic() - last_sample >= 1:
-                sess.sample_resources()
+                try:
+                    sess.sample_resources()
+                except (OSError, ValueError) as error:
+                    log(f"resource sample failed: {error}")
                 last_sample = time.monotonic()
             time.sleep(0.5)
         if STOP["signal"] is not None:
@@ -1040,10 +1042,7 @@ def main():
         log(f"session {sess.id} finished rc={sess.m['exit_code']}")
     except Exception as error:
         sess.error(f"could not log final state: {error}")
-    if rc == 0 and sess.m["errors"]:
-        rc = 1
-    sess.m["exit_code"] = rc
-    return rc
+    return 1 if (rc == 0 and sess.m["errors"]) else rc
 
 
 if __name__ == "__main__":

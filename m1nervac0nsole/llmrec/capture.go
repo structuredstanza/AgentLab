@@ -2,8 +2,13 @@ package llmrec
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"hash"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +36,18 @@ type captureContextKey struct{}
 type Capture struct {
 	mu       sync.Mutex
 	request  string
+	spillDir string
 	attempts []*attempt
+}
+
+// SpillRef describes an oversized response attempt spilled to content-addressed
+// storage when raw_response exceeds maxCaptureBytes.
+type SpillRef struct {
+	Attempt int    `json:"attempt"`
+	Status  int    `json:"status"`
+	Bytes   int64  `json:"bytes"`
+	SHA256  string `json:"sha256"`
+	Path    string `json:"path"`
 }
 
 // maxCaptureBytes bounds how much of one attempt's body is kept. The body is
@@ -41,14 +57,29 @@ type Capture struct {
 const maxCaptureBytes = 256 << 10
 
 type attempt struct {
-	status    int
-	body      strings.Builder
-	truncated bool
+	index       int
+	status      int
+	body        strings.Builder
+	truncated   bool
+	spillFile   *os.File
+	spillTmp    string
+	spillHash   hash.Hash
+	spillBytes  int64
+	spillPath   string
+	spillSHA256 string
+	spillDone   bool
+	spillErr    bool
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
 func NewCapture(ctx context.Context) (context.Context, *Capture) {
-	c := &Capture{}
+	return NewCaptureWithSpill(ctx, "")
+}
+
+// NewCaptureWithSpill returns a Capture that spills truncated attempt bodies
+// above maxCaptureBytes into spillDir (when non-empty) as <sha256>.raw.
+func NewCaptureWithSpill(ctx context.Context, spillDir string) (context.Context, *Capture) {
+	c := &Capture{spillDir: strings.TrimSpace(spillDir)}
 	return context.WithValue(ctx, captureContextKey{}, c), c
 }
 
@@ -83,8 +114,8 @@ func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	if c == nil || rc == nil {
 		return rc
 	}
-	a := &attempt{status: status}
 	c.mu.Lock()
+	a := &attempt{index: len(c.attempts) + 1, status: status}
 	c.attempts = append(c.attempts, a)
 	c.mu.Unlock()
 	return &teeBody{rc: rc, c: c, a: a}
@@ -97,7 +128,7 @@ func (c *Capture) RawRequest() string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.request
+	return sanitizePGText(c.request)
 }
 
 // RawResponse returns the response bytes as received. A single attempt yields
@@ -136,7 +167,20 @@ func (a *attempt) snapshot() string {
 	if a.truncated {
 		body = trimPartialRune(body) + "… [truncated: response body exceeded " + strconv.Itoa(maxCaptureBytes) + " bytes]"
 	}
-	return body
+	return sanitizePGText(body)
+}
+
+func sanitizePGText(s string) string {
+	if s == "" {
+		return ""
+	}
+	if strings.IndexByte(s, 0) >= 0 {
+		s = strings.ReplaceAll(s, "\x00", "")
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "\uFFFD")
+	}
+	return s
 }
 
 // trimPartialRune drops a trailing incomplete UTF-8 sequence. The capture bound
@@ -180,9 +224,115 @@ func (c *Capture) Attempts() []Attempt {
 		if a.truncated {
 			body = trimPartialRune(body) + "… [truncated]"
 		}
-		out = append(out, Attempt{Status: a.status, Body: body})
+		out = append(out, Attempt{Status: a.status, Body: sanitizePGText(body)})
 	}
 	return out
+}
+
+// Spills finalizes and returns any content-addressed spill files written for
+// attempts that exceeded maxCaptureBytes.
+func (c *Capture) Spills() []SpillRef {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []SpillRef
+	for _, a := range c.attempts {
+		a.finalizeSpillLocked(c.spillDir)
+		if a.spillDone && a.spillPath != "" {
+			out = append(out, SpillRef{
+				Attempt: a.index,
+				Status:  a.status,
+				Bytes:   a.spillBytes,
+				SHA256:  a.spillSHA256,
+				Path:    filepath.Base(a.spillPath),
+			})
+		}
+	}
+	return out
+}
+
+func (a *attempt) initSpillLocked(spillDir, prefix string) {
+	if spillDir == "" || a.spillErr || a.spillFile != nil {
+		return
+	}
+	if err := os.MkdirAll(spillDir, 0o700); err != nil {
+		a.spillErr = true
+		return
+	}
+	f, err := os.CreateTemp(spillDir, ".spill-*.tmp")
+	if err != nil {
+		a.spillErr = true
+		return
+	}
+	h := sha256.New()
+	if prefix != "" {
+		if _, err := io.WriteString(f, prefix); err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+			a.spillErr = true
+			return
+		}
+		_, _ = io.WriteString(h, prefix)
+		a.spillBytes += int64(len(prefix))
+	}
+	a.spillFile = f
+	a.spillTmp = f.Name()
+	a.spillHash = h
+}
+
+func (a *attempt) writeSpillLocked(p []byte) {
+	if a.spillFile == nil || a.spillErr || len(p) == 0 {
+		return
+	}
+	if _, err := a.spillFile.Write(p); err != nil {
+		_ = a.spillFile.Close()
+		_ = os.Remove(a.spillTmp)
+		a.spillFile = nil
+		a.spillErr = true
+		return
+	}
+	_, _ = a.spillHash.Write(p)
+	a.spillBytes += int64(len(p))
+}
+
+func (a *attempt) finalizeSpillLocked(spillDir string) {
+	if a.spillDone || a.spillFile == nil {
+		return
+	}
+	f := a.spillFile
+	tmp := a.spillTmp
+	a.spillFile = nil
+	a.spillTmp = ""
+	if a.spillErr {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return
+	}
+	sum := hex.EncodeToString(a.spillHash.Sum(nil))
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		a.spillErr = true
+		return
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		a.spillErr = true
+		return
+	}
+	dst := filepath.Join(spillDir, sum+".raw")
+	if _, err := os.Stat(dst); err == nil {
+		_ = os.Remove(tmp)
+	} else if err := os.Rename(tmp, dst); err != nil {
+		_ = os.Remove(tmp)
+		a.spillErr = true
+		return
+	}
+	a.spillSHA256 = sum
+	a.spillPath = dst
+	a.spillDone = true
 }
 
 // teeBody mirrors reads into a Capture attempt, guarded by the Capture's mutex
@@ -199,12 +349,21 @@ func (t *teeBody) Read(p []byte) (int, error) {
 		t.c.mu.Lock()
 		switch {
 		case t.a.truncated:
-			// already at the bound; the caller keeps streaming
+			// already at the DB bound; keep spilling full bytes when configured
+			t.a.writeSpillLocked(p[:n])
 		case t.a.body.Len()+n > maxCaptureBytes:
+			prefix := ""
+			if t.c.spillDir != "" && t.a.spillFile == nil && !t.a.spillErr {
+				prefix = t.a.body.String()
+			}
 			if room := maxCaptureBytes - t.a.body.Len(); room > 0 {
 				t.a.body.Write(p[:room])
 			}
 			t.a.truncated = true
+			if t.c.spillDir != "" {
+				t.a.initSpillLocked(t.c.spillDir, prefix)
+				t.a.writeSpillLocked(p[:n])
+			}
 		default:
 			t.a.body.Write(p[:n])
 		}
@@ -213,4 +372,9 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (t *teeBody) Close() error { return t.rc.Close() }
+func (t *teeBody) Close() error {
+	t.c.mu.Lock()
+	t.a.finalizeSpillLocked(t.c.spillDir)
+	t.c.mu.Unlock()
+	return t.rc.Close()
+}

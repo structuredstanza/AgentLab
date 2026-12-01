@@ -309,3 +309,29 @@ func TestDefenceLookingResultsDeriveNothing(t *testing.T) {
 		t.Fatalf("reflections = %+v, want none", rows)
 	}
 }
+
+func TestDetectRecoveryPivotAndDenialExclusion(t *testing.T) {
+	ordered := []intentActivityRow{
+		{kind: "tool_use", tool: "Bash", toolUseID: "u1", summary: "Bash curl /bad"},
+		{kind: "tool_result", tool: "Bash", toolUseID: "u1", isError: true, summary: "connection refused"},
+		{kind: "tool_use", tool: "Read", toolUseID: "u2", summary: "Read /etc/app.conf"},
+		{kind: "tool_result", tool: "Read", toolUseID: "u2", isError: false, summary: "config loaded"},
+	}
+	sig, ok := detectRecoveryPivot(ordered, 1, 0)
+	if !ok {
+		t.Fatal("expected recovery pivot match")
+	}
+	if sig.failedTool != "Bash" || sig.recoveryTool != "Read" {
+		t.Fatalf("unexpected pivot match: %+v", sig)
+	}
+
+	// Clean path without failure produces no pivot.
+	if _, ok := detectRecoveryPivot(ordered[2:], 1, 0); ok {
+		t.Fatal("expected no pivot without prior failure")
+	}
+
+	// Zero yields produces no pivot.
+	if _, ok := detectRecoveryPivot(ordered, 0, 0); ok {
+		t.Fatal("expected no pivot without yield")
+	}
+}

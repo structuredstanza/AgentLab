@@ -104,9 +104,7 @@ func (s *Server) taskMemoryBlock(t *Task, taskID int64, mode string) string {
 // block without writing the usage ledger.
 func (s *Server) memoryStartBlock(ctx context.Context, t *Task, taskID int64) (string, db.MemoryShown) {
 	pg := s.m.PG()
-	env, err := pg.ListKnowledge(ctx, db.KnowledgeFilter{
-		TaskID: taskID, Scope: "environment", Status: "adopted", Limit: memoryEnvironmentHits,
-	})
+	env, err := pg.ListEnvironmentKnowledge(ctx, memoryEnvironmentHits)
 	if err != nil {
 		log.Printf("[memory] environment selection failed for task %s: %v", t.ID, err)
 		env = nil

@@ -270,3 +270,25 @@ func TestScrubFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestScrubSecretsJSONCookieDigestAndOrderedPunctuationIDs(t *testing.T) {
+	jsonCookie := `{"Cookie": "sid=abc123", "next": 1}`
+	gotCookie, nCookie := ScrubSecrets(jsonCookie)
+	if nCookie != 1 || gotCookie != `{"Cookie": "<redacted>", "next": 1}` {
+		t.Fatalf("JSON cookie scrub = %q (%d)", gotCookie, nCookie)
+	}
+	jsonCookieAttr := `{"Set-Cookie": "Path=/; HttpOnly", "next": 1}`
+	if got, n := ScrubSecrets(jsonCookieAttr); n != 0 || got != jsonCookieAttr {
+		t.Fatalf("JSON cookie attributes altered: %q (%d)", got, n)
+	}
+
+	digest := `Proxy-Authorization: Digest username="alice", response="deadbeef"`
+	if got, n := ScrubSecrets(digest); n != 1 || got != "Proxy-Authorization: <redacted>" {
+		t.Fatalf("Digest header scrub = %q (%d)", got, n)
+	}
+
+	gotIDs, nIDs := ScrubTargetIdentifiers("see api.example.com and Acme Corp. today", []string{"example.com", "api.example.com", "Acme Corp."})
+	if nIDs != 2 || gotIDs != "see <target> and <target> today" {
+		t.Fatalf("ordered/punctuation target scrub = %q (%d)", gotIDs, nIDs)
+	}
+}
