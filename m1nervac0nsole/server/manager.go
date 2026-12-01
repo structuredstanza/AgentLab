@@ -970,19 +970,22 @@ func (m *Manager) ToolProxyURL(sess netpolicy.Session) string {
 }
 
 // RevokeSession ends one session: the credential stops resolving and every
-// pooled origin connection is dropped, so a revoke ends the connections that
-// session was already using instead of only blocking new requests. The hook
-// exposes no per-session drop, so other sessions re-dial once; correctness is
-// unaffected because every request is re-authorized.
+// pooled origin connection for that session ID is dropped without disturbing
+// other live sessions.
 func (m *Manager) RevokeSession(cred string) {
 	if cred == "" {
 		return
 	}
 	m.sessMu.Lock()
+	s, ok := m.sessions[cred]
 	delete(m.sessions, cred)
 	m.sessMu.Unlock()
 	if m.gw != nil {
-		m.gw.CloseIdleConnections()
+		if ok && s.ID != "" {
+			m.gw.DropSession(s.ID)
+		} else {
+			m.gw.CloseIdleConnections()
+		}
 	}
 }
 
