@@ -119,21 +119,26 @@ type artifactFinish struct {
 	StdinAccepted *int64
 	// Complete reports that every stream was read to its end.
 	Complete bool
+	// TimedOut reports whether the process stopped due to context deadline.
+	TimedOut bool
+	// Truncated reports whether in-memory buffering capped output delivery.
+	Truncated bool
 }
 
 // artifact is one process's capture. A nil *artifact is a no-op.
 type artifact struct {
-	mu       sync.Mutex
-	dir      string
-	rel      string
-	meta     artifactMeta
-	stdinW   *artifactStreamWriter
-	stdoutW  *artifactStreamWriter
-	stderrW  *artifactStreamWriter
-	eof      bool
-	finished bool
-	pointer  string
-	err      error
+	mu        sync.Mutex
+	dir       string
+	rel       string
+	startedAt time.Time
+	meta      artifactMeta
+	stdinW    *artifactStreamWriter
+	stdoutW   *artifactStreamWriter
+	stderrW   *artifactStreamWriter
+	eof       bool
+	finished  bool
+	pointer   string
+	err       error
 }
 
 type artifactMeta struct {
@@ -146,8 +151,11 @@ type artifactMeta struct {
 	Dir            string          `json:"dir"`
 	StartedAt      string          `json:"started_at"`
 	EndedAt        string          `json:"ended_at"`
+	DurationMS     int64           `json:"duration_ms"`
 	ExitCode       *int            `json:"exit_code"`
 	Outcome        string          `json:"outcome"`
+	TimedOut       bool            `json:"timed_out,omitempty"`
+	Truncated      bool            `json:"truncated,omitempty"`
 	Error          string          `json:"error"`
 	Streams        artifactStreams `json:"streams"`
 	Merged         bool            `json:"merged"`
@@ -218,9 +226,11 @@ func newArtifact(call ArtifactCall, sess netpolicy.Session, spec Spec) *artifact
 	if origin == "" {
 		origin = OriginTool
 	}
+	now := time.Now().UTC()
 	a := &artifact{
-		dir: dir,
-		rel: rel,
+		dir:       dir,
+		rel:       rel,
+		startedAt: now,
 		meta: artifactMeta{
 			Version:        1,
 			ToolUseID:      call.ToolUseID,
@@ -229,7 +239,7 @@ func newArtifact(call ArtifactCall, sess netpolicy.Session, spec Spec) *artifact
 			ConversationID: sess.ConversationID,
 			Argv:           append([]string(nil), spec.Argv...),
 			Dir:            spec.Dir,
-			StartedAt:      time.Now().UTC().Format(time.RFC3339Nano),
+			StartedAt:      now.Format(time.RFC3339Nano),
 			Merged:         spec.MergeStderr || spec.TTY,
 		},
 	}
@@ -318,9 +328,15 @@ func (a *artifact) Finish(f artifactFinish) string {
 	if a.err != nil {
 		outcome, complete = OutcomeWriteFailed, false
 	}
-	a.meta.EndedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	now := time.Now().UTC()
+	a.meta.EndedAt = now.Format(time.RFC3339Nano)
+	if !a.startedAt.IsZero() {
+		a.meta.DurationMS = max(now.Sub(a.startedAt).Milliseconds(), 0)
+	}
 	a.meta.ExitCode = f.ExitCode
 	a.meta.Outcome = outcome
+	a.meta.TimedOut = f.TimedOut || outcome == OutcomeTimeout
+	a.meta.Truncated = f.Truncated
 	a.meta.Error = f.Err
 	if a.err != nil {
 		a.meta.Error = strings.TrimSpace(a.meta.Error + " " + a.err.Error())

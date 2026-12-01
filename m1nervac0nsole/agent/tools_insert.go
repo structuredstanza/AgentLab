@@ -118,8 +118,7 @@ type assetInputItem struct {
 	ServiceIP     string           `json:"service_ip"` // optional enrichment IP
 
 	// ---- service (other) ----
-	Port  int    `json:"port"`
-	Proto string `json:"proto"`
+	Port int `json:"port"`
 
 	// ---- endpoint ----
 	Method string           `json:"method"`
@@ -130,10 +129,7 @@ type assetInputItem struct {
 func (t *ToolSet) insertAssets() actool.CoreTool {
 	return writeTool(
 		"insert_assets",
-		"Batch-register newly discovered assets; one call may mix several types (see the type enum).\n"+
-			"Required fields by type: root_domain->domain; ip->ip (must be an IPv4/IPv6 address, not a hostname); subdomain->domain; app->app_name; service (HTTP)->url; service (non-HTTP)->service_name+port (at least one of ip/domain); endpoint->url+method. See each field's description for the rest.\n"+
-			"auth/technologies/params are appended and merged, not overwritten.\n"+
-			"Returns: {results:[{index,id,type}], errors:[{index,error}]}",
+		"Batch-register discovered assets (root_domain, ip, subdomain, app, service, endpoint), merging auth, technologies, and params.",
 		obj(map[string]any{
 			// task_id is not exposed to the model: which task a worker belongs to is authoritatively assigned by the program via SetTaskID (see handler).
 			"assets": map[string]any{
@@ -348,11 +344,15 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 					}
 
 				case "endpoint":
+					svcIP := item.ServiceIP
+					if svcIP == "" {
+						svcIP = item.IP
+					}
 					id, err = t.as.UpsertEndpoint(db.UpsertEndpointReq{
 						URL:    item.URL,
 						Method: item.Method,
 						Params: item.Params,
-						IP:     item.ServiceIP,
+						IP:     svcIP,
 						TaskID: taskID,
 					})
 
@@ -384,15 +384,13 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				// Type plus a conservative scope; assets derived from side-effect are not handled here, so the scope is not blindly expanded. No-op when taskID=0.
 				// Independent of the coverage toggle: task_scope is the task's scope boundary (the filter baseline for list/query operations),
 				// the coverage toggle only decides whether to use it as the denominator when computing metrics, not whether to accumulate the scope itself.
-				{
-					svcIP := item.ServiceIP
-					if svcIP == "" {
-						svcIP = item.IP
-					}
-					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
-					if kind, value := db.DeriveScopeKind(typ, item.Domain, item.URL, svcIP); kind != "" {
-						t.flagPending(kind, value)
-					}
+				svcIP := item.ServiceIP
+				if svcIP == "" {
+					svcIP = item.IP
+				}
+				_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+				if kind, value := db.DeriveScopeKind(typ, item.Domain, item.URL, svcIP); kind != "" {
+					t.flagPending(kind, value)
 				}
 				// Async engine-side auto-completion for what was just persisted: DNS
 				// for a domain, an HTTP probe for a web service. The engine re-checks
@@ -441,11 +439,7 @@ func (t *ToolSet) enrichAsset(taskID int64, typ string, id int64, item assetInpu
 func (t *ToolSet) addCompanyScope() actool.CoreTool {
 	return writeTool(
 		"add_company_scope",
-		"Add domains/IPs/CIDRs/ICP filings/company keywords to a company's [asset scope]. Domains, networks and ICP filings automatically claim matching assets; keywords are only given to the Agent as scope hints.\n"+
-			"Company names are unique: if the company does not exist it is created; if it exists it is reused (scope is merged in).\n"+
-			"One scope entry per line; the system auto-detects: root domain / URL / single IP / CIDR block / ICP filing / company keyword.\n"+
-			"Always provide reason with the ownership basis (whois/certificate/ASN etc.).\n"+
-			"Guardrails: bare TLDs and overly broad ranges are rejected (IPv4 prefix must be /16-/32, IPv6 prefix must be /32-/128); invalid lines are skipped and returned in errors.",
+		"Add domains, URLs, IPs, CIDRs (/16-/32 IPv4, /32-/128 IPv6), ICP filings, or keywords to a company's asset scope.",
 		obj(map[string]any{
 			"company": str("Company name (created if it does not exist, reused if it does; names are unique)"),
 			"scope":   str("Asset scope, one entry per line: domain / URL / IP / CIDR / ICP filing / company keyword"),
@@ -495,11 +489,7 @@ func (t *ToolSet) addCompanyScope() actool.CoreTool {
 func (t *ToolSet) addTaskScope() actool.CoreTool {
 	return writeTool(
 		"add_task_scope",
-		"Add test scope to [this task]: this is the task's authorization boundary and the denominator for asset test coverage.\n"+
-			"kind supports: company (all assets under a company) / root_domain (a whole root domain, including all subdomains) / subdomain (a single exact subdomain) / ip / cidr / icp / keyword.\n"+
-			"Note: hosts the worker encounters are added to scope automatically by the system (exact subdomains); this tool is for actively expanding scope: adding a whole root domain or company, or adding a specific subdomain or IP.\n"+
-			"value: for company, pass the company name or id (the company must already exist); for root_domain/subdomain pass the domain; for ip/cidr pass an IP or range; for icp/keyword pass the filing number or company keyword.\n"+
-			"Always provide reason with the basis (auditable). Use the entries array for multiple items.",
+		"Add or exclude test scope entries (company, root_domain, subdomain, ip, cidr, icp, keyword) on the current task.",
 		obj(map[string]any{
 			"entries": map[string]any{"type": "array", "description": "Batch: [{kind, value, effect}]. kind is one of company/root_domain/subdomain/ip/cidr/icp/keyword; effect is include (default) or exclude.", "items": map[string]any{"type": "object"}},
 			"kind":    str("[Single] company / root_domain / subdomain / ip / cidr / icp / keyword"),
@@ -524,7 +514,9 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 				scopeEntry              // Single-item mode
 				Reason     string       `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			items := a.Entries
 			if len(items) == 0 {
 				items = []scopeEntry{a.scopeEntry}
@@ -562,9 +554,7 @@ func (t *ToolSet) addTaskScope() actool.CoreTool {
 func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 	return readTool(
 		"list_untested_assets",
-		"Query assets within the scope of [this task and directly linked tasks] that are not yet covered by fact anchors (linked scope is read-only; this is for you to decide whether to test them, it does not decide for you).\n"+
-			"Optional filter by asset type: root_domain/subdomain/service/app/endpoint/ip.\n"+
-			"Pagination: page starts at 1, page_size defaults to 10. Returns {assets:[{id,type,label}], total, page, page_size}. Only available with a task context.",
+		"List paginated in-scope assets lacking fact anchors for the current and directly linked tasks.",
 		obj(map[string]any{
 			"type":      str("Asset type filter (optional): root_domain/subdomain/service/app/endpoint/ip"),
 			"page":      intp("Page number, starting at 1 (default 1)"),
@@ -582,7 +572,9 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 				Page     int    `json:"page"`
 				PageSize int    `json:"page_size"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			if a.Page <= 0 {
 				a.Page = 1
 			}
@@ -605,11 +597,7 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 func (t *ToolSet) listAssets() actool.CoreTool {
 	return readTool(
 		"list_assets",
-		"Query the asset library: DSL expression search, or fetch directly by id/ids; supports pagination. Returns only assets within the test scope of [this task and directly linked tasks].\n"+
-			"DSL: field=value fuzzy (ILIKE) | field==value exact | field!=value exclude | numeric fields support > >= < <= | bare word = full-text fuzzy; combine with AND/OR (AND binds tighter), parentheses allowed for grouping. Asset type uses the separate type parameter, not the DSL.\n"+
-			"If id/ids is not given, dsl must be non-empty (unconditional full queries are not allowed).\n"+
-			"Available fields: domain (root/subdomain/service domain), root_domain, ip, url, page_title, icp, service_name, app_name, method (e.g. GET/POST), service_type (http|other), record_type (e.g. A/CNAME), technology (array; = fuzzy, == exact), port/status_code/company_id (integers).\n"+
-			"Examples: status_code>=400 AND technology=shiro ; (port==80 OR port==443) AND technology=nginx ; exclude a value: domain!=staging (empty exclusions like ip!=\"\" are rejected). To list IPs, call with JSON {\"type\":\"ip\",\"dsl\":\"task_id=<this task id>\"}: type is a separate parameter, not part of the DSL.",
+		"Query in-scope assets by id/ids or DSL filter (= fuzzy, == exact, != exclude, >/</>=/<= numeric, AND/OR) with optional type filter.",
 		obj(map[string]any{
 			"dsl":    str(`DSL query expression (syntax and fields in the tool description). Must be non-empty when id/ids is not given.`),
 			"type":   str("Asset type filter: root_domain|ip|subdomain|app|service|endpoint (separate field; can be combined with dsl; type alone is not enough to query, dsl is still required)"),
@@ -630,7 +618,9 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 				Limit  int     `json:"limit"`
 				Offset int     `json:"offset"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			if a.Limit <= 0 {
 				a.Limit = 10
 			}
@@ -662,9 +652,7 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 func (t *ToolSet) listCompanies() actool.CoreTool {
 	return readTool(
 		"list_companies",
-		"List companies in the asset library with their scope and attributed asset count, to see which companies exist "+
-			"and get company_id (used when insert_assets links an app and when list_assets filters by company_id). "+
-			"Optional search does a fuzzy company-name filter (case-insensitive); leave empty to return all.",
+		"List companies with their scope and asset counts, optionally filtered by fuzzy name match.",
 		obj(map[string]any{
 			"search": str("Fuzzy filter by company name (optional, case-insensitive); leave empty to return all"),
 		}),
@@ -675,7 +663,9 @@ func (t *ToolSet) listCompanies() actool.CoreTool {
 			var a struct {
 				Search string `json:"search"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := unmarshalArgs(in, &a); err != nil {
+				return actool.Errorf("invalid input: " + err.Error()), nil
+			}
 			cos, err := t.cs.ListCompanies()
 			if err != nil {
 				return actool.Errorf("failed to query companies: " + err.Error()), nil

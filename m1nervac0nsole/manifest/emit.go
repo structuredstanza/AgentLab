@@ -2,6 +2,7 @@ package manifest
 
 import (
 	"fmt"
+	"io"
 	"strings"
 )
 
@@ -78,7 +79,12 @@ func (m *Manifest) Apply(records []Record) EmitResult {
 // Run parses a tool's output and applies its emit rules in one step, which is
 // what a caller almost always wants.
 func (m *Manifest) Run(output string) (EmitResult, error) {
-	records, err := m.Parse(output)
+	return m.RunReader(strings.NewReader(output))
+}
+
+// RunReader streams a tool's output from r and applies its emit rules.
+func (m *Manifest) RunReader(r io.Reader) (EmitResult, error) {
+	records, err := m.ParseReader(r)
 	if err != nil {
 		return EmitResult{}, err
 	}

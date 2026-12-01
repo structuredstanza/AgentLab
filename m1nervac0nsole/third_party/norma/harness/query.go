@@ -4,6 +4,8 @@ package harness
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -32,6 +34,9 @@ type QueryInput struct {
 	// list (they stay in Tools and are invoked via ExecuteExtraTool). Empty = all
 	// tool schemas sent as usual.
 	DeferredTools []string
+	// HiddenTools names tools whose schemas are withheld from both the model and
+	// extra-tool discovery while staying directly callable in Tools.
+	HiddenTools []string
 	MaxTokens     int
 	Temperature   *float64
 	// MaxTurns bounds tool-turns (0 = off). MaxDuration bounds wall-clock time,
@@ -268,7 +273,22 @@ type loop struct {
 	stopHookActive               bool
 	budget                       budgetTracker
 	lastContinue                 ContinueReason
+
+	toolHistory    []toolCallSig
+	loopNudgeCount int
 }
+
+type toolCallSig struct {
+	name     string
+	argsHash [32]byte
+	isError  bool
+}
+
+const (
+	toolLoopWindowSize  = 12
+	toolLoopRepeatLimit = 4
+	toolLoopErrorLimit  = 3
+)
 
 const (
 	budgetCompletionThresholdNum = 9 // 0.9
@@ -389,6 +409,9 @@ func (l *loop) run() {
 		// their schemas are withheld from the model to save context tokens.
 		if len(l.in.DeferredTools) > 0 {
 			schemas = filterToolSchemas(schemas, l.in.DeferredTools)
+		}
+		if len(l.in.HiddenTools) > 0 {
+			schemas = filterToolSchemas(schemas, l.in.HiddenTools)
 		}
 	}
 	l.turnCount = 1 // the first model call is turn 1
@@ -559,6 +582,15 @@ func (l *loop) run() {
 			}
 			l.finish(ReasonTimeout, nil, "")
 			return
+		}
+
+		if nudge, abortTool := l.recordAndCheckToolLoop(asst, results); abortTool != "" {
+			l.finish(ReasonMaxTurns, fmt.Errorf("harness loop-breaker: repeated tool call %q", abortTool), "")
+			return
+		} else if nudge != "" {
+			nudgeMsg := llm.UserText(nudge)
+			l.messages = append(l.messages, nudgeMsg)
+			l.record(nudgeMsg, llm.Usage{})
 		}
 
 		// next_turn: only tool-turns advance turnCount.
@@ -838,12 +870,23 @@ prepareCall:
 		building = false
 		raw := strings.TrimSpace(curInput.String())
 		curInput.Reset()
-		if raw == "" || !jsonValid(raw) {
+		malformed := false
+		if raw == "" {
 			raw = "{}"
+		} else if !json.Valid([]byte(raw)) {
+			malformed = true
 		}
-		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: []byte(raw)}
+		eventInput := []byte(raw)
+		if malformed {
+			eventInput = []byte("{}")
+		}
+		block := llm.ContentBlock{Type: llm.BlockToolUse, ID: curID, Name: curName, Input: eventInput}
 		if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 			return false
+		}
+		if malformed {
+			exec.addMalformed(block, raw)
+			return exec.drain()
 		}
 		exec.add(block)
 		return exec.drain()
@@ -935,11 +978,20 @@ func (l *loop) completeAndExecute(callCtx context.Context, req llm.CompletionReq
 				return asst, exec, stopReason, nil, true, false
 			}
 		case llm.BlockToolUse:
+			raw := strings.TrimSpace(string(b.Input))
+			malformed := raw != "" && !json.Valid([]byte(raw))
 			block := b
+			if len(block.Input) == 0 || malformed {
+				block.Input = []byte("{}")
+			}
 			if !l.emit(Event{Kind: KindToolUse, ToolUse: &block}) {
 				return asst, exec, stopReason, nil, true, false
 			}
-			exec.add(block)
+			if malformed {
+				exec.addMalformed(block, raw)
+			} else {
+				exec.add(block)
+			}
 			if !exec.drain() { // surface any results ready so far (FIFO)
 				return asst, exec, stopReason, nil, true, false
 			}
@@ -953,34 +1005,70 @@ func (l *loop) completeAndExecute(callCtx context.Context, req llm.CompletionReq
 	return asst, exec, stopReason, nil, false, ab
 }
 
-func jsonValid(s string) bool {
-	// minimal check used only to guard tool input assembly
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return false
+func (e *streamExec) addMalformed(block llm.ContentBlock, raw string) {
+	msg := fmt.Sprintf("Error: malformed JSON arguments for tool %q (%d bytes): please retry with valid JSON.", block.Name, len(raw))
+	e.mu.Lock()
+	e.tools = append(e.tools, &tracked{
+		block:  block,
+		safe:   true,
+		status: stCompleted,
+		result: llm.ToolResultText(block.ID, msg, true),
+	})
+	e.mu.Unlock()
+}
+
+func (l *loop) recordAndCheckToolLoop(asst llm.Message, results []llm.ContentBlock) (nudge, abortTool string) {
+	calls := make(map[string]llm.ContentBlock, len(asst.Content))
+	for _, b := range asst.Content {
+		if b.Type == llm.BlockToolUse && b.ID != "" {
+			calls[b.ID] = b
+		}
 	}
-	depth := 0
-	inStr := false
-	esc := false
-	for _, r := range s {
-		if inStr {
-			if esc {
-				esc = false
-			} else if r == '\\' {
-				esc = true
-			} else if r == '"' {
-				inStr = false
-			}
+	var triggeredName string
+	var triggeredCount int
+	var triggeredErr bool
+	for _, r := range results {
+		if r.Type != llm.BlockToolResult {
 			continue
 		}
-		switch r {
-		case '"':
-			inStr = true
-		case '{', '[':
-			depth++
-		case '}', ']':
-			depth--
+		call, ok := calls[r.ToolUseID]
+		if !ok {
+			continue
+		}
+		sig := toolCallSig{
+			name:     call.Name,
+			argsHash: sha256.Sum256([]byte(strings.TrimSpace(string(call.Input)))),
+			isError:  r.IsError,
+		}
+		l.toolHistory = append(l.toolHistory, sig)
+		if len(l.toolHistory) > toolLoopWindowSize {
+			l.toolHistory = l.toolHistory[len(l.toolHistory)-toolLoopWindowSize:]
+		}
+		count := 0
+		for _, prev := range l.toolHistory {
+			if prev == sig {
+				count++
+			}
+		}
+		limit := toolLoopRepeatLimit
+		if sig.isError {
+			limit = toolLoopErrorLimit
+		}
+		if count >= limit && count > triggeredCount {
+			triggeredName = sig.name
+			triggeredCount = count
+			triggeredErr = sig.isError
 		}
 	}
-	return depth == 0 && !inStr
+	if triggeredName == "" {
+		return "", ""
+	}
+	if l.loopNudgeCount > 0 {
+		return "", triggeredName
+	}
+	l.loopNudgeCount++
+	return fmt.Sprintf(
+		"[harness loop-breaker] Repeated identical call to tool %q (%d times in recent window, is_error=%v). Change your approach, adjust arguments, inspect previous results, or conclude without repeating this call.",
+		triggeredName, triggeredCount, triggeredErr,
+	), ""
 }

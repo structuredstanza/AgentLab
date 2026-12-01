@@ -4,12 +4,10 @@ package limits
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
-	"time"
-
-	"github.com/structuredstanza/AgentLab/m1nervac0nsole/manifest"
 )
 
 // Policy is one engagement's ceiling. The zero value enforces nothing, which is
@@ -44,6 +42,8 @@ type Limiter struct {
 	targets map[string]*targetState
 	// total counts every run in flight across all targets.
 	total int
+	// notify is closed and replaced under mu whenever a slot is released.
+	notify chan struct{}
 }
 
 type targetState struct {
@@ -52,7 +52,25 @@ type targetState struct {
 
 // New returns a Limiter for the policy.
 func New(p Policy) *Limiter {
-	return &Limiter{policy: p, targets: map[string]*targetState{}}
+	return &Limiter{
+		policy:  p,
+		targets: map[string]*targetState{},
+		notify:  make(chan struct{}),
+	}
+}
+
+func (l *Limiter) notifyChLocked() chan struct{} {
+	if l.notify == nil {
+		l.notify = make(chan struct{})
+	}
+	return l.notify
+}
+
+func (l *Limiter) broadcastLocked() {
+	if l.notify != nil {
+		close(l.notify)
+	}
+	l.notify = make(chan struct{})
 }
 
 // GuidanceFor carries the operator's intent without silently enforcing tool rates.
@@ -73,30 +91,30 @@ func GuidanceFor(profile string) string {
 // Acquire blocks until the target has room for one more run, and returns the
 // function that releases it. The release is idempotent, so a deferred call plus
 // an explicit one cannot double-count.
-func (l *Limiter) Acquire(ctx context.Context, target string, m *manifest.Manifest, params map[string]string) (func(), error) {
+func (l *Limiter) Acquire(ctx context.Context, target string) (func(), error) {
 	if !l.policy.Enabled() {
 		return func() {}, nil
 	}
 	key := normalize(target)
 
-	// Poll rather than wake waiters: runs are minutes long and a scan starts at
-	// most a few times a minute, so a short interval costs nothing and avoids a
-	// condition-variable dance over a map that is rarely contended.
 	for {
 		l.mu.Lock()
-		st := l.targets[key]
-		if st == nil {
-			st = &targetState{}
-			l.targets[key] = st
+		if l.targets == nil {
+			l.targets = map[string]*targetState{}
 		}
+		st := l.targets[key]
 		fits := true
-		if l.policy.MaxConcurrentPerTarget > 0 && st.inflight >= l.policy.MaxConcurrentPerTarget {
+		if l.policy.MaxConcurrentPerTarget > 0 && st != nil && st.inflight >= l.policy.MaxConcurrentPerTarget {
 			fits = false
 		}
 		if l.policy.MaxConcurrentTotal > 0 && l.total >= l.policy.MaxConcurrentTotal {
 			fits = false
 		}
 		if fits {
+			if st == nil {
+				st = &targetState{}
+				l.targets[key] = st
+			}
 			st.inflight++
 			l.total++
 			l.mu.Unlock()
@@ -112,15 +130,17 @@ func (l *Limiter) Acquire(ctx context.Context, target string, m *manifest.Manife
 						// host the engagement ever touched.
 						delete(l.targets, key)
 					}
+					l.broadcastLocked()
 				})
 			}, nil
 		}
+		ch := l.notifyChLocked()
 		l.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("waiting for a free slot against %s: %w", key, ctx.Err())
-		case <-time.After(250 * time.Millisecond):
+		case <-ch:
 		}
 	}
 }
@@ -135,14 +155,24 @@ func (l *Limiter) Acquire(ctx context.Context, target string, m *manifest.Manife
 // its address without the brackets.
 func normalize(target string) string {
 	t := strings.ToLower(strings.TrimSpace(target))
+	hasScheme := false
 	if i := strings.Index(t, "://"); i >= 0 {
+		hasScheme = true
 		t = t[i+3:]
+	}
+	if !hasScheme {
+		if pf, err := netip.ParsePrefix(t); err == nil {
+			return pf.Masked().String()
+		}
 	}
 	if i := strings.IndexAny(t, "/?#"); i >= 0 {
 		t = t[:i]
 	}
+	if i := strings.LastIndex(t, "@"); i >= 0 {
+		t = t[i+1:]
+	}
 	if strings.HasPrefix(t, "[") {
-		// [::1] / [::1]:8080 → ::1
+		// [::1] / [::1]:8080 -> ::1
 		if end := strings.Index(t, "]"); end > 0 {
 			return strings.TrimSuffix(t[1:end], ".")
 		}

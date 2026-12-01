@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -43,6 +44,8 @@ type manifestSnapshot struct {
 
 // liveManifestSet publishes the current snapshot. Readers (run_tool, list_tools,
 // the HTTP handlers) never take the mutex; it only orders concurrent reloads so
+// a slow write cannot replace a newer one.
+var liveManifestServer atomic.Pointer[Server]
 // an older database read cannot overwrite a newer one.
 type liveManifestSet struct {
 	mu   sync.Mutex
@@ -393,11 +396,13 @@ func (s *Server) toolRunManifest() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
-			release, err := engagementLimits.Acquire(ctx, in.Target, m, effective)
+			waitStart := time.Now()
+			release, err := engagementLimits.Acquire(ctx, in.Target)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%s not started: %v", in.Tool, err)), nil
 			}
 			defer release()
+			limitsWaitMS := time.Since(waitStart).Milliseconds()
 			// Resolve explicit proxy flags and environment from the same route.
 			ctx, direct, err := s.manifestDirectRoute(ctx, string(m.Limits.Unit))
 			if err != nil {
@@ -421,14 +426,16 @@ func (s *Server) toolRunManifest() actool.CoreTool {
 			if tc != nil {
 				runCtx = execbox.WithArtifacts(runCtx, execbox.ArtifactCall{Dir: tc.WorkingDir, ToolUseID: tc.ToolUseID})
 			}
-			output, ref, runErr := runManifestProcess(runCtx, m, args, timeout, proxy, s.m.ProxyCACert())
+			procStart := time.Now()
+			output, ref, truncated, runErr := runManifestProcess(runCtx, m, args, timeout, proxy, s.m.ProxyCACert())
+			execDurationMS := time.Since(procStart).Milliseconds()
 			// A tool that exits non-zero may still have printed usable rows, so
 			// parse whatever arrived before deciding it failed.
 			if len(output) == 0 && runErr != nil {
 				return actool.Errorf(withArtifactRef(fmt.Sprintf("%s produced no output: %v", in.Tool, runErr), ref)), nil
 			}
 
-			result, err := m.Run(string(output))
+			result, err := m.RunReader(bytes.NewReader(output))
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%s output could not be parsed: %v", in.Tool, err)), nil
 			}
@@ -442,14 +449,14 @@ func (s *Server) toolRunManifest() actool.CoreTool {
 			b.WriteString(sandboxBlindNote(m, len(result.Targets), len(result.Facts)))
 			for i, t := range result.Targets {
 				if i >= 50 {
-					fmt.Fprintf(&b, "… and %d more assets\n", len(result.Targets)-50)
+					fmt.Fprintf(&b, "... and %d more assets\n", len(result.Targets)-50)
 					break
 				}
 				fmt.Fprintf(&b, "  %s %s\n", t.Kind, t.Value)
 			}
 			for i, f := range result.Facts {
 				if i >= 30 {
-					fmt.Fprintf(&b, "… and %d more facts\n", len(result.Facts)-30)
+					fmt.Fprintf(&b, "... and %d more facts\n", len(result.Facts)-30)
 					break
 				}
 				fmt.Fprintf(&b, "  %s %v\n", f.Kind, f.Data)
@@ -457,6 +464,9 @@ func (s *Server) toolRunManifest() actool.CoreTool {
 			if runErr != nil {
 				fmt.Fprintf(&b, "\nNote: %s exited non-zero (%v); the rows above were still parsed.\n", in.Tool, runErr)
 			}
+			timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+			fmt.Fprintf(&b, "\n[telemetry: duration_ms=%d limits_wait_ms=%d truncated=%t timed_out=%t output_bytes=%d]\n",
+				execDurationMS, limitsWaitMS, truncated, timedOut, len(output))
 			return actool.Text(withArtifactRef(b.String(), ref)), nil
 		},
 	})
@@ -487,14 +497,40 @@ func sandboxBlindNote(m *manifest.Manifest, assets, facts int) string {
 // backend's data root, keys or database socket. proxy and caCert are the run's
 // own, so a tool that reads the environment instead of its flag still reaches
 // the gateway with this run's credential.
-func runManifestProcess(ctx context.Context, m *manifest.Manifest, args []string, timeout int, proxy, caCert string) ([]byte, string, error) {
+type cappedBuffer struct {
+	mu        sync.Mutex
+	max       int
+	buf       bytes.Buffer
+	truncated bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.max <= 0 {
+		return c.buf.Write(p)
+	}
+	rem := c.max - c.buf.Len()
+	if rem <= 0 {
+		c.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		c.buf.Write(p[:rem])
+		c.truncated = true
+		return len(p), nil
+	}
+	return c.buf.Write(p)
+}
+
+func runManifestProcess(ctx context.Context, m *manifest.Manifest, args []string, timeout int, proxy, caCert string) ([]byte, string, bool, error) {
 	client, ok := execbox.Installed()
 	if !ok {
-		return nil, "", fmt.Errorf("%w: no execution client is installed, so %s was not started", execbox.ErrUnavailable, m.Command.Program)
+		return nil, "", false, fmt.Errorf("%w: no execution client is installed, so %s was not started", execbox.ErrUnavailable, m.Command.Program)
 	}
 	sess, err := execbox.RequireSession(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	env := append([]string{"HOME=/tmp", "TMPDIR=/tmp"}, agent.ProxyEnv(proxy, caCert)...)
 	// Model-generated inputs (wordlists, request files) live in the trusted
@@ -510,40 +546,56 @@ func runManifestProcess(ctx context.Context, m *manifest.Manifest, args []string
 		Writable: writable,
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	p, ok := execbox.ProcessOf(proc)
 	if !ok {
 		_ = proc.Close()
-		return nil, "", fmt.Errorf("%w: the session returned no process control", execbox.ErrUnavailable)
+		return nil, "", false, fmt.Errorf("%w: the session returned no process control", execbox.ErrUnavailable)
 	}
 	// Both streams must be read: the client writes each frame to its stream, so
 	// leaving stderr unread would stall stdout.
+	out := &cappedBuffer{max: execbox.MaxRunOnceMemoryBytes}
+	var stdoutSink, stderrSink io.Writer
+	switch strings.ToLower(strings.TrimSpace(m.Emit.Source)) {
+	case "stderr":
+		stdoutSink = io.Discard
+		stderrSink = out
+	case "both":
+		stdoutSink = out
+		stderrSink = out
+	default:
+		stdoutSink = out
+		stderrSink = io.Discard
+	}
 	stderr := p.Stderr()
 	drained := make(chan struct{})
 	go func() {
 		defer close(drained)
 		if stderr != nil {
-			_, _ = io.Copy(io.Discard, stderr)
+			_, _ = io.Copy(stderrSink, stderr)
 		}
 	}()
-	var out bytes.Buffer
-	_, readErr := io.Copy(&out, proc)
+	_, readErr := io.Copy(stdoutSink, proc)
 	code, waitErr := p.Wait()
 	<-drained
 	ref := execbox.ArtifactPointer(p)
 	_ = proc.Close()
+	out.mu.Lock()
+	data := append([]byte(nil), out.buf.Bytes()...)
+	truncated := out.truncated
+	out.mu.Unlock()
 	switch {
 	case ctx.Err() == context.DeadlineExceeded:
-		return out.Bytes(), ref, fmt.Errorf("timed out after %ds", timeout)
+		return data, ref, truncated, fmt.Errorf("timed out after %ds", timeout)
 	case readErr != nil:
-		return out.Bytes(), ref, readErr
+		return data, ref, truncated, readErr
 	case waitErr != nil:
-		return out.Bytes(), ref, waitErr
+		return data, ref, truncated, waitErr
 	case code != 0:
-		return out.Bytes(), ref, fmt.Errorf("exit status %d", code)
+		return data, ref, truncated, fmt.Errorf("exit status %d", code)
 	}
-	return out.Bytes(), ref, nil
+	return data, ref, truncated, nil
 }
 
 // withArtifactRef appends a process capture pointer to a tool result.
@@ -575,20 +627,40 @@ func paramStrings(in map[string]any) (map[string]string, error) {
 	return out, nil
 }
 
-// toolListManifests exposes the catalog so an agent can discover a tool and its
-// parameters without the operator pasting a man page into the prompt.
+// toolListManifests exposes a compact filtered catalog index so an agent can
+// discover relevant manifests and inspect full parameters via describe_tool.
 func (s *Server) toolListManifests() actool.CoreTool {
+	if s != nil {
+		liveManifestServer.Store(s)
+	}
 	return wrTool("list_tools",
-		"List the reconnaissance and scanning tools available in this environment, with the parameters each accepts and whether its binary is installed. It also states the engagement's rate guidance, so read it before choosing a rate. Pass query to narrow the list by id, name or description when the catalog is long.",
+		"List available manifest-backed tools (filtered by query, category, accepts, ready_only) and engagement rate guidance; use describe_tool(tool) for full parameters.",
 		map[string]any{"type": "object", "properties": map[string]any{
-			"query": strParam("optional: only tools whose id, name or description contains this text (case-insensitive)"),
+			"query":      strParam("optional: substring filter on id, name or description (case-insensitive)"),
+			"category":   strParam("optional: category filter (recon, web, scan, network, creds, intel)"),
+			"accepts":    strParam("optional: target kind filter (domain, subdomain, ip, cidr, url)"),
+			"ready_only": map[string]any{"type": "boolean", "description": "optional: only return tools whose binary is installed"},
+			"tool":       strParam("optional: inspect one manifest tool id directly (equivalent to describe_tool)"),
 		}},
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Query string `json:"query"`
+				Query     string `json:"query"`
+				Category  string `json:"category"`
+				Accepts   string `json:"accepts"`
+				ReadyOnly bool   `json:"ready_only"`
+				Tool      string `json:"tool"`
 			}
-			_ = json.Unmarshal(raw, &in)
+			if len(bytes.TrimSpace(raw)) > 0 {
+				if err := json.Unmarshal(raw, &in); err != nil {
+					return actool.Errorf(fmt.Sprintf("bad input: %v", err)), nil
+				}
+			}
+			if id := strings.TrimSpace(in.Tool); id != "" {
+				return s.describeManifestResult(id)
+			}
 			query := strings.ToLower(strings.TrimSpace(in.Query))
+			category := strings.ToLower(strings.TrimSpace(in.Category))
+			accepts := strings.ToLower(strings.TrimSpace(in.Accepts))
 			var b strings.Builder
 			shown := 0
 			var body strings.Builder
@@ -597,32 +669,30 @@ func (s *Server) toolListManifests() actool.CoreTool {
 				if query != "" && !strings.Contains(strings.ToLower(m.ID+" "+m.Name+" "+m.Description), query) {
 					continue
 				}
+				if category != "" && strings.ToLower(string(m.Category)) != category {
+					continue
+				}
+				if accepts != "" && !manifestAcceptsKind(m.Accepts, accepts) {
+					continue
+				}
+				ready := binaryPresent(m.Requires)
+				if in.ReadyOnly && !ready {
+					continue
+				}
 				shown++
 				status := "ready"
-				if !binaryPresent(m.Requires) {
+				if !ready {
 					status = "NOT INSTALLED"
 				}
 				fmt.Fprintf(&body, "- %s [%s, %s] %s\n", m.ID, m.Category, status, m.Description)
-				if len(m.Params) > 0 {
-					body.WriteString("    params: ")
-					first := true
-					for name, p := range m.Params {
-						if !first {
-							body.WriteString(", ")
-						}
-						first = false
-						fmt.Fprintf(&body, "%s(%s)", name, p.Type)
-					}
-					body.WriteByte('\n')
-				}
 			}
-			if query != "" {
+			if query != "" || category != "" || accepts != "" || in.ReadyOnly {
 				fmt.Fprintf(&b, "%d of %d tools match %q:\n", shown, set.Len(), in.Query)
 			} else {
 				fmt.Fprintf(&b, "%d tools:\n", set.Len())
 			}
 			profile := ""
-			if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 && s.m != nil && s.m.PG() != nil {
+			if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 && s != nil && s.m != nil && s.m.PG() != nil {
 				var err error
 				profile, err = s.m.PG().TaskSpeedProfile(ri.TaskID)
 				if err != nil {
@@ -633,9 +703,138 @@ func (s *Server) toolListManifests() actool.CoreTool {
 			b.WriteString(body.String())
 			if shown == 0 {
 				b.WriteString("(no tool matches; call list_tools without a query to see the catalog)\n")
+			} else {
+				b.WriteString("\nCall describe_tool(tool=\"<id>\") for parameters and defaults before calling run_tool.\n")
 			}
 			return actool.Text(b.String()), nil
 		})
+}
+
+func manifestAcceptsKind(accepts []manifest.Kind, want string) bool {
+	for _, k := range accepts {
+		if strings.ToLower(string(k)) == want {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) describeManifestResult(id string) (actool.Result, error) {
+	m := s.manifests().Get(id)
+	if m == nil {
+		return actool.Errorf(fmt.Sprintf("unknown tool %q (call list_tools to see available ids)", id)), nil
+	}
+	status := "ready"
+	if !binaryPresent(m.Requires) {
+		status = "NOT INSTALLED"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s (%s) [category=%s, status=%s]\n", m.ID, m.Name, m.Category, status)
+	if m.Description != "" {
+		fmt.Fprintf(&b, "Description: %s\n", m.Description)
+	}
+	if len(m.Accepts) > 0 {
+		kinds := make([]string, len(m.Accepts))
+		for i, k := range m.Accepts {
+			kinds[i] = string(k)
+		}
+		fmt.Fprintf(&b, "Accepts: %s\n", strings.Join(kinds, ", "))
+	}
+	if len(m.Requires) > 0 {
+		fmt.Fprintf(&b, "Requires: %s\n", strings.Join(m.Requires, ", "))
+	}
+	timeout := m.Command.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 300
+	}
+	fmt.Fprintf(&b, "Timeout: %ds\n", timeout)
+	if m.Limits.Unit != "" || m.Limits.Param != "" {
+		fmt.Fprintf(&b, "Limits: param=%s unit=%s\n", m.Limits.Param, m.Limits.Unit)
+	}
+	if len(m.Params) == 0 {
+		b.WriteString("Params: none\n")
+		return actool.Text(b.String()), nil
+	}
+	names := make([]string, 0, len(m.Params))
+	for name := range m.Params {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	b.WriteString("Params:\n")
+	for _, name := range names {
+		p := m.Params[name]
+		var attrs []string
+		attrs = append(attrs, string(p.Type))
+		if p.Required {
+			attrs = append(attrs, "required")
+		}
+		if p.Default != "" {
+			attrs = append(attrs, "default="+p.Default)
+		}
+		if len(p.Options) > 0 {
+			attrs = append(attrs, "options="+strings.Join(p.Options, "|"))
+		}
+		fmt.Fprintf(&b, "- %s (%s): %s\n", name, strings.Join(attrs, ", "), p.Description)
+	}
+	return actool.Text(b.String()), nil
+}
+
+func (s *Server) toolDescribeManifest() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "describe_tool",
+		Description: "Return full parameters, defaults, enum options, and rate limits for one manifest tool id.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tool": strParam("Manifest tool id (for example nmap, nuclei, ffuf)"),
+			},
+			"required": []string{"tool"},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(_ context.Context, raw json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			var in struct {
+				Tool string `json:"tool"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return actool.Errorf(fmt.Sprintf("bad input: %v", err)), nil
+			}
+			id := strings.TrimSpace(in.Tool)
+			if id == "" {
+				return actool.Errorf("tool is required"), nil
+			}
+			return s.describeManifestResult(id)
+		},
+	})
+}
+
+func describeManifestTool() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name:        "describe_tool",
+		Description: "Return full parameters, defaults, enum options, and rate limits for one manifest tool id.",
+		Schema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tool": strParam("Manifest tool id (for example nmap, nuclei, ffuf)"),
+			},
+			"required": []string{"tool"},
+		},
+		ReadOnly:   func(json.RawMessage) bool { return true },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, raw json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+			s := liveManifestServer.Load()
+			if s == nil {
+				s = &Server{}
+			}
+			return s.toolDescribeManifest().Call(ctx, raw, tc)
+		},
+	})
 }
 
 // maxInstallOutput bounds what one install returns; the tail is kept because an

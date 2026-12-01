@@ -15,6 +15,7 @@ package manifest
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -97,18 +98,23 @@ type KindOrFact string
 
 // Emit declares how records become assets and facts.
 type Emit struct {
-	// Parser is json, jsonl, lines, or regex.
+	// Parser is json, jsonl, lines, regex, or xml.
 	Parser string `toml:"parser"`
-	// Source is stdout or stderr. stdout is the default.
+	// Source is stdout (default), stderr, or both.
 	Source string `toml:"source"`
 	// Records is a JSON path selecting the array to iterate, for parser=json.
 	Records string `toml:"records"`
 	// Pattern is the regex applied per line, for parser=regex. Named capture
 	// groups become record fields.
 	Pattern string `toml:"pattern"`
-	// Fields selects which record fields to keep, for parser=json/jsonl. Empty
-	// keeps everything, which is usually too much; a manifest should narrow.
+	// Fields selects which record fields to keep. Empty keeps everything.
 	Fields []string `toml:"fields"`
+	// DedupBy deduplicates parsed records using one or more comma-separated field names.
+	DedupBy string `toml:"dedup_by"`
+	// MaxRecords caps how many records are kept from a single run (0 = unlimited).
+	MaxRecords int `toml:"max_records"`
+	// MaxFieldRunes truncates individual string fields above this rune count (0 = unlimited).
+	MaxFieldRunes int `toml:"max_field_runes"`
 
 	Targets []EmitTarget `toml:"targets"`
 	Facts   []EmitFact   `toml:"facts"`
@@ -259,6 +265,17 @@ func (m *Manifest) validate() error {
 			return fmt.Errorf("%s: unknown accepts kind %q", m.ID, k)
 		}
 	}
+	switch m.Emit.Source {
+	case "", "stdout", "stderr", "both":
+	default:
+		return fmt.Errorf("%s: unknown emit.source %q (want stdout, stderr, or both)", m.ID, m.Emit.Source)
+	}
+	if m.Emit.MaxRecords < 0 {
+		return fmt.Errorf("%s: emit.max_records must not be negative", m.ID)
+	}
+	if m.Emit.MaxFieldRunes < 0 {
+		return fmt.Errorf("%s: emit.max_field_runes must not be negative", m.ID)
+	}
 	switch m.Emit.Parser {
 	case "json", "jsonl", "lines", "regex", "xml":
 	case "":
@@ -266,8 +283,13 @@ func (m *Manifest) validate() error {
 	default:
 		return fmt.Errorf("%s: unknown emit.parser %q", m.ID, m.Emit.Parser)
 	}
-	if m.Emit.Parser == "regex" && strings.TrimSpace(m.Emit.Pattern) == "" {
-		return fmt.Errorf("%s: emit.pattern is required for parser=regex", m.ID)
+	if m.Emit.Parser == "regex" {
+		if strings.TrimSpace(m.Emit.Pattern) == "" {
+			return fmt.Errorf("%s: emit.pattern is required for parser=regex", m.ID)
+		}
+		if _, err := regexp.Compile(m.Emit.Pattern); err != nil {
+			return fmt.Errorf("%s: invalid emit.pattern: %w", m.ID, err)
+		}
 	}
 	for name, p := range m.Params {
 		switch p.Type {

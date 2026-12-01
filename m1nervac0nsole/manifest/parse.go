@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,19 +21,137 @@ type Record map[string]any
 // spec. A malformed line is skipped rather than fatal: a scanner that prints a
 // banner before its JSONL must still yield the rows it did print.
 func (m *Manifest) Parse(output string) ([]Record, error) {
+	return m.ParseReader(strings.NewReader(output))
+}
+
+// ParseReader streams output from r and splits it into records according to
+// the manifest's emit spec and pre-filters (dedup_by, max_records,
+// max_field_runes).
+func (m *Manifest) ParseReader(r io.Reader) ([]Record, error) {
+	pf := newRecordFilter(m.Emit)
 	switch m.Emit.Parser {
 	case "json":
-		return m.parseJSON(output)
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read output: %w", m.ID, err)
+		}
+		rows, err := m.parseJSON(string(raw))
+		if err != nil {
+			return nil, err
+		}
+		return pf.applyAll(rows), nil
 	case "jsonl":
-		return parseJSONL(output, m.Emit.Fields)
+		return parseJSONL(r, m.Emit.Fields, pf)
 	case "lines":
-		return parseLines(output, m.Emit.Fields)
+		return parseLines(r, m.Emit.Fields, pf)
 	case "regex":
-		return parseRegex(output, m.Emit.Pattern, m.Emit.Fields)
+		return parseRegex(r, m.Emit.Pattern, m.Emit.Fields, pf)
 	case "xml":
-		return parseXML(output)
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return nil, fmt.Errorf("%s: read output: %w", m.ID, err)
+		}
+		rows, err := parseXML(string(raw))
+		if err != nil {
+			return nil, err
+		}
+		return pf.applyAll(rows), nil
 	}
 	return nil, fmt.Errorf("%s: unknown parser %q", m.ID, m.Emit.Parser)
+}
+
+type recordFilter struct {
+	dedupFields   []string
+	seen          map[string]bool
+	maxRecords    int
+	maxFieldRunes int
+}
+
+func newRecordFilter(e Emit) *recordFilter {
+	var dedup []string
+	for _, f := range strings.Split(e.DedupBy, ",") {
+		f = strings.TrimSpace(f)
+		if f != "" {
+			dedup = append(dedup, f)
+		}
+	}
+	var seen map[string]bool
+	if len(dedup) > 0 {
+		seen = map[string]bool{}
+	}
+	return &recordFilter{
+		dedupFields:   dedup,
+		seen:          seen,
+		maxRecords:    e.MaxRecords,
+		maxFieldRunes: e.MaxFieldRunes,
+	}
+}
+
+// accept filters and normalizes one record; it returns (rec, keep, stop).
+func (f *recordFilter) accept(rec Record) (Record, bool, bool) {
+	if f.maxFieldRunes > 0 {
+		for k, v := range rec {
+			if s, ok := v.(string); ok {
+				rec[k] = clipFieldRunes(s, f.maxFieldRunes)
+			}
+		}
+	}
+	if f.seen != nil {
+		var kb strings.Builder
+		hasKey := false
+		for i, name := range f.dedupFields {
+			if i > 0 {
+				kb.WriteByte('\x00')
+			}
+			if v, ok := rec[name]; ok {
+				hasKey = true
+				kb.WriteString(Scalar(v))
+			}
+		}
+		if hasKey {
+			key := kb.String()
+			if f.seen[key] {
+				return nil, false, false
+			}
+			f.seen[key] = true
+		}
+	}
+	return rec, true, false
+}
+
+func (f *recordFilter) full(count int) bool {
+	return f.maxRecords > 0 && count >= f.maxRecords
+}
+
+func (f *recordFilter) applyAll(rows []Record) []Record {
+	if f.seen == nil && f.maxRecords <= 0 && f.maxFieldRunes <= 0 {
+		return rows
+	}
+	out := make([]Record, 0, len(rows))
+	for _, rec := range rows {
+		if f.full(len(out)) {
+			break
+		}
+		norm, keep, _ := f.accept(rec)
+		if keep {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func clipFieldRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
 }
 
 func (m *Manifest) parseJSON(output string) ([]Record, error) {
@@ -74,13 +193,16 @@ func (m *Manifest) parseJSON(output string) ([]Record, error) {
 	return out, nil
 }
 
-func parseJSONL(output string, fields []string) ([]Record, error) {
+func parseJSONL(r io.Reader, fields []string, pf *recordFilter) ([]Record, error) {
 	var out []Record
-	sc := bufio.NewScanner(strings.NewReader(output))
+	sc := bufio.NewScanner(r)
 	// Scanners cap a line at 64 KiB by default; a nuclei row with a long
 	// matched-at URL and a request dump can exceed that.
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
+		if pf != nil && pf.full(len(out)) {
+			return out, nil
+		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || !strings.HasPrefix(line, "{") {
 			continue
@@ -89,41 +211,76 @@ func parseJSONL(output string, fields []string) ([]Record, error) {
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			continue
 		}
-		out = append(out, flatten(obj, fields))
+		rec := flatten(obj, fields)
+		if pf != nil {
+			var keep bool
+			rec, keep, _ = pf.accept(rec)
+			if !keep {
+				continue
+			}
+		}
+		out = append(out, rec)
+	}
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("scan jsonl: %w", err)
 	}
 	return out, nil
 }
 
-func parseLines(output string, fields []string) ([]Record, error) {
+func parseLines(r io.Reader, fields []string, pf *recordFilter) ([]Record, error) {
 	var out []Record
-	sc := bufio.NewScanner(strings.NewReader(output))
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	key := "value"
+	if len(fields) > 0 {
+		key = fields[0]
+	}
 	for sc.Scan() {
+		if pf != nil && pf.full(len(out)) {
+			return out, nil
+		}
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
 		}
 		// A lines parser keeps the value under the first declared field, so a
 		// manifest still says what the value means.
-		key := "value"
-		if len(fields) > 0 {
-			key = fields[0]
+		rec := Record{key: line}
+		if pf != nil {
+			var keep bool
+			rec, keep, _ = pf.accept(rec)
+			if !keep {
+				continue
+			}
 		}
-		out = append(out, Record{key: line})
+		out = append(out, rec)
+	}
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("scan lines: %w", err)
 	}
 	return out, nil
 }
 
-func parseRegex(output, pattern string, fields []string) ([]Record, error) {
+func parseRegex(r io.Reader, pattern string, fields []string, pf *recordFilter) ([]Record, error) {
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("emit.pattern: %w", err)
 	}
+	var keepFields map[string]bool
+	if len(fields) > 0 {
+		keepFields = make(map[string]bool, len(fields))
+		for _, f := range fields {
+			keepFields[f] = true
+		}
+	}
 	names := re.SubexpNames()
 	var out []Record
-	sc := bufio.NewScanner(strings.NewReader(output))
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for sc.Scan() {
+		if pf != nil && pf.full(len(out)) {
+			return out, nil
+		}
 		match := re.FindStringSubmatch(sc.Text())
 		if match == nil {
 			continue
@@ -133,11 +290,24 @@ func parseRegex(output, pattern string, fields []string) ([]Record, error) {
 			if i == 0 || name == "" || i >= len(match) {
 				continue
 			}
+			if keepFields != nil && !keepFields[name] {
+				continue
+			}
 			rec[name] = match[i]
 		}
 		if len(rec) > 0 {
+			if pf != nil {
+				var keep bool
+				rec, keep, _ = pf.accept(rec)
+				if !keep {
+					continue
+				}
+			}
 			out = append(out, rec)
 		}
+	}
+	if err := sc.Err(); err != nil {
+		return out, fmt.Errorf("scan regex: %w", err)
 	}
 	return out, nil
 }
