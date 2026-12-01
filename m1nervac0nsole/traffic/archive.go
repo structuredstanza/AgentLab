@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -46,13 +47,15 @@ type ArchiveExchange struct {
 }
 
 // archiveRowQuery is the shared row selection for every export: the columns the
-// manifest needs, plus the legacy path, which decides where the bodies come from.
-const archiveRowQuery = `SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,COALESCE(task_id,0)
-FROM exchanges WHERE `
+// manifest needs, plus joined SQLite bodies and the legacy path when bodies
+// live on disk.
+const archiveRowQuery = `SELECT e.id,e.ts,e.host,e.method,e.url_template,e.url,e.status,e.content_type,e.req_len,e.resp_len,e.path,COALESCE(e.task_id,0),
+COALESCE(b.req_head,''),b.req_body,b.req_blob,COALESCE(b.resp_head,''),b.resp_body,b.resp_blob,b.id IS NOT NULL
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id WHERE `
 
-// ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// ExportHosts writes an exact-host snapshot to dir. It holds a shared blob lock
+// and a SQLite WAL read snapshot, so each body and its index row come from one
+// consistent point in time without stalling live capture.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
@@ -62,7 +65,7 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		return 0, nil
 	}
 	placeholders, args := inClause(unique)
-	ids, err := t.exportSnapshot(dir, archiveRowQuery+`host IN (`+placeholders+`) ORDER BY ts,id`, args...)
+	ids, err := t.exportSnapshot(dir, archiveRowQuery+`e.host IN (`+placeholders+`) ORDER BY e.ts,e.id`, args...)
 	return int64(len(ids)), err
 }
 
@@ -77,7 +80,7 @@ func (t *Traffic) ExportTask(taskID int64, dir string) (n int64, ids []string, e
 	if taskID <= 0 {
 		return 0, nil, errors.New("task id must be positive")
 	}
-	ids, err = t.exportSnapshot(dir, archiveRowQuery+`task_id=? ORDER BY ts,id`, taskID)
+	ids, err = t.exportSnapshot(dir, archiveRowQuery+`e.task_id=? ORDER BY e.ts,e.id`, taskID)
 	return int64(len(ids)), ids, err
 }
 
@@ -89,9 +92,14 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		return nil, err
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
-	rows, err := t.db.Query(query, args...)
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
+	tx, err := t.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	rows, err := tx.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -112,14 +120,14 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 	for rows.Next() {
 		var item ArchiveExchange
 		var legacyPath string
+		var reqBlob, respBlob sql.NullString
+		var hasBody bool
 		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.TaskID); err != nil {
+			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.TaskID,
+			&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob, &hasBody); err != nil {
 			return nil, err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
-FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
-		if errors.Is(err, sql.ErrNoRows) && legacyPath != "" {
+		if !hasBody && legacyPath != "" {
 			if err := func() error {
 				request, err := t.openLegacySide(legacyPath, "request.http", int64(item.ReqLen))
 				if err != nil {
@@ -142,8 +150,8 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 			}(); err != nil {
 				return nil, err
 			}
-		} else if err != nil {
-			return nil, err
+		} else if !hasBody {
+			return nil, sql.ErrNoRows
 		} else {
 			item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
 		}
@@ -230,6 +238,8 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if snapshot.Version != 1 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
+	t.blobMu.Lock()
+	defer t.blobMu.Unlock()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	listed := make(map[string]bool, len(snapshot.Blobs))

@@ -35,15 +35,19 @@ func (s State) Open() bool { return time.Now().Before(s.OpenUntil) }
 // softTripAfter is the DEFAULT number of consecutive TRANSIENT failures (429 /
 // 5xx / network) that trip the breaker. Deterministic failures (no credit, bad
 // key) trip on the first regardless. Overridable via Registry.SetPolicy.
-const softTripAfter = 3
+const (
+	softTripAfter = 3
+	halfOpenLease = 2 * time.Minute
+)
 
 // Registry holds the circuit-breaker state of every profile, keyed by profile id.
 // It is process-wide and outlives any single Pool instance, so rebuilding the pool
 // (saving an unrelated profile, toggling a setting) never clears what we've learned
 // about which backends are broken.
 type Registry struct {
-	mu sync.Mutex
-	m  map[int64]*State
+	mu      sync.Mutex
+	m       map[int64]*State
+	probing map[int64]time.Time
 
 	// persist / forget mirror state to the DB so a cooling-off window survives a
 	// restart. Both may be nil (no DB); both are called off the hot path.
@@ -90,7 +94,12 @@ func (r *Registry) coolFor(trips int) time.Duration {
 
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
+	return &Registry{
+		m:       map[int64]*State{},
+		probing: map[int64]time.Time{},
+		persist: persist,
+		forget:  forget,
+	}
 }
 
 // Restore seeds state loaded from the DB at startup (bypasses persistence).
@@ -114,10 +123,42 @@ func (r *Registry) Get(id int64) State {
 // IsOpen reports whether a profile is in its cooling-off window.
 func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
 
+// TryAcquire checks whether a profile should be skipped and, for a half-open
+// profile whose cooling-off window just elapsed, grants a single-flight probe
+// lease so concurrent callers do not stampede recovery.
+func (r *Registry) TryAcquire(id int64) (skip, halfOpen bool, release func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st := r.m[id]
+	if st == nil || st.OpenUntil.IsZero() {
+		return false, false, nil
+	}
+	now := time.Now()
+	if now.Before(st.OpenUntil) {
+		return true, false, nil
+	}
+	if until, busy := r.probing[id]; busy && now.Before(until) {
+		return true, false, nil
+	}
+	if r.probing == nil {
+		r.probing = map[int64]time.Time{}
+	}
+	r.probing[id] = now.Add(halfOpenLease)
+	var once sync.Once
+	return false, true, func() {
+		once.Do(func() {
+			r.mu.Lock()
+			delete(r.probing, id)
+			r.mu.Unlock()
+		})
+	}
+}
+
 // Pass records a successful call: clears the failure counters so a profile that
 // recovers is fully trusted again (and drops the persisted row).
 func (r *Registry) Pass(id int64) {
 	r.mu.Lock()
+	delete(r.probing, id)
 	st := r.m[id]
 	if st == nil || (st.Fails == 0 && st.Trips == 0 && st.OpenUntil.IsZero()) {
 		r.mu.Unlock()
@@ -137,6 +178,7 @@ func (r *Registry) Pass(id int64) {
 // true when this call is what opened the breaker, so the caller can log it once.
 func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 	r.mu.Lock()
+	delete(r.probing, id)
 	st := r.m[id]
 	if st == nil {
 		st = &State{}
@@ -165,6 +207,7 @@ func (r *Registry) Trip(id int64, errMsg string, hard bool) (tripped bool) {
 func (r *Registry) Reset(id int64) {
 	r.mu.Lock()
 	delete(r.m, id)
+	delete(r.probing, id)
 	forget := r.forget
 	r.mu.Unlock()
 	if forget != nil {

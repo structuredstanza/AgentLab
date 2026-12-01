@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"iter"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/structuredstanza/norma/llm"
 )
@@ -366,5 +368,108 @@ func TestExpiredWindowIsClosed(t *testing.T) {
 	reg.Restore(1, State{Trips: 1, OpenUntil: time.Now().Add(-time.Second)})
 	if reg.IsOpen(1) {
 		t.Fatal("expired window should read as closed")
+	}
+}
+
+// Complete must preserve breaker state on non-failover errors (ctx cancel / 400).
+func TestCompleteCancelPreservesBreakerState(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	reg.Trip(1, "429", false)
+	reg.Trip(1, "429", false)
+	a := &fakeProv{name: "a", errs: []error{context.Canceled}}
+	b := okProv("b", "ok")
+	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, _, err := p.Complete(ctx, llm.CompletionRequest{})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := reg.Get(1).Fails; got != 2 {
+		t.Fatalf("Fails = %d, want 2 preserved", got)
+	}
+}
+
+func TestTrimErrPreservesUTF8(t *testing.T) {
+	// 299 ASCII bytes + a 3-byte UTF-8 rune ("é" is 2 bytes, "中" is 3 bytes) straddling 300.
+	msg := strings.Repeat("a", 299) + "中trailing"
+	got := trimErr(errors.New(msg))
+	if !utf8.ValidString(got) {
+		t.Fatalf("trimErr produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Fatalf("trimErr missing ellipsis: %q", got)
+	}
+}
+
+func TestEstimateTokensCountsSchemaProperties(t *testing.T) {
+	props := make(map[string]any, 40)
+	for i := range 40 {
+		props[fmt.Sprintf("p%d", i)] = map[string]any{"type": "string"}
+	}
+	req := llm.CompletionRequest{
+		Tools: []llm.ToolSchema{{
+			Name:        "big",
+			InputSchema: map[string]any{"type": "object", "properties": props},
+		}},
+	}
+	if est := estimateTokens(req); est < 1000 {
+		t.Fatalf("estimateTokens = %d, want >= 1000 for 40 properties", est)
+	}
+}
+
+type blockingProv struct {
+	started chan struct{}
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingProv) Stream(ctx context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		if b.calls.Add(1) == 1 {
+			close(b.started)
+			<-b.release
+		}
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "a"}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+	}
+}
+
+func (b *blockingProv) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	return llm.Message{}, "", llm.Usage{}, nil
+}
+
+// Only one caller probes an expired half-open breaker at a time while others fail over.
+func TestHalfOpenProbeIsSingleFlight(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	reg.Restore(1, State{Trips: 1, OpenUntil: time.Now().Add(-time.Second)})
+	primary := &blockingProv{started: make(chan struct{}), release: make(chan struct{})}
+	backup := okProv("b", "backup")
+	p := New([]*Member{member(1, "a", 10, primary), member(2, "b", 5, backup)}, reg)
+
+	firstDone := make(chan string, 1)
+	go func() {
+		txt, _ := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+		firstDone <- txt
+	}()
+	<-primary.started
+
+	txt, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if err != nil {
+		t.Fatalf("concurrent fallback failed: %v", err)
+	}
+	if txt != "backup" {
+		t.Fatalf("concurrent caller got %q, want backup while probe is in flight", txt)
+	}
+	close(primary.release)
+	if got := <-firstDone; got != "a" {
+		t.Fatalf("probing caller got %q, want a", got)
+	}
+	if got := primary.calls.Load(); got != 1 {
+		t.Fatalf("primary calls = %d, want 1", got)
+	}
+	if st := p.Stats(); st.HalfOpenProbes != 1 {
+		t.Fatalf("HalfOpenProbes = %d, want 1", st.HalfOpenProbes)
 	}
 }

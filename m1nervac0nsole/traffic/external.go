@@ -82,20 +82,21 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 		respHead += partialMarker + "\n"
 	}
 
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
 
-	// Bodies are spilled before the transaction opens, matching record().
+	// Bodies are spilled before the SQLite write lock opens, matching record().
 	reqB := t.spill([]byte(e.RequestBody), e.RequestHeaders["content-type"])
 	respB := t.spill([]byte(e.ResponseBody), respCT)
 	// A body cut at the capture reserve is labelled like any other partial, so
 	// the row stays exportable instead of reading as a truncated body.
 	respHead += cutMarker(reqB, respB)
 
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%08d", now.Unix(), n) // no modulo: keeps every id unique
+	id := t.nextExchangeID(now)
 
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	// An ingested exchange carries no session: the extension posts over the API,
 	// not through the proxy, so no run owns it and task_id stays NULL.
 	if err := t.insertExchange(id, now.Unix(), 0, host, method, db.TemplatePath(u.EscapedPath()), u.String(), status, respCT, len(e.RequestBody), respLen, reqHead, reqB, respHead, respB); err != nil {

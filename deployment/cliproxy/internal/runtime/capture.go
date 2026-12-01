@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/structuredstanza/cliproxyhost/internal/contract"
@@ -25,14 +27,30 @@ const (
 	// captureSegmentBytes bounds one segment; a long engagement rotates instead
 	// of growing a single file without limit.
 	captureSegmentBytes = 64 << 20
+	captureQueueCap     = 256
+	captureSyncInterval = 500 * time.Millisecond
 )
 
+type captureOp struct {
+	line  []byte
+	flush chan error
+}
+
 type captureStore struct {
-	mu       sync.Mutex
-	dir      string
-	file     *os.File
-	size     int64
-	limit    int64
+	dir    string
+	file   *os.File
+	bw     *bufio.Writer
+	size   int64
+	limit  atomic.Int64
+	dirty  bool
+	ch     chan captureOp
+	done   chan struct{}
+	closed atomic.Bool
+
+	closeOnce sync.Once
+	closeErr  error
+
+	reqMu    sync.Mutex
 	requests map[requestKey][]byte
 }
 
@@ -51,12 +69,21 @@ func newCaptureStore(root string) (*captureStore, error) {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return nil, err
 	}
-	c := &captureStore{dir: dir, limit: captureSegmentBytes, requests: make(map[requestKey][]byte)}
+	c := &captureStore{
+		dir:      dir,
+		ch:       make(chan captureOp, captureQueueCap),
+		done:     make(chan struct{}),
+		requests: make(map[requestKey][]byte),
+	}
+	c.limit.Store(captureSegmentBytes)
 	if err := c.open(); err != nil {
 		return nil, err
 	}
+	go c.writerLoop()
 	return c, nil
 }
+
+func (c *captureStore) setLimit(n int64) { c.limit.Store(n) }
 
 // open rotates whatever a previous run left behind, then starts a fresh active
 // file: a restart must not append to a segment an export already captured.
@@ -82,7 +109,9 @@ func (c *captureStore) open() error {
 		return err
 	}
 	c.file = f
+	c.bw = bufio.NewWriterSize(f, 64*1024)
 	c.size = 0
+	c.dirty = false
 	return nil
 }
 
@@ -126,13 +155,21 @@ func (c *captureStore) segmentName() (string, error) {
 	return "", errors.New("could not reserve a capture segment name")
 }
 
-// rotateActive closes the active stream, moves it aside and opens a new one.
+// rotateActive flushes and closes the active stream, moves it aside and opens a new one.
 func (c *captureStore) rotateActive() error {
-	path := c.file.Name()
-	if err := c.file.Sync(); err != nil {
-		return err
+	if c.file == nil {
+		return c.open()
 	}
-	if err := c.file.Close(); err != nil {
+	path := c.file.Name()
+	var flushErr error
+	if c.bw != nil {
+		flushErr = c.bw.Flush()
+	}
+	syncErr := c.file.Sync()
+	closeErr := c.file.Close()
+	c.file = nil
+	c.bw = nil
+	if err := errors.Join(flushErr, syncErr, closeErr); err != nil {
 		return err
 	}
 	if err := c.rotate(path); err != nil {
@@ -141,31 +178,125 @@ func (c *captureStore) rotateActive() error {
 	return c.open()
 }
 
-func (c *captureStore) Record(rec privacy.Record) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.size >= c.limit {
-		if err := c.rotateActive(); err != nil {
-			return errors.New("capture persistence failed")
+func (c *captureStore) writerLoop() {
+	defer close(c.done)
+	ticker := time.NewTicker(captureSyncInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case op, ok := <-c.ch:
+			if !ok {
+				_ = c.flushAndSync()
+				if c.file != nil {
+					_ = c.file.Close()
+					c.file = nil
+					c.bw = nil
+				}
+				return
+			}
+			c.handleOp(op)
+		drain:
+			for {
+				select {
+				case next, ok := <-c.ch:
+					if !ok {
+						_ = c.flushAndSync()
+						if c.file != nil {
+							_ = c.file.Close()
+							c.file = nil
+							c.bw = nil
+						}
+						return
+					}
+					c.handleOp(next)
+				default:
+					break drain
+				}
+			}
+			if c.bw != nil {
+				_ = c.bw.Flush()
+			}
+		case <-ticker.C:
+			if c.dirty && c.file != nil {
+				_ = c.flushAndSync()
+			}
 		}
+	}
+}
+
+func (c *captureStore) handleOp(op captureOp) {
+	if op.flush != nil {
+		op.flush <- c.flushAndSync()
+		return
+	}
+	if c.file == nil || c.size >= c.limit.Load() {
+		if err := c.rotateActive(); err != nil {
+			return
+		}
+	}
+	if c.bw == nil {
+		c.bw = bufio.NewWriterSize(c.file, 64*1024)
+	}
+	n, err := c.bw.Write(op.line)
+	c.size += int64(n)
+	if err == nil {
+		c.dirty = true
+	}
+}
+
+func (c *captureStore) flushAndSync() error {
+	if c.file == nil {
+		return nil
+	}
+	if c.bw != nil {
+		if err := c.bw.Flush(); err != nil {
+			return err
+		}
+	}
+	if c.dirty {
+		if err := c.file.Sync(); err != nil {
+			return err
+		}
+		c.dirty = false
+	}
+	return nil
+}
+
+func (c *captureStore) Flush() error {
+	if c.closed.Load() {
+		return nil
+	}
+	errCh := make(chan error, 1)
+	c.ch <- captureOp{flush: errCh}
+	return <-errCh
+}
+
+func (c *captureStore) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.ch)
+		<-c.done
+	})
+	return c.closeErr
+}
+
+func (c *captureStore) Record(rec privacy.Record) error {
+	if c.closed.Load() {
+		return errors.New("capture persistence failed")
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
 		return errors.New("capture persistence failed")
 	}
 	line = append(line, '\n')
-	n, err := c.file.Write(line)
-	c.size += int64(n)
-	if err != nil {
-		return errors.New("capture persistence failed")
-	}
-	if err := c.file.Sync(); err != nil {
-		return errors.New("capture persistence failed")
-	}
 	if rec.Direction == privacy.DirectionRequest {
 		key := requestKey{provider: rec.Provider, profile: rec.Profile, model: rec.Model, session: rec.SessionID}
+		c.reqMu.Lock()
 		c.requests[key] = append(c.requests[key][:0], rec.Body...)
+		c.reqMu.Unlock()
 	}
+	c.ch <- captureOp{line: line}
 	return nil
 }
 
@@ -176,8 +307,8 @@ func (c *captureStore) captured(ctx context.Context) ([]byte, bool) {
 	}
 	b := turn.binding
 	key := requestKey{provider: b.Provider, profile: b.Profile, model: b.Model, session: b.SessionID}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.reqMu.Lock()
+	defer c.reqMu.Unlock()
 	body, ok := c.requests[key]
 	if !ok {
 		return nil, false
@@ -186,12 +317,9 @@ func (c *captureStore) captured(ctx context.Context) ([]byte, bool) {
 	return body, true
 }
 
-func (c *captureStore) clearProfile(profile contract.ProfileID) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for key := range c.requests {
-		if key.profile == profile {
-			delete(c.requests, key)
-		}
-	}
+func (c *captureStore) clearRequest(b contract.Binding) {
+	key := requestKey{provider: b.Provider, profile: b.Profile, model: b.Model, session: b.SessionID}
+	c.reqMu.Lock()
+	delete(c.requests, key)
+	c.reqMu.Unlock()
 }

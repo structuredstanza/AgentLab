@@ -528,3 +528,10 @@ func TestValidateRule(t *testing.T) {
 		}
 	}
 }
+
+func TestResearchRefusesZoneScopedProtectedIPv6(t *testing.T) {
+	d := Decide(PurposeResearch, State{}, Destination{Scheme: "http", Host: "fe80::1%eth0", Port: 80, Protocol: "http"}, nil)
+	if d.Allow || d.Stage != StagePolicy {
+		t.Fatalf("Decide(fe80::1%%eth0) = %+v, want policy refusal", d)
+	}
+}

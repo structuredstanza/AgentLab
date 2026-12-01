@@ -172,9 +172,17 @@ func (t *Transport) putState(connCtx *mproxy.ConnContext, st *connState) {
 
 func (t *Transport) dropState(id string) {
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	st := t.conns[id]
 	delete(t.conns, id)
+	t.mu.Unlock()
+	if st != nil && st.up != nil {
+		st.up.closeIdle()
+	}
 }
+
+// DropSession closes every pooled origin connection belonging to one session
+// ID without disturbing other live sessions.
+func (t *Transport) DropSession(id string) { t.dropSession(id) }
 
 // session returns the session a request runs under. A request inside an
 // intercepted tunnel uses the session its CONNECT was issued, so a later header

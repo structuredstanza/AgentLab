@@ -2,13 +2,16 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/structuredstanza/cliproxyhost/internal/contract"
+	"github.com/structuredstanza/cliproxyhost/internal/lifecycle"
 	"github.com/structuredstanza/cliproxyhost/internal/privacy"
+	"github.com/structuredstanza/cliproxyhost/internal/store"
 )
 
 func TestOAuthOriginGates(t *testing.T) {
@@ -52,7 +55,7 @@ func TestCaptureStorePersistsRawTruncatedResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer captures.file.Close()
+	defer captures.Close()
 
 	body := []byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n")
 	if err := captures.Record(privacy.Record{
@@ -69,6 +72,9 @@ func TestCaptureStorePersistsRawTruncatedResponse(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := captures.Flush(); err != nil {
+		t.Fatal(err)
+	}
 	raw, err := os.ReadFile(filepath.Join(root, "captures", "native-sse.ndjson"))
 	if err != nil {
 		t.Fatal(err)
@@ -80,4 +86,51 @@ func TestCaptureStorePersistsRawTruncatedResponse(t *testing.T) {
 	if got.Direction != privacy.DirectionResponse || !bytes.Equal(got.Body, body) || got.Complete || !got.Truncated {
 		t.Fatalf("captured source response = %#v; body or completion metadata was lost", got)
 	}
+}
+
+func TestRuntimeAcquireAllowsConcurrentSameProfileTurns(t *testing.T) {
+	root := t.TempDir()
+	st, err := store.New(filepath.Join(root, "profiles"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	captures, err := newCaptureStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer captures.Close()
+	r := &Runtime{
+		store:        st,
+		lifecycle:    lifecycle.New(st, nil),
+		captures:     captures,
+		refreshLocks: make(map[refreshKey]*sync.Mutex),
+	}
+
+	ctx1, rel1, err := r.acquire(context.Background(), "1")
+	if err != nil {
+		t.Fatalf("first acquire: %v", err)
+	}
+	ctx2, rel2, err := r.acquire(context.Background(), "1")
+	if err != nil {
+		rel1()
+		t.Fatalf("second concurrent acquire on same profile: %v", err)
+	}
+
+	b1 := contract.Binding{Provider: contract.ProviderClaude, Model: "m", Profile: "1", SessionID: "s1", CredentialID: "c"}
+	b2 := contract.Binding{Provider: contract.ProviderClaude, Model: "m", Profile: "1", SessionID: "s2", CredentialID: "c"}
+	ctx1 = r.turn(ctx1, b1, nil)
+	ctx2 = r.turn(ctx2, b2, nil)
+	if err := captures.Record(privacy.Record{Direction: privacy.DirectionRequest, Provider: b1.Provider, Profile: b1.Profile, Model: b1.Model, SessionID: b1.SessionID, Body: []byte(`{"turn":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := captures.Record(privacy.Record{Direction: privacy.DirectionRequest, Provider: b2.Provider, Profile: b2.Profile, Model: b2.Model, SessionID: b2.SessionID, Body: []byte(`{"turn":2}`)}); err != nil {
+		t.Fatal(err)
+	}
+	// Releasing turn 1 must not clear turn 2's captured request.
+	rel1()
+	got2, ok := captures.captured(ctx2)
+	if !ok || string(got2) != `{"turn":2}` {
+		t.Fatalf("turn 2 captured request = %q (ok=%v), want %q", got2, ok, `{"turn":2}`)
+	}
+	rel2()
 }

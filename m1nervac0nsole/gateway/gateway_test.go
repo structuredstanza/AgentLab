@@ -847,3 +847,162 @@ func TestPlainHTTPNoCredentialIsChallenged(t *testing.T) {
 		t.Fatalf("origin served %d requests, want 1 (only the resolved credential)", got)
 	}
 }
+
+func TestDropStateClosesIdleUpstreamConnections(t *testing.T) {
+	var closed atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr := newTestTransport(t, &testSource{st: loopbackState()})
+	connCtx := testConnContext()
+	conn, err := tr.Dial(context.Background(), connCtx, connectRequest(t, srv.Listener.Addr().String()))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	uc, _, err := tr.Handshake(context.Background(), connCtx, conn, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Handshake: %v", err)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/one", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tr.RoundTrip(context.Background(), connCtx, req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	io.Copy(io.Discard, res.Body)
+	res.Body.Close()
+
+	// Closing trackedConn triggers dropState, which must close idle connections on st.up.
+	uc.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for closed.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if closed.Load() == 0 {
+		t.Fatal("origin connection remained open after dropState")
+	}
+}
+
+func TestDropSessionPreservesOtherSessions(t *testing.T) {
+	var handshakes atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	srv.TLS = &tls.Config{
+		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+			handshakes.Add(1)
+			return nil, nil
+		},
+	}
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	tr := newTestTransport(t, &testSource{st: loopbackState()}, func(c *Config) {
+		c.SessionFor = func(req *http.Request) (netpolicy.Session, bool) {
+			s := testSession()
+			s.ID = req.Header.Get("X-Session")
+			return s, true
+		}
+	})
+	hit := func(session string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/x", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Session", session)
+		res, err := tr.RoundTrip(context.Background(), testConnContext(), req)
+		if err != nil {
+			t.Fatalf("RoundTrip: %v", err)
+		}
+		io.Copy(io.Discard, res.Body)
+		res.Body.Close()
+	}
+
+	hit("sess-a")
+	hit("sess-b")
+	if got := handshakes.Load(); got != 2 {
+		t.Fatalf("initial handshakes = %d, want 2", got)
+	}
+	tr.DropSession("sess-a")
+	hit("sess-b")
+	if got := handshakes.Load(); got != 2 {
+		t.Fatalf("handshakes after dropping sess-a = %d, want 2 (sess-b must stay pooled)", got)
+	}
+	hit("sess-a")
+	if got := handshakes.Load(); got != 3 {
+		t.Fatalf("handshakes after re-hitting sess-a = %d, want 3", got)
+	}
+}
+
+func TestPooledDNSRevalidatesResolvedAddresses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	// Start with a research session targeting a hostname; resolve it to a
+	// simulated public IP via a custom pool entry, then verify Target changes are
+	// enforced on cached pooled requests.
+	src := &testSource{st: netpolicy.State{
+		Revision: 1,
+		Rules: []netpolicy.Rule{
+			{ID: 1, Effect: "include", Pattern: "app.example", Protocol: "any", Authorized: true},
+		},
+	}}
+	tr := newTestTransport(t, src, func(c *Config) {
+		c.SessionFor = func(*http.Request) (netpolicy.Session, bool) {
+			return netpolicy.Session{ID: "research-1", Purpose: netpolicy.PurposeResearch, Revision: 1}, true
+		}
+	})
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	key := poolKey{session: "research-1", revision: 1, authority: fmt.Sprintf("app.example:%d", port)}
+	tr.mu.Lock()
+	tr.pool[key] = &poolEntry{
+		up:       newUpstream("", nil, tr.redialFor(netpolicy.Session{ID: "research-1", Purpose: netpolicy.PurposeResearch, Revision: 1}, netpolicy.Destination{Scheme: "http", Host: "app.example", Port: port, Protocol: "http"}, []net.IP{net.ParseIP("93.184.216.34")})),
+		resolved: []net.IP{net.ParseIP("93.184.216.34")},
+	}
+	tr.mu.Unlock()
+
+	src.set(netpolicy.State{Revision: 1, Targets: []string{"93.184.216.34/32"}})
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fmt.Sprintf("http://app.example:%d/x", port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := tr.RoundTrip(context.Background(), testConnContext(), req)
+	if err != nil {
+		t.Fatalf("RoundTrip: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusForbidden || res.Header.Get(HeaderStage) != netpolicy.StageDNS {
+		t.Fatalf("got status=%d stage=%q, want 403/%s", res.StatusCode, res.Header.Get(HeaderStage), netpolicy.StageDNS)
+	}
+}
+
+func TestDialPinnedFallsBackPastUnreachableAddress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	port := srv.Listener.Addr().(*net.TCPAddr).Port
+	tr := newTestTransport(t, &testSource{st: loopbackState()})
+
+	// ::1 has no listener on srv's IPv4-only socket, so dialPinned must fall
+	// through to 127.0.0.1.
+	conn, err := tr.dialPinned(context.Background(), []net.IP{net.ParseIP("::1"), net.ParseIP("127.0.0.1")}, port)
+	if err != nil {
+		t.Fatalf("dialPinned: %v", err)
+	}
+	conn.Close()
+}

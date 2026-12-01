@@ -112,7 +112,8 @@ func New(rawURL, token string) (*Client, error) {
 		// does not: it prefills the whole prompt before the first frame, which on a long
 		// conversation takes minutes. Aborting at 60s failed turns that were progressing.
 		ResponseHeaderTimeout: headerTimeout(),
-		MaxIdleConns:          4,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       90 * time.Second,
 	}
 	return &Client{base: u, token: token, http: &http.Client{Transport: tr}}, nil
