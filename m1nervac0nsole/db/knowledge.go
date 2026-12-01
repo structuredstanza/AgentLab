@@ -318,12 +318,19 @@ WHERE scope='task' AND task_id=$1 AND source<>'operator'`, in.TaskID).Scan(&coun
 INSERT INTO knowledge_entries(scope,company_id,task_id,kind,title,body,tags,status,source,origin_task_id,origin_intent_id)
 VALUES($1,NULLIF($2,0),NULLIF($3,0),$4,$5,$6,COALESCE($7::text[],'{}'::text[]),$8,$9,NULLIF($10,0),$11)
 ON CONFLICT (task_id, lower(title)) WHERE scope='task'
-DO UPDATE SET body=EXCLUDED.body, tags=EXCLUDED.tags, updated_at=now()
-WHERE EXCLUDED.source = 'operator' OR knowledge_entries.source <> 'operator'
+DO UPDATE SET kind=EXCLUDED.kind, body=EXCLUDED.body, tags=EXCLUDED.tags, updated_at=now()
+WHERE (EXCLUDED.source = 'operator' OR knowledge_entries.source <> 'operator')
+  AND (EXCLUDED.source = 'operator' OR knowledge_entries.status <> 'retired')
 RETURNING `+knowledgeColumns,
 		in.Scope, in.CompanyID, in.TaskID, in.Kind, in.Title, in.Body, in.Tags, in.Status, in.Source, in.OriginTaskID, in.OriginIntentID)
 	entry, err := scanKnowledge(row)
 	if errors.Is(err, sql.ErrNoRows) {
+		var existingStatus string
+		if qErr := d.QueryRowContext(ctx, `
+SELECT status FROM knowledge_entries
+WHERE scope='task' AND task_id=$1 AND lower(title)=lower($2)`, in.TaskID, in.Title).Scan(&existingStatus); qErr == nil && existingStatus == "retired" {
+			return KnowledgeEntry{}, 0, fmt.Errorf("knowledge title %q is retired: %w", in.Title, ErrMemoryInvalid)
+		}
 		return KnowledgeEntry{}, 0, fmt.Errorf("knowledge title %q is owned by the operator: %w", in.Title, ErrMemoryInvalid)
 	}
 	if err != nil {
@@ -847,11 +854,33 @@ func (d *DB) UpdateKnowledge(ctx context.Context, id int64, p KnowledgePatch) (K
 	tags, n = memoryScrubTags(tags)
 	redactions += n
 	if cur.Scope != "task" {
-		// Same rule as AddKnowledge: a non-task entry has no origin task, so
-		// IP literals and emails are generalised on every write.
-		redactions += memoryGeneralise(&title, &body)
-		tags, n = memoryGeneraliseTags(tags)
-		redactions += n
+		// Non-task entries carry no target-specific strings: when promoted from an
+		// origin task, re-apply that task's identifiers if the task still exists.
+		if cur.OriginTaskID > 0 {
+			ids, err := d.TaskScopeIdentifiers(ctx, cur.OriginTaskID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return KnowledgeEntry{}, 0, err
+			}
+			if err == nil {
+				sc := newIdentifierScrubber(ids)
+				title, n = sc.scrub(title)
+				redactions += n
+				body, n = sc.scrub(body)
+				redactions += n
+				for i := range tags {
+					tags[i], n = sc.scrub(tags[i])
+					redactions += n
+				}
+			} else {
+				redactions += memoryGeneralise(&title, &body)
+				tags, n = memoryGeneraliseTags(tags)
+				redactions += n
+			}
+		} else {
+			redactions += memoryGeneralise(&title, &body)
+			tags, n = memoryGeneraliseTags(tags)
+			redactions += n
+		}
 	}
 
 	row := d.QueryRowContext(ctx, `
@@ -874,33 +903,43 @@ RETURNING `+knowledgeColumns, id, title, body, kind, status, tags)
 type identifierScrubber []*regexp.Regexp
 
 func newIdentifierScrubber(identifiers []string) identifierScrubber {
-	out := make(identifierScrubber, 0, len(identifiers))
-	for _, id := range identifiers {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
-		}
-		out = append(out, regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(id)+`\b`))
-	}
-	return out
+	return identifierScrubber(compileTargetIdentifiers(identifiers))
 }
 
-// scrub applies the identifier passes in ScrubTargetIdentifiers' order, then
-// the shared IP and email pass, so the preview counts exactly what a promotion
-// rewrites.
+// scrub delegates to scrubWithIdentifiers so promotion preview and
+// ScrubTargetIdentifiers share one canonical implementation.
 func (s identifierScrubber) scrub(text string) (string, int) {
-	total := 0
-	for _, re := range s {
-		var n int
-		text, n = scrubEach(text, re, func([]string) string { return scrubTarget })
-		total += n
+	return scrubWithIdentifiers(text, s)
+}
+
+// ListEnvironmentKnowledge returns up to limit adopted environment-scoped
+// entries, newest first, without issuing a pagination COUNT(*) query.
+func (d *DB) ListEnvironmentKnowledge(ctx context.Context, limit int) ([]KnowledgeEntry, error) {
+	if limit <= 0 {
+		limit = 2
 	}
-	var n int
-	text, n = scrubIPLiterals(text)
-	total += n
-	text, n = scrubEach(text, emailRE, func([]string) string { return scrubEmail })
-	total += n
-	return text, total
+	rows, err := d.QueryContext(ctx, `
+SELECT `+knowledgeColumns+`
+FROM knowledge_entries
+WHERE scope='environment' AND status='adopted'
+ORDER BY created_at DESC, id DESC
+LIMIT $1`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list environment knowledge: %w", err)
+	}
+	defer rows.Close()
+	out := []KnowledgeEntry{}
+	for rows.Next() {
+		e, err := scanKnowledge(rows)
+		if err != nil {
+			return nil, fmt.Errorf("list environment knowledge: %w", err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list environment knowledge: %w", err)
+	}
+	return out, nil
 }
 
 // promotionScrub applies the exact scrubbing a promotion performs, in the

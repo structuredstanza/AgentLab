@@ -1903,3 +1903,134 @@ class FailedRunKeepsThePreviousDataset(ExportTest):
 
         with open(train_path, encoding="utf-8") as f:
             self.assertEqual(f.read(), before, "an aborted run replaced the previous train.jsonl")
+
+
+class HardenedRedactionSpillsAndContrastivePairs(ExportTest):
+    def test_short_secrets_json_cookie_jwt_and_url_userinfo_are_redacted(self):
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signaturepart"
+        text = (
+            '{"Cookie": "sid=abc123", "next": 1} '
+            "pwd=abc https://alice:s3cr3t@app.internal/login " + jwt
+        )
+        raw = json.dumps({"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
+        req = {
+            "system": [],
+            "messages": [{"role": "user", "content": [{"type": "text", "text": text}]}],
+            "max_tokens": 100,
+        }
+        counts, train, rejects = self._export([_record("sec1", raw, text="ok", request=req)])
+        self.assertEqual(counts["exported"], 1, rejects)
+        out_str = json.dumps(train[0])
+        for secret in ("sid=abc123", "=abc", "s3cr3t", jwt):
+            self.assertNotIn(secret, out_str)
+        self.assertIn('"next": 1', train[0]["messages"][0]["content"])
+
+    def test_openai_sse_merges_split_id_and_name_deltas(self):
+        frames = [
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "call_split", "function": {"name": ""}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"name": "bash", "arguments": '{"c'}}]}}]},
+            {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'md":"id"}'}}]}}]},
+            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+        ]
+        rec = _record("split1", _sse_data(frames), text="", stop="tool_use")
+        counts, train, rejects = self._export([rec])
+        self.assertEqual(counts["exported"], 1, rejects)
+        tc = self._target(train[0])["tool_calls"][0]
+        self.assertEqual(tc["id"], "call_split")
+        self.assertEqual(tc["function"]["name"], "bash")
+        self.assertEqual(json.loads(tc["function"]["arguments"]), {"cmd": "id"})
+
+    def test_abort_preserves_previous_rejects_and_reasoning_sidecars(self):
+        bad = _record("bad1", "not-json", text="x")
+        with open(os.path.join(self.raw, et.RECORDS_FILE), "w", encoding="utf-8") as f:
+            f.write(json.dumps(bad) + "\n")
+        et.export(self.raw, self.out)
+        with open(os.path.join(self.raw, et.REJECTS_FILE), encoding="utf-8") as f:
+            before_rejects = f.read()
+        with open(os.path.join(self.raw, et.REASONING_FILE), encoding="utf-8") as f:
+            before_sidecar = f.read()
+
+        real = et._write_lines
+
+        def abort(*_args, **_kwargs):
+            raise SystemExit(1)
+
+        et._write_lines = abort
+        try:
+            with self.assertRaises(SystemExit):
+                et.export(self.raw, self.out)
+        finally:
+            et._write_lines = real
+
+        with open(os.path.join(self.raw, et.REJECTS_FILE), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before_rejects)
+        with open(os.path.join(self.raw, et.REASONING_FILE), encoding="utf-8") as f:
+            self.assertEqual(f.read(), before_sidecar)
+
+    def test_spill_recovery_restores_truncated_raw_response(self):
+        spill_dir = os.path.join(self.raw, "llm_spills")
+        os.mkdir(spill_dir)
+        long_text = "A" * 1024
+        full_raw = json.dumps({"content": [{"type": "text", "text": long_text}], "stop_reason": "end_turn"})
+        digest = hashlib.sha256(full_raw.encode("utf-8")).hexdigest()
+        spill_name = f"{digest}.raw"
+        with open(os.path.join(spill_dir, spill_name), "wb") as f:
+            f.write(full_raw.encode("utf-8"))
+
+        rec = _record(
+            "sp1",
+            full_raw[:64] + "\u2026 [truncated: response body exceeded 262144 bytes]",
+            text=long_text,
+        )
+        resp_obj = json.loads(rec["response_body"])
+        resp_obj["capture_spills"] = [
+            {"attempt": 1, "status": 200, "bytes": len(full_raw), "sha256": digest, "path": spill_name}
+        ]
+        rec["response_body"] = json.dumps(resp_obj)
+        counts, train, rejects = self._export([rec])
+        self.assertEqual(counts["exported"], 1, rejects)
+        self.assertEqual(self._target(train[0])["content"], long_text)
+
+    def test_pairs_curation_and_replay_cap_and_anchors(self):
+        failed_raw = json.dumps({"content": [{"type": "text", "text": "retry bad token=secret1"}], "stop_reason": "end_turn"})
+        good_raw = json.dumps({"content": [{"type": "text", "text": "recovered ok token=secret2"}], "stop_reason": "end_turn"})
+        r_fail = _record("p1", failed_raw, text="retry bad token=secret1", status="error", error="timeout")
+        r_fail["task_id"] = "10"
+        r_fail["intent_id"] = 5
+        r_good = _record("p2", good_raw, text="recovered ok token=secret2")
+        r_good["task_id"] = "10"
+        r_good["intent_id"] = 5
+        r_extra = _record("p3", json.dumps({"content": [{"type": "text", "text": "extra"}], "stop_reason": "end_turn"}), text="extra")
+        r_extra["task_id"] = "10"
+        r_extra["intent_id"] = 6
+
+        with open(os.path.join(self.raw, et.RECORDS_FILE), "w", encoding="utf-8") as f:
+            for item in (r_fail, r_good, r_extra):
+                f.write(json.dumps(item) + "\n")
+        with open(os.path.join(self.raw, "task_reflections.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "task_id": 10,
+                "intent_id": 5,
+                "dedupe_key": "intent:5:recovery-pivot",
+                "signal": {"pivot": True, "failed_tool": "bash", "recovery_tool": "read"},
+            }) + "\n")
+        with open(os.path.join(self.raw, "replay_anchors.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "id": "anchor-1",
+                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "anchor ok"}],
+                "metadata": {"task_id": "anchor"},
+            }) + "\n")
+
+        counts = et.export(self.raw, self.out, pairs=True, max_per_task=1, anchor_ratio=0.5)
+        self.assertEqual(counts["exported"], 2)  # 1 live (capped from 2) + 1 anchor
+        self.assertGreaterEqual(counts["pairs"], 1)
+        pairs = _jsonl(os.path.join(self.out, et.PAIRS_FILE))
+        pairs_text = json.dumps(pairs)
+        self.assertNotIn("secret1", pairs_text)
+        self.assertNotIn("secret2", pairs_text)
+        self.assertIn("[REDACTED]", pairs_text)
+        with open(os.path.join(self.out, et.REPLAY_MANIFEST_FILE), encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["capped_out"], 1)
+        self.assertEqual(manifest["anchors_added"], 1)
+

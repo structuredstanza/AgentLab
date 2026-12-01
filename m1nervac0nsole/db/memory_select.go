@@ -246,35 +246,40 @@ LIMIT $7`, expID, intentID, text, before, RelYields, replay, memoryAttemptSlots)
 // one line. Verdicts attach to their target and never hide or reorder it.
 func (d *DB) memoryReflections(ctx context.Context, taskID, intentID int64, before time.Time) ([]MemoryReflection, error) {
 	rows, err := d.QueryContext(ctx, `
-SELECT `+reflectionColumns+`,
-  (COALESCE((r.signal->>'scope') = 'tooling', false)
-   OR EXISTS (
-       SELECT 1 FROM exploration_anchors ea
-       WHERE ea.node_id = r.intent_id
-         AND ea.asset_id IN (SELECT asset_id FROM exploration_anchors WHERE node_id=$2)
-   )) AS related
-FROM task_reflections r
-WHERE r.task_id=$1 AND r.created_at < $3
-ORDER BY related DESC, (r.source='engine') ASC, r.created_at DESC, r.id DESC
+WITH ranked AS (
+    SELECT `+reflectionColumns+`,
+      (COALESCE((r.signal->>'scope') = 'tooling', false)
+       OR EXISTS (
+           SELECT 1 FROM exploration_anchors ea
+           WHERE ea.node_id = r.intent_id
+             AND ea.asset_id IN (SELECT asset_id FROM exploration_anchors WHERE node_id=$2)
+       )) AS related
+    FROM task_reflections r
+    WHERE r.task_id=$1 AND r.created_at < $3
+),
+grouped AS (
+    SELECT DISTINCT ON (summary) id, task_id, intent_id, kind, source, dedupe_key,
+           summary, detail, signal, created_at, related,
+           count(*) OVER (PARTITION BY summary)::int AS cnt
+    FROM ranked
+    ORDER BY summary, related DESC, (source='engine') ASC, created_at DESC, id DESC
+)
+SELECT id, task_id, intent_id, kind, source, dedupe_key, summary, detail, signal, created_at, cnt
+FROM grouped
+ORDER BY related DESC, (source='engine') ASC, created_at DESC, id DESC
 LIMIT 20`, taskID, intentID, before)
 	if err != nil {
 		return nil, fmt.Errorf("select memory reflections: %w", err)
 	}
 	defer rows.Close()
 	out := []MemoryReflection{}
-	bySummary := map[string]int{}
 	for rows.Next() {
-		var related bool
-		r, err := scanReflection(rows, &related)
+		var count int
+		r, err := scanReflection(rows, &count)
 		if err != nil {
 			return nil, fmt.Errorf("select memory reflections: %w", err)
 		}
-		if i, ok := bySummary[r.Summary]; ok {
-			out[i].Count++
-			continue
-		}
-		bySummary[r.Summary] = len(out)
-		out = append(out, MemoryReflection{Reflection: r, Count: 1})
+		out = append(out, MemoryReflection{Reflection: r, Count: count})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("select memory reflections: %w", err)
@@ -656,7 +661,9 @@ func RenderLaunchBlock(sel MemorySelection, maxChars int) (string, MemoryShown) 
 		shown.Knowledge = append(shown.Knowledge, e.ID)
 	}
 	if more > 0 {
-		p.add(fmt.Sprintf("(+%d more: recall(query))", more), p.room(start, p.max))
+		if !p.add(fmt.Sprintf("(+%d more: recall(query))", more), p.room(start, p.max)) {
+			p.add(fmt.Sprintf("(+%d more)", more), p.room(start, p.max))
+		}
 	}
 	return p.String(), shown
 }

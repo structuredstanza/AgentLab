@@ -46,10 +46,12 @@ var denialMarkers = []string{
 }
 
 type intentActivityRow struct {
-	tool    string
-	isError bool
-	summary string
-	detail  string
+	kind      string
+	tool      string
+	toolUseID string
+	isError   bool
+	summary   string
+	detail    string
 }
 
 // taskExplorationID resolves the exploration of a live task.
@@ -67,32 +69,32 @@ func (d *DB) taskExplorationID(ctx context.Context, taskID int64) (int64, error)
 }
 
 // intentActivity loads one intent's tool calls and tool results, oldest first.
-func (d *DB) intentActivity(ctx context.Context, expID, intentID int64) (uses, results []intentActivityRow, err error) {
+func (d *DB) intentActivity(ctx context.Context, expID, intentID int64) (uses, results, ordered []intentActivityRow, err error) {
 	rows, err := d.QueryContext(ctx, `
-SELECT kind, COALESCE(tool,''), is_error, COALESCE(summary,''), COALESCE(detail,'')
+SELECT kind, COALESCE(tool,''), COALESCE(tool_use_id,''), is_error, COALESCE(summary,''), COALESCE(detail,'')
 FROM activity
 WHERE exploration_id=$1 AND node_id=$2 AND kind IN ('tool_use','tool_result')
 ORDER BY id`, expID, intentID)
 	if err != nil {
-		return nil, nil, fmt.Errorf("intent activity: %w", err)
+		return nil, nil, nil, fmt.Errorf("intent activity: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var kind string
 		var r intentActivityRow
-		if err := rows.Scan(&kind, &r.tool, &r.isError, &r.summary, &r.detail); err != nil {
-			return nil, nil, fmt.Errorf("intent activity: %w", err)
+		if err := rows.Scan(&r.kind, &r.tool, &r.toolUseID, &r.isError, &r.summary, &r.detail); err != nil {
+			return nil, nil, nil, fmt.Errorf("intent activity: %w", err)
 		}
-		if kind == "tool_use" {
+		ordered = append(ordered, r)
+		if r.kind == "tool_use" {
 			uses = append(uses, r)
 		} else {
 			results = append(results, r)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, fmt.Errorf("intent activity: %w", err)
+		return nil, nil, nil, fmt.Errorf("intent activity: %w", err)
 	}
-	return uses, results, nil
+	return uses, results, ordered, nil
 }
 
 // intentYields counts the fact and finding nodes the intent yielded.
@@ -183,7 +185,7 @@ func (d *DB) DeriveIntentReflections(ctx context.Context, taskID, intentID int64
 		return 0, fmt.Errorf("node %d is %q, not an intent: %w", intentID, nodeKind, ErrMemoryInvalid)
 	}
 
-	uses, results, err := d.intentActivity(ctx, expID, intentID)
+	uses, results, ordered, err := d.intentActivity(ctx, expID, intentID)
 	if err != nil {
 		return 0, err
 	}
@@ -207,12 +209,12 @@ func (d *DB) DeriveIntentReflections(ctx context.Context, taskID, intentID int64
 		return nil
 	}
 
-	// noise: tool-call error rate.
+	// noise: tool-call error rate (excluding platform-side guard/intercept denials).
 	if len(results) >= noiseMinCallsForErrorRate {
 		errs := 0
 		perTool := map[string]int{}
 		for _, r := range results {
-			if r.isError {
+			if r.isError && !hasDenialMarker(r.summary) && !hasDenialMarker(r.detail) {
 				errs++
 				perTool[r.tool]++
 			}
@@ -305,7 +307,107 @@ func (d *DB) DeriveIntentReflections(ctx context.Context, taskID, intentID int64
 		}
 	}
 
+	// learning: failure-to-recovery pivot when an error or repeated attempt is
+	// followed by a changed approach that succeeds and yields facts/findings.
+	if yielded["fact"]+yielded["finding"] > 0 {
+		if sig, ok := detectRecoveryPivot(ordered, yielded["fact"], yielded["finding"]); ok {
+			if err := add("learning", fmt.Sprintf("intent:%d:recovery-pivot", intentID),
+				fmt.Sprintf("recovered from %s failure by pivoting to %s and yielding %d facts/%d findings",
+					sig.failedTool, sig.recoveryTool, yielded["fact"], yielded["finding"]),
+				"Failure-to-recovery pivot observed inside the same intent; reuse the working approach before retrying the failed one.",
+				map[string]any{
+					"pivot":            true,
+					"failed_tool":      sig.failedTool,
+					"failed_sha256":    sig.failedHash,
+					"recovery_tool":    sig.recoveryTool,
+					"recovery_sha256":  sig.recoveryHash,
+					"facts_yielded":    yielded["fact"],
+					"findings_yielded": yielded["finding"],
+				}); err != nil {
+				return created, err
+			}
+		}
+	}
+
 	return created, nil
+}
+
+type pivotMatch struct {
+	failedTool   string
+	failedHash   string
+	recoveryTool string
+	recoveryHash string
+}
+
+func normalizeReq(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
+func detectRecoveryPivot(ordered []intentActivityRow, facts, findings int) (pivotMatch, bool) {
+	if facts+findings == 0 || len(ordered) == 0 {
+		return pivotMatch{}, false
+	}
+	useByID := map[string]intentActivityRow{}
+	lastUseByTool := map[string]intentActivityRow{}
+	seenReq := map[string]int{}
+	var failed *intentActivityRow
+	var failedKey string
+
+	for _, ev := range ordered {
+		if ev.kind == "tool_use" {
+			if ev.toolUseID != "" {
+				useByID[ev.toolUseID] = ev
+			}
+			lastUseByTool[ev.tool] = ev
+			key := ev.tool + "|" + normalizeReq(ev.summary)
+			seenReq[key]++
+			continue
+		}
+		var matched intentActivityRow
+		hasUse := false
+		if ev.toolUseID != "" {
+			matched, hasUse = useByID[ev.toolUseID]
+		}
+		if !hasUse && ev.tool != "" {
+			matched, hasUse = lastUseByTool[ev.tool]
+		}
+		reqSummary := ev.summary
+		reqTool := ev.tool
+		if hasUse {
+			reqSummary = matched.summary
+			if reqTool == "" {
+				reqTool = matched.tool
+			}
+		}
+		norm := normalizeReq(reqSummary)
+		reqKey := reqTool + "|" + norm
+		isRepeat := hasUse && seenReq[reqKey] >= 2
+
+		if ev.isError || isRepeat {
+			if failed == nil {
+				copyRow := intentActivityRow{tool: reqTool, summary: norm}
+				if copyRow.tool == "" {
+					copyRow.tool = "unknown"
+				}
+				failed = &copyRow
+				failedKey = reqKey
+			}
+			continue
+		}
+		if failed != nil && reqKey != failedKey {
+			recTool := reqTool
+			if recTool == "" {
+				recTool = "unknown"
+			}
+			return pivotMatch{
+				failedTool:   failed.tool,
+				failedHash:   shortHash(failed.summary),
+				recoveryTool: recTool,
+				recoveryHash: shortHash(norm),
+			}, true
+		}
+	}
+	return pivotMatch{}, false
 }
 
 // DeriveTaskReflections derives the task-level reflections from the task's

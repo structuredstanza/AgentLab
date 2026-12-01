@@ -248,7 +248,7 @@ def check_export(transport, nonce, expected_status, task_id, recorder_port):
     events_dir = output / 'raw/host-events'
     need(events_dir.is_dir(), 'the export has no host event segments: %s' % events_dir)
     events = [json.loads(line) for path in sorted(events_dir.glob('*.jsonl'))
-              for line in path.read_text().splitlines()]
+              for line in path.read_text().splitlines() if line.strip()]
     command_ids = {e['command_id'] for e in events
                    if e['kind'] == 'command_start' and nonce in json.dumps(e['argv'])}
     need(len(command_ids) == 1,
@@ -263,7 +263,11 @@ def check_export(transport, nonce, expected_status, task_id, recorder_port):
     need(packets > 0, 'the fixture nonce is not in the guest packet capture')
     current = json.loads((root / 'state/current-capture.json').read_text())
     session = output / 'raw/captures' / Path(current['path']).name
-    need(any(p.is_file() and 'execve(' in p.read_text(errors='replace')
+    def _has_execve(path):
+        with path.open('r', encoding='utf-8', errors='replace') as stream:
+            return any('execve(' in line for line in stream)
+
+    need(any(p.is_file() and _has_execve(p)
              for p in (session / 'strace').glob('strace.*')),
          'no current-session process syscalls in the export')
     resource = json.loads((session / 'resources.jsonl').read_text().splitlines()[-1])

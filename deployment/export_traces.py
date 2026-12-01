@@ -70,6 +70,8 @@ from typing import Any
 
 RECORDS_FILE = "llm_records.jsonl"
 TRAIN_FILE = "train.jsonl"
+PAIRS_FILE = "pairs.jsonl"
+REPLAY_MANIFEST_FILE = "replay_manifest.json"
 REJECTS_FILE = "rejects.jsonl"
 NOTICE_FILE = "NOTICE.txt"
 REASONING_FILE = "reasoning.jsonl"
@@ -561,6 +563,21 @@ class _OpenAIStream:
     def __init__(self) -> None:
         self.started: set[int] = set()
         self.last: int | None = None
+        self.pending: dict[int, dict[str, Any]] = {}
+
+    def _flush_idx(self, idx: int, evs: list[tuple]) -> None:
+        entry = self.pending.pop(idx, None)
+        if entry is None:
+            return
+        self.started.add(idx)
+        self.last = idx
+        evs.append(("tool_start", entry["id"], entry["name"]))
+        for chunk in entry["args"]:
+            evs.append(("tool_json", chunk))
+
+    def finish(self, evs: list[tuple]) -> None:
+        for idx in list(self.pending):
+            self._flush_idx(idx, evs)
 
     def frame(self, name: str, obj: dict[str, Any], evs: list[tuple]) -> None:
         choices = obj.get("choices") or []
@@ -579,16 +596,25 @@ class _OpenAIStream:
         for tc in d.get("tool_calls") or []:
             idx = tc.get("index", 0)
             fn = tc.get("function") or {}
-            if idx not in self.started and (tc.get("id") or fn.get("name")):
-                self.started.add(idx)
-                self.last = idx
-                evs.append(("tool_start", tc.get("id") or "", fn.get("name") or ""))
             args = fn.get("arguments") or ""
+            if idx not in self.started:
+                if tc.get("id") or fn.get("name") or idx in self.pending:
+                    entry = self.pending.setdefault(idx, {"id": "", "name": "", "args": []})
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    if fn.get("name"):
+                        entry["name"] = fn["name"]
+                    if args:
+                        entry["args"].append(args)
+                    if entry["id"] and entry["name"]:
+                        self._flush_idx(idx, evs)
+                    continue
             if args:
                 if idx != self.last:
                     raise Reject("ambiguous_tool_stream", f"argument fragment for tool index {idx}")
                 evs.append(("tool_json", args))
         if ch.get("finish_reason"):
+            self.finish(evs)
             evs.append(("stop", _map_openai_finish(ch["finish_reason"])))
 
 
@@ -657,6 +683,8 @@ def _sse_events(body: str, history: tuple[int, frozenset[str]] = _NO_HISTORY) ->
         handler.frame(name, obj, evs)
     if handler is None:
         raise Reject("unknown_provider_format", "no recognized stream events")
+    if hasattr(handler, "finish"):
+        handler.finish(evs)
     return evs
 
 
@@ -1707,6 +1735,10 @@ def _build_sample(rec: dict[str, Any], mapping: dict[str, tuple[str, str]]) -> d
         "session_id": rec.get("session_id"),
         "task_id": rec.get("task_id"),
         "worker": rec.get("worker"),
+        "intent_id": rec.get("intent_id"),
+        "turn_index": rec.get("turn_index"),
+        "parent_record_id": rec.get("parent_record_id"),
+        "verifier_outcome": rec.get("verifier_outcome"),
         "model": rec.get("model"),
         "profile_name": rec.get("profile_name"),
         "ts": rec.get("ts"),
@@ -1748,11 +1780,17 @@ _SECRET_PATTERNS = (
         re.compile(r"(?i)\b((?:proxy-)?authorization)\s*:\s*(?:basic|digest|token|negotiate|ntlm)[^\r\n]*"),
         r"\1: [REDACTED]",
     ),
-    (re.compile(r"(?i)\b((?:set-)?cookie)\s*:[^\r\n\"']+"), r"\1: [REDACTED]"),
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[REDACTED PRIVATE KEY]"),
+    (
+        re.compile(r"(?i)\b((?:set-)?cookie)(['\"]?\s*[:=]\s*)(\"[^\"]*\"|'[^']*')"),
+        lambda m: m.group(1) + m.group(2) + m.group(3)[0] + "[REDACTED]" + m.group(3)[-1],
+    ),
+    (re.compile(r"(?i)\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n\"']+"), r"\1\2[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), "[REDACTED PRIVATE KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"), "[REDACTED]"),
+    (re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^\s/:@]+):([^\s/@]+)@"), r"\1:[REDACTED]@"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "Bearer [REDACTED]"),
     (
-        re.compile(r"(?i)\b(authorization|x-api-key|api[_-]?key|password|passwd|secret|token|credentials|client_?secret|id_?token|auth_?token|session_?token|private[_-]?key)(['\"]?\s*[:=]\s*['\"]?)[^\s'\"\\,}&]{6,}"),
+        re.compile(r"(?i)\b(authorization|x-api-key|api[_-]?key|password|passwd|pwd|secret|token|credentials|client_?secret|id_?token|auth_?token|session_?token|private[_-]?key)(['\"]?\s*[:=]\s*['\"]?)[^\s'\"\\,}&]+"),
         r"\1\2[REDACTED]",
     ),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), "[REDACTED]"),
@@ -1922,7 +1960,361 @@ def _reasoning_lines(lineno: int, rec: dict[str, Any] | None, mapping: dict[str,
 
 
 
-def export(raw_dir: str, out_dir: str) -> dict[str, Any]:
+_SAFE_SPILL_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _resolve_spilled_raw_response(rec: dict[str, Any], spill_dir: str | None) -> dict[str, Any]:
+    """Recover untruncated attempt bytes from content-addressed spill files when present."""
+    if not spill_dir or not os.path.isdir(spill_dir):
+        return rec
+    raw = _as_text(rec.get("raw_response"))
+    if "[truncated: response body exceeded" not in raw:
+        return rec
+    try:
+        resp = _json_object(rec, "response_body")
+    except Reject:
+        return rec
+    spills = resp.get("capture_spills")
+    if not isinstance(spills, list) or not spills:
+        return rec
+    recovered_parts: dict[int, tuple[int, str]] = {}
+    for entry in spills:
+        if not isinstance(entry, dict):
+            return rec
+        rel = entry.get("path")
+        expected_sha = entry.get("sha256")
+        idx = entry.get("attempt")
+        status = entry.get("status")
+        if (
+            not isinstance(rel, str)
+            or not _SAFE_SPILL_NAME.fullmatch(rel)
+            or not isinstance(expected_sha, str)
+            or type(idx) is not int
+            or type(status) is not int
+        ):
+            return rec
+        full_path = os.path.join(spill_dir, rel)
+        if not os.path.isfile(full_path):
+            return rec
+        with open(full_path, "rb") as f:
+            data = f.read()
+        if hashlib.sha256(data).hexdigest() != expected_sha:
+            return rec
+        recovered_parts[idx] = (status, data.decode("utf-8", errors="strict"))
+    attempts = _split_attempts(raw)
+    if len(attempts) == 1 and 1 in recovered_parts:
+        out = dict(rec)
+        out["raw_response"] = recovered_parts[1][1]
+        return out
+    rebuilt: list[str] = []
+    total = len(attempts)
+    for i, (status, body) in enumerate(attempts, 1):
+        if i in recovered_parts:
+            st, full_body = recovered_parts[i]
+        else:
+            st, full_body = (status or 0), body
+        rebuilt.append(f"===== attempt {i}/{total} \u2014 HTTP {st} =====\n{full_body}")
+        if not full_body.endswith("\n"):
+            rebuilt.append("\n")
+    out = dict(rec)
+    out["raw_response"] = "".join(rebuilt)
+    return out
+
+
+def _read_optional_jsonl(path: str) -> list[dict[str, Any]]:
+    if not os.path.isfile(path):
+        return []
+    rows: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                rows.append(obj)
+    return rows
+
+
+def _prompt_digest(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> str:
+    payload = json.dumps({"messages": messages, "tools": tools or []}, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _rejected_candidate_from_record(rec: dict[str, Any], mapping: dict[str, tuple[str, str]], reason: str) -> dict[str, Any] | None:
+    """Build a rejected turn candidate when prompt history is valid and an outcome/assistant body exists."""
+    try:
+        req = _json_object(rec, "request_body")
+        bridge = _sdk_request(rec)
+        history = _sdk_convert_history(bridge["context"]) if bridge is not None else _convert_history(req, _as_text(rec.get("request_body")))
+        tools = _sdk_tools(bridge, req) if bridge is not None else _wire_tools(_as_text(rec.get("raw_request")), req)
+    except (Reject, AttributeError, TypeError, KeyError, ValueError):
+        return None
+    assistant_msg: dict[str, Any] | None = None
+    try:
+        parsed = _recover(rec, req)
+        assistant_msg = {"role": "assistant", "content": parsed.get("text") or ""}
+        if parsed.get("thinking"):
+            assistant_msg["reasoning"] = parsed["thinking"]
+        if parsed.get("tool_calls"):
+            assistant_msg["tool_calls"] = [
+                {"id": c.get("id") or "", "type": "function", "function": {"name": c.get("name") or "", "arguments": c.get("arguments") or "{}"}}
+                for c in parsed["tool_calls"]
+            ]
+    except (Reject, AttributeError, TypeError, KeyError, ValueError):
+        try:
+            resp = _json_object(rec, "response_body")
+            assistant_msg = {"role": "assistant", "content": _as_text(resp.get("text"))}
+            if resp.get("thinking"):
+                assistant_msg["reasoning"] = _as_text(resp.get("thinking"))
+            if isinstance(resp.get("tool_calls"), list) and resp["tool_calls"]:
+                tcs = []
+                for tc in resp["tool_calls"]:
+                    if isinstance(tc, dict):
+                        tcs.append({
+                            "id": str(tc.get("id") or ""),
+                            "type": "function",
+                            "function": {
+                                "name": str(tc.get("name") or ""),
+                                "arguments": json.dumps(tc.get("input") if tc.get("input") is not None else {}, ensure_ascii=False),
+                            },
+                        })
+                if tcs:
+                    assistant_msg["tool_calls"] = tcs
+        except Reject:
+            return None
+    if assistant_msg is None:
+        return None
+    return {
+        "id": rec.get("id"),
+        "prompt": history,
+        "tools": tools,
+        "assistant": assistant_msg,
+        "task_id": str(rec.get("task_id") or ""),
+        "intent_id": rec.get("intent_id"),
+        "worker": rec.get("worker"),
+        "status": rec.get("status"),
+        "reject_reason": reason,
+        "prompt_digest": _prompt_digest(history, tools),
+    }
+
+
+def _curate_contrastive_pairs(
+    accepted: list[dict[str, Any]],
+    rejected_turns: list[dict[str, Any]],
+    reflections: list[dict[str, Any]],
+    findings: list[dict[str, Any]],
+    secrets: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Curate redacted DPO/ORPO (prompt, chosen, rejected) pairs from pivots and outcome signals."""
+    pairs: list[dict[str, Any]] = []
+    seen_keys: set[tuple[Any, Any, str]] = set()
+
+    def add_pair(
+        pair_source: str,
+        chosen_sample: dict[str, Any],
+        rejected_msg: dict[str, Any],
+        rejected_id: Any,
+        extra_meta: dict[str, Any] | None = None,
+    ) -> None:
+        key = (chosen_sample.get("id"), rejected_id, pair_source)
+        if key in seen_keys:
+            return
+        chosen_msg = chosen_sample["messages"][-1]
+        if chosen_msg == rejected_msg:
+            return
+        seen_keys.add(key)
+        meta = dict(chosen_sample.get("metadata") or {})
+        pair_obj: dict[str, Any] = {
+            "id": f"{chosen_sample.get('id')}_vs_{rejected_id}_{pair_source}",
+            "prompt": chosen_sample["messages"][:-1],
+            "chosen": chosen_msg,
+            "rejected": rejected_msg,
+            "metadata": {
+                "pair_source": pair_source,
+                "chosen_id": chosen_sample.get("id"),
+                "rejected_id": rejected_id,
+                "task_id": meta.get("task_id"),
+                "intent_id": meta.get("intent_id"),
+                "worker": meta.get("worker"),
+                **(extra_meta or {}),
+            },
+        }
+        if "tools" in chosen_sample:
+            pair_obj["tools"] = chosen_sample["tools"]
+        pairs.append(_redact(pair_obj, secrets=secrets))
+
+    # Index accepted samples by prompt digest and (task_id, intent_id)
+    by_digest: dict[str, list[dict[str, Any]]] = {}
+    by_intent: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    by_task_worker: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for s in accepted:
+        meta = s.get("metadata") or {}
+        d = _prompt_digest(s["messages"][:-1], s.get("tools"))
+        by_digest.setdefault(d, []).append(s)
+        tid = str(meta.get("task_id") or "")
+        iid = meta.get("intent_id")
+        if tid and isinstance(iid, int) and iid > 0:
+            by_intent.setdefault((tid, iid), []).append(s)
+        worker = str(meta.get("worker") or "")
+        if tid and worker:
+            by_task_worker.setdefault((tid, worker), []).append(s)
+
+    # 1. Same-prompt retry / error / truncation / refusal contrasts.
+    for rej in rejected_turns:
+        for ch in by_digest.get(rej["prompt_digest"], []):
+            add_pair("retry_contrast", ch, rej["assistant"], rej["id"], {"reject_reason": rej["reject_reason"]})
+
+    # 2. Failure-to-recovery pivot pairs from engine reflections.
+    pivot_intents: dict[tuple[str, int], dict[str, Any]] = {}
+    no_yield_intents: set[tuple[str, int]] = set()
+    for r in reflections:
+        tid = str(r.get("task_id") or "")
+        iid = r.get("intent_id")
+        sig = r.get("signal")
+        if isinstance(sig, str):
+            try:
+                sig = json.loads(sig)
+            except ValueError:
+                sig = {}
+        if not isinstance(sig, dict):
+            sig = {}
+        if tid and isinstance(iid, int) and iid > 0:
+            if sig.get("pivot") is True:
+                pivot_intents[(tid, iid)] = sig
+            if str(r.get("dedupe_key") or "").endswith((":no-yield", ":duplicate-requests", ":tool-error-rate")):
+                no_yield_intents.add((tid, iid))
+
+    rej_by_intent: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for rej in rejected_turns:
+        tid = rej.get("task_id") or ""
+        iid = rej.get("intent_id")
+        if tid and isinstance(iid, int) and iid > 0:
+            rej_by_intent.setdefault((tid, iid), []).append(rej)
+
+    for (tid, iid), sig in pivot_intents.items():
+        ch_list = by_intent.get((tid, iid), [])
+        if not ch_list:
+            continue
+        rec_tool = sig.get("recovery_tool")
+        fail_tool = sig.get("failed_tool")
+        chosen_match = [s for s in ch_list if rec_tool in (s.get("metadata") or {}).get("tools_called", [])] or [ch_list[-1]]
+        chosen = chosen_match[-1]
+        # Prefer a rejected turn on the failed tool from the same intent, else an earlier non-recovery turn.
+        rej_cands = [r for r in rej_by_intent.get((tid, iid), []) if not fail_tool or fail_tool in [c["function"]["name"] for c in r["assistant"].get("tool_calls", [])]]
+        if rej_cands:
+            add_pair("recovery_pivot", chosen, rej_cands[0]["assistant"], rej_cands[0]["id"], {"pivot_signal": sig})
+        else:
+            earlier = [s for s in ch_list if s.get("id") != chosen.get("id")]
+            if earlier:
+                add_pair("recovery_pivot", chosen, earlier[0]["messages"][-1], earlier[0].get("id"), {"pivot_signal": sig})
+
+    # 3. Finding outcome & no-yield contrasts within the same (task_id, worker).
+    confirmed_tasks = {str(f.get("task_id")) for f in findings if f.get("status") in ("confirmed", "resolved", "fixed")}
+    rejected_finding_tasks = {str(f.get("task_id")) for f in findings if f.get("status") in ("false_positive", "duplicate", "ignored")}
+    for (tid, iid) in no_yield_intents:
+        bad_list = by_intent.get((tid, iid), [])
+        if not bad_list:
+            continue
+        bad = bad_list[0]
+        worker = str((bad.get("metadata") or {}).get("worker") or "")
+        good_cands = [
+            s for s in by_task_worker.get((tid, worker), [])
+            if (tid, (s.get("metadata") or {}).get("intent_id")) not in no_yield_intents
+            and ((s.get("metadata") or {}).get("verifier_outcome") in ("yield_fact", "yield_finding_confirmed") or tid in confirmed_tasks)
+        ]
+        if good_cands:
+            add_pair("yield_contrast", good_cands[-1], bad["messages"][-1], bad.get("id"))
+
+    for tid in confirmed_tasks & rejected_finding_tasks:
+        for (t, _w), group in by_task_worker.items():
+            if t != tid:
+                continue
+            goods = [s for s in group if (s.get("metadata") or {}).get("verifier_outcome") == "yield_finding_confirmed"]
+            bads = [s for s in group if (s.get("metadata") or {}).get("verifier_outcome") == "yield_finding_rejected"]
+            if goods and bads:
+                add_pair("finding_outcome", goods[0], bads[0]["messages"][-1], bads[0].get("id"))
+
+    return pairs
+
+
+def _apply_replay_sampler(
+    accepted: list[dict[str, Any]],
+    raw_dir: str,
+    max_per_task: int,
+    max_per_prompt: int,
+    anchor_ratio: float,
+    anchors_file: str | None,
+    secrets: tuple[str, ...],
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Bound per-task/per-prompt dominance and mix immutable anchor replay samples."""
+    per_task: dict[str, int] = {}
+    per_prompt: dict[str, int] = {}
+    kept: list[dict[str, Any]] = []
+    capped_out = 0
+    for s in accepted:
+        meta = s.get("metadata") or {}
+        tid = str(meta.get("task_id") or "")
+        p_digest = _prompt_digest(s["messages"][:-1], s.get("tools"))
+        if max_per_task > 0 and tid and per_task.get(tid, 0) >= max_per_task:
+            capped_out += 1
+            continue
+        if max_per_prompt > 0 and per_prompt.get(p_digest, 0) >= max_per_prompt:
+            capped_out += 1
+            continue
+        if tid:
+            per_task[tid] = per_task.get(tid, 0) + 1
+        per_prompt[p_digest] = per_prompt.get(p_digest, 0) + 1
+        kept.append(s)
+
+    resolved_anchors = anchors_file or os.path.join(raw_dir, "replay_anchors.jsonl")
+    anchors_raw = _read_optional_jsonl(resolved_anchors) if resolved_anchors else []
+    anchors_added = 0
+    if anchors_raw and anchor_ratio > 0:
+        if anchor_ratio >= 1.0:
+            target_anchors = len(anchors_raw)
+        elif len(kept) == 0:
+            target_anchors = len(anchors_raw)
+        else:
+            target_anchors = min(len(anchors_raw), max(1, int(len(kept) * anchor_ratio / (1.0 - anchor_ratio))))
+        for anchor in anchors_raw[:target_anchors]:
+            if not isinstance(anchor.get("messages"), list) or not anchor["messages"]:
+                continue
+            a = dict(anchor)
+            meta = dict(a.get("metadata") or {})
+            meta["is_anchor"] = True
+            a["metadata"] = meta
+            kept.append(_redact(a, secrets=secrets))
+            anchors_added += 1
+
+    manifest = {
+        "raw_accepted": len(accepted),
+        "capped_out": capped_out,
+        "exported_live": len(kept) - anchors_added,
+        "anchors_added": anchors_added,
+        "total_train": len(kept),
+        "max_per_task": max_per_task,
+        "max_per_prompt": max_per_prompt,
+        "anchor_ratio": anchor_ratio,
+        "per_task_counts": per_task,
+    }
+    return kept, manifest
+
+
+def export(
+    raw_dir: str,
+    out_dir: str,
+    *,
+    pairs: bool = False,
+    max_per_task: int = 0,
+    max_per_prompt: int = 0,
+    anchor_ratio: float = 0.0,
+    anchors_file: str | None = None,
+    spill_dir: str | None = None,
+) -> dict[str, Any]:
     """Export raw records while scrubbing task credential passwords from training data."""
     records_path = os.path.join(raw_dir, RECORDS_FILE)
     secrets = _task_credential_passwords(raw_dir)
@@ -1933,44 +2325,94 @@ def export(raw_dir: str, out_dir: str) -> dict[str, Any]:
     train_path = os.path.join(out_dir, TRAIN_FILE)
     rejects_path = os.path.join(raw_dir, REJECTS_FILE)
     reasoning_path = os.path.join(raw_dir, REASONING_FILE)
+    resolved_spill = spill_dir if spill_dir is not None else os.path.join(raw_dir, "llm_spills")
+    replay_active = bool(max_per_task > 0 or max_per_prompt > 0 or anchors_file or anchor_ratio > 0 or pairs)
     counts: dict[str, Any] = {"records": 0, "exported": 0, "rejected": 0, "rejects_by_reason": {}}
 
-    with contextlib.ExitStack() as stack, open(records_path, encoding="utf-8") as src:
-        tmp_train_path = train_path + ".tmp"
-        train = stack.enter_context(_open_private(tmp_train_path))
-        rejects = stack.enter_context(_open_private(rejects_path))
-        sidecar = stack.enter_context(_open_private(reasoning_path))
-        for lineno, line in enumerate(src, 1):
-            text = line.strip()
-            if not text:
-                continue
-            counts["records"] += 1
-            try:
-                rec = _parse_record(text)
-            except Reject as r:
-                _reject(rejects, counts, lineno, None, r, text)
-                _write_lines(sidecar, _reasoning_lines(lineno, None, mapping, r.reason))
-                continue
-            reject = ""
-            try:
-                sample = _build_sample(rec, mapping)
-                sample = _redact(sample, secrets=secrets)
-            except Reject as r:
-                _reject(rejects, counts, lineno, rec, r, rec)
-                reject = r.reason
-            except (AttributeError, TypeError, KeyError, IndexError, ValueError, RecursionError) as e:
-                r = Reject("malformed_provider_record", f"{type(e).__name__}: {e}")
-                _reject(rejects, counts, lineno, rec, r, rec)
-                reject = r.reason
-            else:
-                train.write(json.dumps(sample, ensure_ascii=False) + "\n")
-                counts["exported"] += 1
-            try:
-                _write_lines(sidecar, _reasoning_lines(lineno, rec, mapping, reject))
-            except (ValueError, RecursionError, AttributeError, TypeError, KeyError, IndexError):
-                reject = reject or "unparseable_record"
+    accepted_samples: list[dict[str, Any]] = []
+    rejected_turns: list[dict[str, Any]] = []
+    tmp_train_path = train_path + ".tmp"
+    tmp_rejects_path = rejects_path + ".tmp"
+    tmp_reasoning_path = reasoning_path + ".tmp"
 
-    os.replace(tmp_train_path, train_path)
+    try:
+        with contextlib.ExitStack() as stack, open(records_path, encoding="utf-8") as src:
+            train = stack.enter_context(_open_private(tmp_train_path))
+            rejects = stack.enter_context(_open_private(tmp_rejects_path))
+            sidecar = stack.enter_context(_open_private(tmp_reasoning_path))
+            for lineno, line in enumerate(src, 1):
+                text = line.strip()
+                if not text:
+                    continue
+                counts["records"] += 1
+                try:
+                    rec = _parse_record(text)
+                except Reject as r:
+                    _reject(rejects, counts, lineno, None, r, text)
+                    _write_lines(sidecar, _reasoning_lines(lineno, None, mapping, r.reason))
+                    continue
+                rec_eval = _resolve_spilled_raw_response(rec, resolved_spill)
+                reject = ""
+                try:
+                    sample = _build_sample(rec_eval, mapping)
+                    sample = _redact(sample, secrets=secrets)
+                except Reject as r:
+                    _reject(rejects, counts, lineno, rec, r, rec)
+                    reject = r.reason
+                    if pairs:
+                        if cand := _rejected_candidate_from_record(rec_eval, mapping, r.reason):
+                            rejected_turns.append(cand)
+                except (AttributeError, TypeError, KeyError, IndexError, ValueError, RecursionError) as e:
+                    r = Reject("malformed_provider_record", f"{type(e).__name__}: {e}")
+                    _reject(rejects, counts, lineno, rec, r, rec)
+                    reject = r.reason
+                else:
+                    if replay_active:
+                        accepted_samples.append(sample)
+                    else:
+                        train.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                    counts["exported"] += 1
+                try:
+                    _write_lines(sidecar, _reasoning_lines(lineno, rec_eval, mapping, reject))
+                except (ValueError, RecursionError, AttributeError, TypeError, KeyError, IndexError):
+                    pass
+
+            if replay_active:
+                sampled, manifest = _apply_replay_sampler(
+                    accepted_samples, raw_dir, max_per_task, max_per_prompt, anchor_ratio, anchors_file, secrets
+                )
+                for s in sampled:
+                    train.write(json.dumps(s, ensure_ascii=False) + "\n")
+                counts["exported"] = len(sampled)
+
+        os.replace(tmp_train_path, train_path)
+        os.replace(tmp_rejects_path, rejects_path)
+        os.replace(tmp_reasoning_path, reasoning_path)
+    except BaseException:
+        for p in (tmp_train_path, tmp_rejects_path, tmp_reasoning_path):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+        raise
+
+    if pairs:
+        reflections = _read_optional_jsonl(os.path.join(raw_dir, "task_reflections.jsonl"))
+        findings = _read_optional_jsonl(os.path.join(raw_dir, "findings.jsonl"))
+        curated = _curate_contrastive_pairs(accepted_samples, rejected_turns, reflections, findings, secrets)
+        pairs_path = os.path.join(out_dir, PAIRS_FILE)
+        tmp_pairs_path = pairs_path + ".tmp"
+        with _open_private(tmp_pairs_path) as pf:
+            for item in curated:
+                pf.write(json.dumps(item, ensure_ascii=False) + "\n")
+        os.replace(tmp_pairs_path, pairs_path)
+        counts["pairs"] = len(curated)
+        counts["pairs_file"] = pairs_path
+        manifest["pairs_count"] = len(curated)
+
+    if replay_active:
+        manifest_path = os.path.join(out_dir, REPLAY_MANIFEST_FILE)
+        _write_private(manifest_path, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        counts["replay_manifest"] = manifest_path
+
     _write_private(os.path.join(out_dir, NOTICE_FILE), NOTICE)
     counts["train_file"] = train_path
     counts["rejects_file"] = rejects_path
@@ -1983,8 +2425,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--raw-dir", required=True, help="snapshot dir containing llm_records.jsonl")
     p.add_argument("--output-dir", required=True, help="training dir for train.jsonl and NOTICE.txt (created 0700)")
+    p.add_argument("--pairs", action="store_true", help="curate DPO/ORPO contrastive pairs into pairs.jsonl")
+    p.add_argument("--max-per-task", type=int, default=0, help="cap exported live samples per task_id (0 = unlimited)")
+    p.add_argument("--max-per-prompt", type=int, default=0, help="cap exported live samples per normalized prompt digest (0 = unlimited)")
+    p.add_argument("--anchor-ratio", type=float, default=0.0, help="target fraction of replay anchor samples (0..1)")
+    p.add_argument("--anchors-file", default=None, help="optional replay_anchors.jsonl path")
+    p.add_argument("--spill-dir", default=None, help="optional directory holding spilled >256 KiB raw responses")
     a = p.parse_args(argv)
-    counts = export(a.raw_dir, a.output_dir)
+    counts = export(
+        a.raw_dir,
+        a.output_dir,
+        pairs=a.pairs,
+        max_per_task=a.max_per_task,
+        max_per_prompt=a.max_per_prompt,
+        anchor_ratio=a.anchor_ratio,
+        anchors_file=a.anchors_file,
+        spill_dir=a.spill_dir,
+    )
     print(json.dumps(counts, indent=2, sort_keys=True))
     return 0
 

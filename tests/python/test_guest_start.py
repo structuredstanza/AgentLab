@@ -696,6 +696,20 @@ class ExecboxSupervisorTests(unittest.TestCase):
                 supervisor.account_recorder_ca(self.session, app)
             self.assertIn('public-certificate-only', str(caught.exception))
 
+    def test_sync_skills_writes_manifest_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, 'src')
+            dst = os.path.join(td, 'dst')
+            manifest = os.path.join(dst, '.guest-dist.json')
+            os.makedirs(src)
+            with open(os.path.join(src, 'a.md'), 'w', encoding='utf-8') as f:
+                f.write('skill-a')
+            count = supervisor.sync_skills(src=src, dst=dst, manifest=manifest)
+            self.assertEqual(count, 1)
+            self.assertFalse(os.path.exists(manifest + '.tmp'))
+            with open(manifest, encoding='utf-8') as f:
+                self.assertEqual(json.load(f), ['a.md'])
+
 
 def proc_alive(pid):
     """True while pid exists and is not a reaped child, else None."""

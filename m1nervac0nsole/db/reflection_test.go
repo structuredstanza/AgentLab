@@ -287,6 +287,16 @@ func TestRenderLaunchBlockSkipsAnItemThatDoesNotFit(t *testing.T) {
 	if !strings.Contains(block, "(+1 more: recall(query))") {
 		t.Fatalf("footer does not count the skipped line:\n%s", block)
 	}
+
+	// Tight budget where full footer does not fit still renders compact (+N more).
+	tight := MemorySelection{
+		Reflections: []MemoryReflection{{Reflection: Reflection{ID: 1, Kind: "opsec", Summary: strings.Repeat("x", 100)}, Count: 1}},
+		Knowledge:   []MemoryKnowledge{{KnowledgeEntry: KnowledgeEntry{ID: 2, Kind: "note", Title: strings.Repeat("y", 100)}}},
+	}
+	tightBlock, _ := RenderLaunchBlock(tight, 365)
+	if !strings.Contains(tightBlock, "(+1 more") {
+		t.Fatalf("tight budget dropped footer completely:\n%s", tightBlock)
+	}
 }
 
 // TestAddReflectionScrubsSignal reads the stored row back through SQL: a

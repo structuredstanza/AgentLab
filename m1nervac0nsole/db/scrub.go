@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -27,9 +28,9 @@ var (
 	jwtRE        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b`)
 	awsKeyRE     = regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)
 	urlUserRE    = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/:@]+):([^\s/@]+)@`)
-	authHeaderRE = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization)("?\s*[:=]\s*)(?:(?:bearer|basic|digest|token)\s+)?("[^"]*"|'[^']*'|[^\s,;&"']+)`)
+	authHeaderRE = regexp.MustCompile(`(?i)\b(authorization|proxy-authorization)("?\s*[:=]\s*)(?:(?:digest|negotiate|ntlm)\s+[^\r\n]+|(?:(?:bearer|basic|token)\s+)?("[^"]*"|'[^']*'|[^\s,;&"']+))`)
 	bearerRE     = regexp.MustCompile(`(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})`)
-	cookieRE     = regexp.MustCompile(`(?i)\b(set-cookie|cookie)(\s*:\s*)([^\r\n]+)`)
+	cookieRE     = regexp.MustCompile(`(?i)\b(set-cookie|cookie)("?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\r\n]+)`)
 	secretKVRE   = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])(password|passwd|pwd|secret|token|api[_-]?key|apikey|auth)("?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;&"']+)`)
 	blobRE       = regexp.MustCompile(`\b[A-Za-z0-9+/]{32,}={0,2}\b`)
 )
@@ -183,10 +184,14 @@ func ScrubSecrets(text string) (string, int) {
 	apply(cookieRE, func(m []string) string {
 		// A line that describes attributes ("lacks HttpOnly") holds no value
 		// to redact; eating it loses the observation.
-		if !cookieHoldsValue(m[3]) {
+		inner := m[3]
+		if len(inner) >= 2 && ((inner[0] == '"' && inner[len(inner)-1] == '"') || (inner[0] == '\'' && inner[len(inner)-1] == '\'')) {
+			inner = inner[1 : len(inner)-1]
+		}
+		if !cookieHoldsValue(inner) {
 			return m[0]
 		}
-		return m[1] + m[2] + scrubRedacted
+		return m[1] + m[2] + redactValue(m[3])
 	})
 	apply(secretKVRE, func(m []string) string { return m[1] + m[2] + m[3] + redactValue(m[4]) })
 	apply(blobRE, func(m []string) string {
@@ -274,13 +279,34 @@ func scrubIPLiterals(text string) (string, int) {
 // Used when an entry leaves its task (promotion) or when an operator writes a
 // company/global entry directly.
 func ScrubTargetIdentifiers(text string, identifiers []string) (string, int) {
-	total := 0
+	return scrubWithIdentifiers(text, compileTargetIdentifiers(identifiers))
+}
+
+// compileTargetIdentifiers orders identifiers longest-first (so a base domain
+// never partially scrubs a subdomain) and compiles/reuses each cached matcher.
+func compileTargetIdentifiers(identifiers []string) []*regexp.Regexp {
+	ordered := make([]string, 0, len(identifiers))
 	for _, id := range identifiers {
 		id = strings.TrimSpace(id)
-		if id == "" {
-			continue
+		if id != "" {
+			ordered = append(ordered, id)
 		}
-		re := targetIdentifierRE(id)
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return len(ordered[i]) > len(ordered[j])
+	})
+	res := make([]*regexp.Regexp, 0, len(ordered))
+	for _, id := range ordered {
+		if re := targetIdentifierRE(id); re != nil {
+			res = append(res, re)
+		}
+	}
+	return res
+}
+
+func scrubWithIdentifiers(text string, res []*regexp.Regexp) (string, int) {
+	total := 0
+	for _, re := range res {
 		var n int
 		text, n = scrubEach(text, re, func([]string) string { return scrubTarget })
 		total += n
@@ -303,19 +329,39 @@ const targetIdentifierRESize = 4096
 // targetIdentifierRE compiles the whole-token, case-insensitive matcher for one
 // identifier, once. Promotion and generalisation run it over every field of
 // every candidate, so compiling per call was the hot path.
-var targetIdentifierREs sync.Map // map[string]*regexp.Regexp
+var (
+	targetIdentifierREs   sync.Map // map[string]*regexp.Regexp
+	targetIdentifierMu    sync.Mutex
+	targetIdentifierCount int
+)
 
 func targetIdentifierRE(id string) *regexp.Regexp {
+	if id == "" {
+		return nil
+	}
 	if v, ok := targetIdentifierREs.Load(id); ok {
 		return v.(*regexp.Regexp)
 	}
-	re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(id) + `\b`)
-	n := 0
-	targetIdentifierREs.Range(func(any, any) bool { n++; return n < targetIdentifierRESize })
-	if n >= targetIdentifierRESize {
+	pat := regexp.QuoteMeta(id)
+	if identByte(id[0]) {
+		pat = `\b` + pat
+	}
+	if identByte(id[len(id)-1]) {
+		pat = pat + `\b`
+	}
+	re := regexp.MustCompile(`(?i)` + pat)
+	targetIdentifierMu.Lock()
+	if v, ok := targetIdentifierREs.Load(id); ok {
+		targetIdentifierMu.Unlock()
+		return v.(*regexp.Regexp)
+	}
+	if targetIdentifierCount >= targetIdentifierRESize {
 		targetIdentifierREs.Clear()
+		targetIdentifierCount = 0
 	}
 	targetIdentifierREs.Store(id, re)
+	targetIdentifierCount++
+	targetIdentifierMu.Unlock()
 	return re
 }
 

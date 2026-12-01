@@ -6,8 +6,11 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"log"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +22,50 @@ import (
 type taskIDContextKey struct{}
 type workerContextKey struct{}
 type handoffContextKey struct{}
+type intentIDContextKey struct{}
+type turnMetaContextKey struct{}
+
+// TurnMetadata carries wake-phase trajectory linkage for an LLM call.
+type TurnMetadata struct {
+	IntentID        int64  `json:"intent_id,omitempty"`
+	TurnIndex       int    `json:"turn_index,omitempty"`
+	ParentRecordID  int64  `json:"parent_record_id,omitempty"`
+	VerifierOutcome string `json:"verifier_outcome,omitempty"`
+}
+
+// WithIntentID attaches the exploration intent id owning this LLM call.
+func WithIntentID(ctx context.Context, intentID int64) context.Context {
+	if intentID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, intentIDContextKey{}, intentID)
+}
+
+// IntentIDFrom returns the explicit intent id attached to ctx, or 0.
+func IntentIDFrom(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	id, _ := ctx.Value(intentIDContextKey{}).(int64)
+	if id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// WithTurnMetadata attaches wake-phase turn linkage and verifier outcome to ctx.
+func WithTurnMetadata(ctx context.Context, meta TurnMetadata) context.Context {
+	return context.WithValue(ctx, turnMetaContextKey{}, meta)
+}
+
+// TurnMetadataFrom retrieves wake-phase turn metadata from ctx.
+func TurnMetadataFrom(ctx context.Context) (TurnMetadata, bool) {
+	if ctx == nil {
+		return TurnMetadata{}, false
+	}
+	meta, ok := ctx.Value(turnMetaContextKey{}).(TurnMetadata)
+	return meta, ok
+}
 
 // HandoffMetadata records explicit readable-history refusal fallback transition metadata.
 type HandoffMetadata struct {
@@ -95,6 +142,7 @@ type Recorder struct {
 	thinkingType    string
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
+	spillDir        string
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -106,6 +154,19 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+}
+
+// SetSpillDir configures the directory where response bodies larger than
+// maxCaptureBytes are spilled as content-addressed <sha256>.raw files.
+func (r *Recorder) SetSpillDir(dir string) {
+	r.spillDir = strings.TrimSpace(dir)
+}
+
+func (r *Recorder) effectiveSpillDir() string {
+	if r.spillDir != "" {
+		return r.spillDir
+	}
+	return strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_LLM_SPILL_DIR"))
 }
 
 func (r *Recorder) RequiresComplete() bool { return llm.RequiresComplete(r.inner) }
@@ -136,6 +197,23 @@ func parseSession(s string) (taskID, worker string) {
 		worker = rest
 	}
 	return taskID, worker
+}
+
+// parseSessionIntent extracts a positive intent id from session strings like
+// "exp1-worker-i3" or "exp1-worker-i3-r2". Returns 0 when absent.
+func parseSessionIntent(s string) int64 {
+	_, rest, ok := strings.Cut(s, "-")
+	if !ok {
+		return 0
+	}
+	for _, part := range strings.Split(rest, "-") {
+		if len(part) >= 2 && part[0] == 'i' {
+			if id, err := strconv.ParseInt(part[1:], 10, 64); err == nil && id > 0 {
+				return id
+			}
+		}
+	}
+	return 0
 }
 
 // Stream implements llm.Provider. It delegates to the inner provider, accumulates
@@ -174,30 +252,36 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	var capt *Capture
 	if recordBodies {
 		reqBody = r.serializeRequestWithContext(ctx, req)
-		ctx, capt = NewCapture(ctx)
+		ctx, capt = NewCaptureWithSpill(ctx, r.effectiveSpillDir())
 	}
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
 			textBuf     strings.Builder
 			thinkingBuf strings.Builder
+			toolCalls   []recordedToolStream
 			usage       llm.Usage
 			stopReason  string
 			streamErr   error
 		)
 
+		streamDone := false
 		finished := false
 		finish := func(err error) {
 			if finished {
 				return
 			}
 			finished = true
+			if err == nil && !streamDone {
+				err = errors.New("stream consumer aborted")
+			}
 			status := callStatus(ctx, stopReason, err)
 			// Lightweight metering row — always written.
 			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
-				r.record(session, taskID, worker, reqBody, capt, start, llm.Message{}, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, status)
+				msg := streamedToolMessage(toolCalls)
+				r.record(ctx, session, taskID, worker, reqBody, capt, start, msg, textBuf.String(), thinkingBuf.String(), usage, stopReason, err, status)
 			}
 		}
 		defer func() { finish(ctx.Err()) }()
@@ -205,13 +289,14 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
 				streamErr = err
+				streamDone = true
 				finish(streamErr)
 				if !yield(ev, err) {
 					return
 				}
 				return
 			}
-			// Always track usage (cheap); accumulate text/thinking only for bodies.
+			// Always track usage (cheap); accumulate text/thinking/tool_calls only for bodies.
 			// Anthropic (and the other providers) split token usage across events:
 			// message_start carries ONLY the input side (input + cache), message_delta
 			// ONLY the output. They must be FOLDED with Add — overwriting on delta
@@ -225,6 +310,14 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			case llm.SEThinkingDelta:
 				if recordBodies {
 					thinkingBuf.WriteString(ev.Text)
+				}
+			case llm.SEToolUseStart:
+				if recordBodies {
+					toolCalls = append(toolCalls, recordedToolStream{id: ev.ToolID, name: ev.ToolName, input: &strings.Builder{}})
+				}
+			case llm.SEToolInputJSON:
+				if recordBodies && len(toolCalls) > 0 {
+					toolCalls[len(toolCalls)-1].input.WriteString(ev.Text)
 				}
 			case llm.SEMessageStart:
 				usage.Add(ev.Usage)
@@ -240,6 +333,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 		}
 
 		// Stream completed normally.
+		streamDone = true
 		finish(streamErr)
 	}
 }
@@ -265,16 +359,45 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	var capt *Capture
 	if recordBodies {
 		reqBody = r.serializeRequestWithContext(ctx, req)
-		ctx, capt = NewCapture(ctx)
+		ctx, capt = NewCaptureWithSpill(ctx, r.effectiveSpillDir())
 	}
 
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
 	status := callStatus(ctx, stopReason, err)
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies {
-		r.record(session, taskID, worker, reqBody, capt, start, msg, msg.Text(), thinkingText(msg), usage, stopReason, err, status)
+		r.record(ctx, session, taskID, worker, reqBody, capt, start, msg, msg.Text(), thinkingText(msg), usage, stopReason, err, status)
 	}
 	return msg, stopReason, usage, err
+}
+
+type recordedToolStream struct {
+	id    string
+	name  string
+	input *strings.Builder
+}
+
+func streamedToolMessage(calls []recordedToolStream) llm.Message {
+	if len(calls) == 0 {
+		return llm.Message{}
+	}
+	blocks := make([]llm.ContentBlock, 0, len(calls))
+	for _, c := range calls {
+		raw := ""
+		if c.input != nil {
+			raw = strings.TrimSpace(c.input.String())
+		}
+		if raw == "" || !json.Valid([]byte(raw)) {
+			raw = "{}"
+		}
+		blocks = append(blocks, llm.ContentBlock{
+			Type:  llm.BlockToolUse,
+			ID:    c.id,
+			Name:  c.name,
+			Input: json.RawMessage(raw),
+		})
+	}
+	return llm.Message{Role: llm.RoleAssistant, Content: blocks}
 }
 
 func thinkingText(msg llm.Message) string {
@@ -318,14 +441,27 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(session, taskID, worker, reqBody string, capt *Capture, start time.Time, response llm.Message, text, thinking string, usage llm.Usage, stopReason string, streamErr error, status string) {
+func (r *Recorder) record(ctx context.Context, session, taskID, worker, reqBody string, capt *Capture, start time.Time, response llm.Message, text, thinking string, usage llm.Usage, stopReason string, streamErr error, status string) {
+	if r.pg == nil {
+		return
+	}
 	latency := int(time.Since(start).Milliseconds())
 	errMsg := ""
 	if streamErr != nil {
 		errMsg = streamErr.Error()
 	}
 
-	respBody := serializeResponse(response, text, thinking, usage, stopReason)
+	spills := capt.Spills()
+	respBody := serializeResponse(response, text, thinking, usage, stopReason, spills)
+
+	meta, _ := TurnMetadataFrom(ctx)
+	intentID := meta.IntentID
+	if intentID <= 0 {
+		intentID = IntentIDFrom(ctx)
+	}
+	if intentID <= 0 {
+		intentID = parseSessionIntent(session)
+	}
 
 	rec := &db.LLMRecord{
 		SessionID:    session,
@@ -345,8 +481,12 @@ func (r *Recorder) record(session, taskID, worker, reqBody string, capt *Capture
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
 		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
+		RawRequest:      capt.RawRequest(),
+		RawResponse:     capt.RawResponse(),
+		IntentID:        intentID,
+		TurnIndex:       meta.TurnIndex,
+		ParentRecordID:  meta.ParentRecordID,
+		VerifierOutcome: strings.TrimSpace(meta.VerifierOutcome),
 	}
 
 	if err := r.pg.InsertLLMRecord(rec); err != nil {
@@ -354,7 +494,7 @@ func (r *Recorder) record(session, taskID, worker, reqBody string, capt *Capture
 	}
 }
 
-func serializeResponse(response llm.Message, text, thinking string, usage llm.Usage, stopReason string) []byte {
+func serializeResponse(response llm.Message, text, thinking string, usage llm.Usage, stopReason string, spills []SpillRef) []byte {
 	resp := map[string]any{
 		"text":        text,
 		"stop_reason": stopReason,
@@ -368,8 +508,24 @@ func serializeResponse(response llm.Message, text, thinking string, usage llm.Us
 	if thinking != "" {
 		resp["thinking"] = thinking
 	}
+	var toolCalls []map[string]any
 	for _, block := range response.Content {
+		if block.Type == llm.BlockToolUse {
+			var inputVal any = map[string]any{}
+			if len(block.Input) > 0 && json.Valid(block.Input) {
+				inputVal = json.RawMessage(block.Input)
+			}
+			toolCalls = append(toolCalls, map[string]any{
+				"id":    block.ID,
+				"name":  block.Name,
+				"input": inputVal,
+			})
+			continue
+		}
 		if block.Type != "provider_state" || len(block.Input) == 0 {
+			continue
+		}
+		if _, exists := resp["provider_state"]; exists {
 			continue
 		}
 		if json.Valid(block.Input) {
@@ -377,7 +533,12 @@ func serializeResponse(response llm.Message, text, thinking string, usage llm.Us
 		} else {
 			resp["provider_state"] = string(block.Input)
 		}
-		break
+	}
+	if len(toolCalls) > 0 {
+		resp["tool_calls"] = toolCalls
+	}
+	if len(spills) > 0 {
+		resp["capture_spills"] = spills
 	}
 	body, _ := json.Marshal(resp)
 	return body

@@ -275,6 +275,16 @@ class VerifyCapture(unittest.TestCase):
         self.assertNotIn('subprocess', vc.PRODUCER)
         self.assertNotIn('--proxy', vc.PRODUCER)
 
+    def test_blank_lines_in_host_events_do_not_break_export_check(self):
+        export = build_export(self.root, status=403, task_id=0)
+        seg = export / 'raw/host-events/segment.jsonl'
+        seg.write_text(seg.read_text() + '\n   \n')
+        code, out = self.run_main(self.fake(
+            tool=tool_result(403, 'policy'), traffic=traffic_row(),
+            exchange={'resp': STAGE_HEAD},
+            export={'export': str(export), 'training': {'rows': 0}}))
+        self.assertEqual(code, 0, out)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -32,7 +32,7 @@ func TestLLMRecordsMigrateAddsRawColumnsToOldTable(t *testing.T) {
 		t.Fatalf("migrate: %v", err)
 	}
 
-	for _, col := range []string{"raw_request", "raw_response"} {
+	for _, col := range []string{"raw_request", "raw_response", "intent_id", "turn_index", "parent_record_id", "verifier_outcome"} {
 		var n int
 		if err := tx.QueryRow(
 			`SELECT count(*) FROM information_schema.columns
