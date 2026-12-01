@@ -62,6 +62,7 @@ func (m *Manifest) ParseReader(r io.Reader) ([]Record, error) {
 
 type recordFilter struct {
 	dedupFields   []string
+	dedupSet      map[string]bool
 	seen          map[string]bool
 	maxRecords    int
 	maxFieldRunes int
@@ -69,10 +70,17 @@ type recordFilter struct {
 
 func newRecordFilter(e Emit) *recordFilter {
 	var dedup []string
+	var dedupSet map[string]bool
 	for _, f := range strings.Split(e.DedupBy, ",") {
 		f = strings.TrimSpace(f)
 		if f != "" {
-			dedup = append(dedup, f)
+			if dedupSet == nil {
+				dedupSet = map[string]bool{}
+			}
+			if !dedupSet[f] {
+				dedupSet[f] = true
+				dedup = append(dedup, f)
+			}
 		}
 	}
 	var seen map[string]bool
@@ -81,6 +89,7 @@ func newRecordFilter(e Emit) *recordFilter {
 	}
 	return &recordFilter{
 		dedupFields:   dedup,
+		dedupSet:      dedupSet,
 		seen:          seen,
 		maxRecords:    e.MaxRecords,
 		maxFieldRunes: e.MaxFieldRunes,
@@ -89,13 +98,6 @@ func newRecordFilter(e Emit) *recordFilter {
 
 // accept filters and normalizes one record; it returns (rec, keep, stop).
 func (f *recordFilter) accept(rec Record) (Record, bool, bool) {
-	if f.maxFieldRunes > 0 {
-		for k, v := range rec {
-			if s, ok := v.(string); ok {
-				rec[k] = clipFieldRunes(s, f.maxFieldRunes)
-			}
-		}
-	}
 	if f.seen != nil {
 		var kb strings.Builder
 		hasKey := false
@@ -114,6 +116,16 @@ func (f *recordFilter) accept(rec Record) (Record, bool, bool) {
 				return nil, false, false
 			}
 			f.seen[key] = true
+		}
+	}
+	if f.maxFieldRunes > 0 {
+		for k, v := range rec {
+			if f.dedupSet[k] {
+				continue
+			}
+			if s, ok := v.(string); ok {
+				rec[k] = clipFieldRunes(s, f.maxFieldRunes)
+			}
 		}
 	}
 	return rec, true, false
