@@ -40,6 +40,7 @@ func TestTaskDeleteStageResolvesFromPostgresAfterCrash(t *testing.T) {
 	}
 	stage.done = true
 	stage.traffic.wmu.Unlock()
+	stage.traffic.blobMu.Unlock()
 	_ = tr.Close()
 
 	tr2, err := OpenWithTransport(dir, "127.0.0.1:0", nil)
@@ -109,6 +110,7 @@ func TestTaskDeleteStageKeepsRowsWhenTaskStillExists(t *testing.T) {
 	}
 	stage.done = true
 	stage.traffic.wmu.Unlock()
+	stage.traffic.blobMu.Unlock()
 
 	if err := tr.RecoverHostDeleteStages(func(_, _ int64) (bool, error) { return false, nil }); err != nil {
 		t.Fatal(err)
@@ -143,6 +145,7 @@ func TestExchangeJournalNeverWidensToAHost(t *testing.T) {
 	stage.tx.Rollback() //nolint:errcheck // simulated exit: rows come back
 	stage.done = true
 	stage.traffic.wmu.Unlock()
+	stage.traffic.blobMu.Unlock()
 
 	raw, err := os.ReadFile(filepath.Join(stage.stageDir, hostDeleteStageJournalName))
 	if err != nil {

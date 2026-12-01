@@ -37,13 +37,16 @@ func TestCaptureStoreRotatesIntoImmutableSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	captures.limit = 1
+	captures.setLimit(1)
 	record := func(store *captureStore, model string) {
 		t.Helper()
 		if err := store.Record(privacy.Record{
 			Direction: privacy.DirectionRequest, Provider: contract.ProviderClaude,
 			Model: model, Profile: "1", SessionID: "session", Body: []byte(model),
 		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Flush(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -60,7 +63,7 @@ func TestCaptureStoreRotatesIntoImmutableSegments(t *testing.T) {
 	if got := captureText(t, segments[0]); !strings.Contains(got, "first") || strings.Contains(got, "second") {
 		t.Fatalf("segment = %q; it must hold only the rotated records", got)
 	}
-	if err := captures.file.Close(); err != nil {
+	if err := captures.Close(); err != nil {
 		t.Fatal(err)
 	}
 	// A restart rotates the previous run's stream instead of appending to it.
@@ -68,7 +71,7 @@ func TestCaptureStoreRotatesIntoImmutableSegments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = restarted.file.Close() })
+	t.Cleanup(func() { _ = restarted.Close() })
 	if got := captureText(t, active); got != "" {
 		t.Fatalf("active stream after restart = %q; want a fresh segment", got)
 	}
@@ -91,5 +94,24 @@ func TestCaptureStoreRotatesIntoImmutableSegments(t *testing.T) {
 		if got := captureText(t, segment); strings.Contains(got, "third") {
 			t.Fatalf("segment %s = %q; a closed segment was appended to", segment, got)
 		}
+	}
+}
+
+func TestCaptureStoreRotateActiveClearsFileOnClose(t *testing.T) {
+	root := t.TempDir()
+	captures, err := newCaptureStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer captures.Close()
+	if err := captures.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Verify rotateActive is safe when file is already nil.
+	if err := captures.rotateActive(); err != nil {
+		t.Fatalf("rotateActive on nil file: %v", err)
+	}
+	if captures.file == nil {
+		t.Fatal("rotateActive did not reopen capture file")
 	}
 }

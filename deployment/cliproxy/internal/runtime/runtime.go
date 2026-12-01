@@ -29,6 +29,11 @@ import (
 	_ "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator/builtin"
 )
 
+type refreshKey struct {
+	profile  contract.ProfileID
+	provider contract.Provider
+}
+
 type Runtime struct {
 	store        contract.Store
 	lifecycle    *lifecycle.Lifecycle
@@ -36,13 +41,12 @@ type Runtime struct {
 	receipts     contract.Receipts
 	captures     *captureStore
 	local        *customUpstream
-	customModels int
 	usage        *usage.Service
 	infer        *infer.Service
 	server       *server.Server
 	cfg          *sdkconfig.Config
 	locksMu      sync.Mutex
-	locks        map[contract.ProfileID]chan struct{}
+	refreshLocks map[refreshKey]*sync.Mutex
 }
 
 // openAICompatProvider is the executor key an operator-hosted model is served under.
@@ -141,13 +145,6 @@ func (s customStore) Load(ctx context.Context, profile contract.ProfileID, provi
 	return &contract.Record{CoreAuthID: customCoreAuthID, Raw: raw}, nil
 }
 
-func customModelCount(cfg *customUpstream) int {
-	if cfg == nil {
-		return 0
-	}
-	return len(cfg.Models)
-}
-
 func New(dataRoot string, token []byte) (*Runtime, error) {
 	if dataRoot == "" || len(token) == 0 {
 		return nil, errors.New("native state root and bearer capability are required")
@@ -180,17 +177,17 @@ func New(dataRoot string, token []byte) (*Runtime, error) {
 		Sink:        captures,
 	})
 	if err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 	if err := httptransport.SetOutboundPolicy(func(next http.RoundTripper) http.RoundTripper { return pol(next) }); err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 
 	local, err := loadCustomUpstream(dataRoot)
 	if err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 	if local != nil {
@@ -208,20 +205,19 @@ func New(dataRoot string, token []byte) (*Runtime, error) {
 	r := &Runtime{
 		store:        wrapped,
 		local:        local,
-		customModels: customModelCount(local),
 		lifecycle:    lifecycle.New(st, loginRunner{cfg: cfg}),
 		catalog:      cat,
 		receipts:     receipts,
 		captures:     captures,
 		cfg:          cfg,
-		locks:        make(map[contract.ProfileID]chan struct{}),
+		refreshLocks: make(map[refreshKey]*sync.Mutex),
 	}
 	if local != nil {
 		cat.AddCustom(local.Models)
 	}
 	usageClient, err := usage.New(httptransport.ApplyOutboundPolicy(&http.Client{Timeout: 45 * time.Second}), usageCredential{host: r})
 	if err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 	r.usage = usageClient
@@ -235,7 +231,7 @@ func New(dataRoot string, token []byte) (*Runtime, error) {
 		Captured: captures.captured,
 	})
 	if err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 	r.infer = inference
@@ -248,7 +244,7 @@ func New(dataRoot string, token []byte) (*Runtime, error) {
 		Inferer:   inferAdapter{service: inference},
 	})
 	if err != nil {
-		captures.file.Close()
+		_ = captures.Close()
 		return nil, err
 	}
 	r.server = svc
@@ -257,40 +253,68 @@ func New(dataRoot string, token []byte) (*Runtime, error) {
 
 func (r *Runtime) HTTPHandler() http.Handler { return r.server }
 
+func (r *Runtime) Close() error {
+	if r == nil || r.captures == nil {
+		return nil
+	}
+	return r.captures.Close()
+}
+
+type cleanupKey struct{}
+
+type turnCleanup struct {
+	mu       sync.Mutex
+	bindings []contract.Binding
+}
+
+func (c *turnCleanup) add(b contract.Binding) {
+	c.mu.Lock()
+	c.bindings = append(c.bindings, b)
+	c.mu.Unlock()
+}
+
+func (c *turnCleanup) drain() []contract.Binding {
+	c.mu.Lock()
+	out := c.bindings
+	c.bindings = nil
+	c.mu.Unlock()
+	return out
+}
+
 func (r *Runtime) acquire(ctx context.Context, profile contract.ProfileID) (context.Context, func(), error) {
 	opCtx, release, err := r.lifecycle.AcquireOperation(ctx, profile)
 	if err != nil {
 		return nil, nil, err
 	}
-	gate := r.profileGate(profile)
-	select {
-	case gate <- struct{}{}:
-		var once sync.Once
-		return opCtx, func() {
-			once.Do(func() {
-				r.captures.clearProfile(profile)
-				<-gate
-				release()
-			})
-		}, nil
-	case <-opCtx.Done():
-		release()
-		return nil, nil, opCtx.Err()
-	}
+	cleanups := &turnCleanup{}
+	opCtx = context.WithValue(opCtx, cleanupKey{}, cleanups)
+	var once sync.Once
+	return opCtx, func() {
+		once.Do(func() {
+			for _, b := range cleanups.drain() {
+				r.captures.clearRequest(b)
+			}
+			release()
+		})
+	}, nil
 }
 
-func (r *Runtime) profileGate(profile contract.ProfileID) chan struct{} {
+func (r *Runtime) refreshLock(profile contract.ProfileID, provider contract.Provider) *sync.Mutex {
+	k := refreshKey{profile: profile, provider: provider}
 	r.locksMu.Lock()
 	defer r.locksMu.Unlock()
-	gate := r.locks[profile]
-	if gate == nil {
-		gate = make(chan struct{}, 1)
-		r.locks[profile] = gate
+	mu := r.refreshLocks[k]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		r.refreshLocks[k] = mu
 	}
-	return gate
+	return mu
 }
 
 func (r *Runtime) turn(ctx context.Context, binding contract.Binding, replay []infer.Replay) context.Context {
+	if cleanups, ok := ctx.Value(cleanupKey{}).(*turnCleanup); ok && cleanups != nil {
+		cleanups.add(binding)
+	}
 	ctx = context.WithValue(ctx, turnKey{}, turnIdentity{binding: binding})
 	states := make([]privacy.Replayed, len(replay))
 	for i, entry := range replay {
@@ -620,9 +644,15 @@ func (r *Runtime) refresh(ctx context.Context, profile contract.ProfileID, provi
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	mu := r.refreshLock(profile, provider)
+	mu.Lock()
+	defer mu.Unlock()
 	current, err := r.store.Load(ctx, profile, provider)
 	if err != nil || current == nil || current.CoreAuthID != prior.CoreAuthID {
 		return nil, errors.New("native credential changed")
+	}
+	if !shouldRefresh(provider, current.ExpiresAt, time.Now()) {
+		return current, nil
 	}
 	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()

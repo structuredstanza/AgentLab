@@ -27,29 +27,34 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 	if t == nil {
 		return errors.New("traffic recording storage is unavailable")
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
+	tx, err := t.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
 	for _, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := t.readEvidence(id, consume); err != nil {
+		if err := t.readEvidence(tx, id, consume); err != nil {
 			return fmt.Errorf("traffic %s: %w", id, err)
 		}
 	}
 	return nil
 }
 
-func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) error {
+func (t *Traffic) readEvidence(tx *sql.Tx, id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string
-	if err := t.db.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
+	if err := tx.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
 		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
 		return err
 	}
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
-	err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+	err := tx.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
 		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
 	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
 		request, err := t.openLegacySide(legacy, "request.http", e.ReqLen)

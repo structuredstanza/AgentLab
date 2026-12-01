@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	"golang.org/x/net/http2"
@@ -93,6 +94,7 @@ type poolEntry struct {
 	mu       sync.Mutex
 	up       *upstream
 	recorded []net.IP // Immutable snapshot of the task mapping, nil for DNS.
+	resolved []net.IP // Immutable snapshot of DNS answers when recorded is nil.
 }
 
 func (e *poolEntry) closeIdle() {
@@ -138,11 +140,19 @@ func (t *Transport) pooled(ctx context.Context, s netpolicy.Session, d netpolicy
 	}
 
 	e.mu.Lock()
-	if e.up != nil {
-		e.mu.Unlock()
-		return e.up, nil
-	}
+	up := e.up
+	resolved := e.resolved
 	e.mu.Unlock()
+	if up != nil {
+		// Re-verify cached DNS answers when RoundTrip did not already check st.addrs.
+		if recorded == nil && len(pinned) == 0 && len(resolved) > 0 {
+			if dec := t.cfg.Authorizer.AuthorizeResolved(ctx, s, d, resolved); !dec.Allow {
+				t.dropSession(s.ID)
+				return nil, originError(dec)
+			}
+		}
+		return up, nil
+	}
 
 	// Authorization runs outside the entry lock: a refusal drops the session's
 	// pooled entries, which takes their locks, so holding this one deadlocks.
@@ -165,6 +175,9 @@ func (t *Transport) pooled(ctx context.Context, s netpolicy.Session, d netpolicy
 	conn, err := t.dialPinned(ctx, addrs, d.Port)
 	if err != nil {
 		return drop(err)
+	}
+	if recorded == nil {
+		e.resolved = slices.Clone(addrs)
 	}
 	// A plaintext destination has no handshake and therefore no ALPN.
 	if d.Scheme == "http" {
@@ -247,6 +260,7 @@ func newUpstream(alpn string, seed net.Conn, dial func(context.Context) (net.Con
 		},
 		ForceAttemptHTTP2:  false,
 		DisableCompression: true, // keep the origin's content encoding
+		IdleConnTimeout:    90 * time.Second,
 	}
 	return u
 }

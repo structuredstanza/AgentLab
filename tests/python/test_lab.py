@@ -202,6 +202,32 @@ class NativeProxyBootstrapTests(unittest.TestCase):
                 self.assertEqual(installed.read_text(), lab.render_proxy_unit(root))
                 self.assertIn(f'Migrating {installed.name} to {root}', output.getvalue())
 
+    def test_unit_change_restarts_service_and_unchanged_starts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, home = Path(tmp) / 'lab', Path(tmp) / 'home'
+            root.mkdir()
+            calls = []
+
+            def run(argv, **kwargs):
+                calls.append(argv)
+                return mock.Mock(returncode=0)
+
+            with self.prepare(root), mock.patch.object(lab.Path, 'home', return_value=home):
+                lab.PROXY_UNIT.write_text('WorkingDirectory=@ROOT@/dist\n')
+                with mock.patch.object(lab.subprocess, 'run', side_effect=run), mock.patch.object(
+                    lab.urllib.request, 'urlopen',
+                    side_effect=lambda *args, **kwargs: io.BytesIO(b'{"status":"ok"}'),
+                ):
+                    lab.start_provider_proxy()
+                    calls.clear()
+                    lab.start_provider_proxy()
+                    self.assertIn(['systemctl', '--user', 'start', 'm1nervac0nsole-cliproxy.service'], calls)
+                    lab.PROXY_UNIT.write_text('WorkingDirectory=@ROOT@/dist\nEnvironment=NEW=1\n')
+                    calls.clear()
+                    with mock.patch('sys.stdout', new_callable=io.StringIO):
+                        lab.start_provider_proxy()
+                    self.assertIn(['systemctl', '--user', 'restart', 'm1nervac0nsole-cliproxy.service'], calls)
+
 
 
 
@@ -267,6 +293,46 @@ class BuildFreshnessTests(unittest.TestCase):
     def test_newer_file_in_any_package_makes_the_build_stale(self):
         """A hand-picked list of packages missed linked ones such as execbox/."""
         self.assertTrue(self.check(0, 60, 'execbox/x.go'))
+
+    def test_skills_and_guest_scripts_do_not_trigger_binary_rebuild(self):
+        base = time.time() + 3600
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module = root / 'm1nervac0nsole'
+            dist = root / 'deployment/guest-dist'
+            (module / 'skills/web').mkdir(parents=True)
+            (root / 'deployment').mkdir(parents=True, exist_ok=True)
+            dist.mkdir(parents=True)
+            (module / 'build.sh').write_text('#!/bin/sh\n')
+            go_src = module / 'main.go'
+            go_src.write_text('package main\n')
+            binary = dist / 'm1nervac0nsole'
+            binary.write_bytes(b'bin')
+            skill = module / 'skills/web/guide.md'
+            skill.write_text('# v1\n')
+            guest_start = root / 'deployment/guest-start.py'
+            guest_start.write_text('print("v1")\n')
+            guest_export = root / 'deployment/guest-export.py'
+            guest_export.write_text('print("exp")\n')
+
+            os.utime(go_src, (base - 120,) * 2)
+            os.utime(module / 'build.sh', (base - 120,) * 2)
+            os.utime(binary, (base - 60,) * 2)
+            os.utime(skill, (base - 10,) * 2)
+            os.utime(guest_start, (base - 10,) * 2)
+            os.utime(guest_export, (base - 120,) * 2)
+
+            with mock.patch.object(lab, 'ROOT', root), \
+                    mock.patch.object(lab, 'M1NERVAC0NSOLE_SRC', module), \
+                    mock.patch.object(lab, 'GUEST_DIST', dist), \
+                    mock.patch.object(lab.subprocess, 'run') as run:
+                self.assertFalse(lab.guest_dist_stale())
+                self.assertTrue(lab.dist_assets_stale())
+                lab.build_guest_dist()
+                run.assert_not_called()
+                self.assertFalse(lab.dist_assets_stale())
+                self.assertEqual((dist / 'guest-start.py').read_text(), 'print("v1")\n')
+                self.assertEqual((dist / 'skills/web/guide.md').read_text(), '# v1\n')
 
 
 class ImageBuildTests(unittest.TestCase):
@@ -744,6 +810,60 @@ class GuestExportRootsTests(unittest.TestCase):
         self.assertIn('logs/egress.log', names)
         self.assertIn('logs/postgres.log', names)
         self.assertEqual([name for name in names if 'egress/' in name or name.endswith('.key')], [])
+
+
+class StartAndExecuteHardeningTests(unittest.TestCase):
+    def test_start_fails_fast_when_guest_supervisor_exits(self):
+        now_box = [0.0]
+
+        def fake_monotonic():
+            now_box[0] += 2.0
+            return now_box[0]
+
+        with mock.patch.object(lab, 'start_provider_proxy'), \
+                mock.patch.object(lab, 'build_guest_dist'), \
+                mock.patch.object(lab, 'other_running_agentlab', return_value=[]), \
+                mock.patch.object(lab.subprocess, 'run', return_value=mock.Mock(returncode=0, stdout='{"status":"running"}')), \
+                mock.patch.object(lab, 'guest_file', return_value=True), \
+                mock.patch.object(lab, 'stage_vpn'), \
+                mock.patch.object(lab, 'msb'), \
+                mock.patch.object(lab, 'api', side_effect=OSError('connection refused')), \
+                mock.patch.object(lab, 'supervisor_running', return_value=False), \
+                mock.patch.object(lab.time, 'monotonic', side_effect=fake_monotonic), \
+                mock.patch.object(lab.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, 'guest supervisor exited'):
+                lab.start()
+        self.assertLess(now_box[0], 30.0)
+
+    def test_execute_cleans_up_process_on_selector_error_and_records_buffered_events(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = mock.Mock()
+            proc.stdout = io.BytesIO(b'hello\n')
+            proc.stderr = io.BytesIO(b'')
+            proc.poll.return_value = None
+            proc.returncode = -15
+
+            def terminate():
+                proc.poll.return_value = -15
+
+            proc.terminate.side_effect = terminate
+            proc.wait.return_value = -15
+
+            fake_selector = mock.MagicMock()
+            fake_selector.__enter__.return_value = fake_selector
+            fake_selector.select.side_effect = OSError('select failed')
+
+            with mock.patch.object(lab, 'ROOT', root), \
+                    mock.patch.object(lab.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(lab.selectors, 'DefaultSelector', return_value=fake_selector):
+                with self.assertRaisesRegex(OSError, 'select failed'):
+                    lab.execute(['echo', 'hi'])
+            proc.terminate.assert_called_once()
+            proc.wait.assert_called_once()
+            lines = [json.loads(line) for line in (root / lab.HOST_EVENTS).read_text().splitlines()]
+            self.assertEqual([line['kind'] for line in lines], ['command_start', 'command_exit'])
+            self.assertEqual(lines[1]['exit_code'], -15)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ package traffic
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -188,14 +189,38 @@ func (t recordingTransport) RoundTrip(ctx context.Context, connCtx *mproxy.ConnC
 	return res, err
 }
 
+// TrafficStats holds lightweight atomic counters for proxy capture and storage
+// observability.
+type TrafficStats struct {
+	Recorded      int64
+	Failed        int64
+	Streamed      int64
+	WebSockets    int64
+	SpilledBlobs  int64
+	ReserveStops  int64
+	ActiveStreams int64
+	ActiveWS      int64
+}
+
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
-	proxy *mproxy.Proxy
+	dir    string
+	addr   string
+	db     *sql.DB
+	blobMu sync.RWMutex // RLock for readers/spill+insert; Lock for Delete*/gcBlobs/Import
+	wmu    sync.Mutex   // serializes SQLite write transactions (always acquired after blobMu)
+	bootID string
+	seq    atomic.Int64
+	proxy  *mproxy.Proxy
+
+	statRecorded      atomic.Int64
+	statFailed        atomic.Int64
+	statStreamed      atomic.Int64
+	statWebSockets    atomic.Int64
+	statSpilledBlobs  atomic.Int64
+	statReserveStops  atomic.Int64
+	statActiveStreams atomic.Int64
+	statActiveWS      atomic.Int64
 	// taskOf resolves the task an exchange belongs to; nil records NULL.
 	taskOf taskSource
 	// taskIDs remembers the task of a live client connection. A tunnel's inner
@@ -281,7 +306,7 @@ func OpenWithTransport(dir, addr string, ot mproxy.OriginTransport) (*Traffic, e
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), free: filesystemSpace}
+	t := &Traffic{dir: dir, addr: addr, db: db, bootID: newBootID(), closed: make(chan struct{}), free: filesystemSpace}
 	t.reserveFloor, t.reservePct = captureReserve()
 	// The origin transport is where the session was resolved, so the recorder
 	// takes an exchange's task from it instead of parsing proxy credentials
@@ -452,8 +477,45 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	var proxyErr error
+	if t.proxy != nil {
+		proxyErr = t.proxy.Close()
+	}
 	t.reaping.Wait()
-	return t.db.Close()
+	return errors.Join(proxyErr, t.db.Close())
+}
+
+// Stats returns a snapshot of atomic capture and spool counters.
+func (t *Traffic) Stats() TrafficStats {
+	if t == nil {
+		return TrafficStats{}
+	}
+	return TrafficStats{
+		Recorded:      t.statRecorded.Load(),
+		Failed:        t.statFailed.Load(),
+		Streamed:      t.statStreamed.Load(),
+		WebSockets:    t.statWebSockets.Load(),
+		SpilledBlobs:  t.statSpilledBlobs.Load(),
+		ReserveStops:  t.statReserveStops.Load(),
+		ActiveStreams: t.statActiveStreams.Load(),
+		ActiveWS:      t.statActiveWS.Load(),
+	}
+}
+
+func newBootID() string {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 36)
+}
+
+func (t *Traffic) nextExchangeID(now time.Time) string {
+	n := t.seq.Add(1)
+	if t.bootID != "" {
+		return fmt.Sprintf("%d-%s-%08d", now.Unix(), t.bootID, n)
+	}
+	return fmt.Sprintf("%d-%08d", now.Unix(), n)
 }
 
 // stopping reports whether Close has been called. A nil channel (the zero value)
@@ -479,8 +541,9 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if !s.captureOriginRequest || f.Request.Method == http.MethodConnect {
 		return
 	}
-	raw := f.Request.Raw()
-	*raw = *raw.WithContext(context.WithValue(raw.Context(), originRequestKey{}, &originRequest{}))
+	if raw := f.Request.Raw(); raw != nil {
+		*raw = *raw.WithContext(context.WithValue(raw.Context(), originRequestKey{}, &originRequest{}))
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
@@ -544,6 +607,7 @@ func (s *sink) StreamResponseModifier(f *mproxy.Flow, in io.Reader) io.Reader {
 	if !f.Stream {
 		return in
 	}
+	s.t.statActiveStreams.Add(1)
 	sp := &streamSpool{t: s.t, f: f, r: in, taskID: s.t.taskFor(f)}
 	// f.Done() closes when the exchange ends, which is the one point every way
 	// of ending a stream passes through: EOF, a client disconnect and a
@@ -613,6 +677,7 @@ func (s *sink) WebSocketStart(f *mproxy.Flow) {
 	if f == nil || f.Request == nil || f.Request.URL == nil {
 		return
 	}
+	s.t.statActiveWS.Add(1)
 	sp := &wsSpool{t: s.t, f: f, taskID: s.t.taskFor(f)}
 	sp.open()
 	s.t.wsSpools.Store(f, sp)
@@ -847,6 +912,8 @@ func wsCloseOf(err error) wsClose {
 // is what an archive, an evidence read and a restore compare, so the two must
 // agree. Payload totals live in the capture marker only.
 func (s *wsSpool) finish() {
+	defer s.t.statActiveWS.Add(-1)
+	s.t.statWebSockets.Add(1)
 	s.mu.Lock()
 	if s.file != nil {
 		s.file.Close()
@@ -870,8 +937,8 @@ func (s *wsSpool) finish() {
 	if len(reasons) > 0 {
 		mark = fmt.Sprintf("%s (%s, kept %d of %d messages, %d of %d bytes)", partialMarker, strings.Join(reasons, "; "), keptFrames, frames, kept, payload)
 	}
-	s.t.wmu.Lock()
-	defer s.t.wmu.Unlock()
+	s.t.blobMu.RLock()
+	defer s.t.blobMu.RUnlock()
 	var body storedBody
 	if kept > 0 {
 		var err error
@@ -881,6 +948,8 @@ func (s *wsSpool) finish() {
 	} else if path != "" {
 		os.Remove(path) // opened but nothing was written
 	}
+	s.t.wmu.Lock()
+	defer s.t.wmu.Unlock()
 	s.t.recordStreamedLocked(s.f, wsStatus(s.f), kept, body, mark, s.taskID)
 }
 
@@ -980,6 +1049,8 @@ func (s *streamSpool) stop(reason string) {
 // blob GC runs under the same lock and would otherwise delete a blob that has
 // no reference yet.
 func (s *streamSpool) finish() {
+	defer s.t.statActiveStreams.Add(-1)
+	s.t.statStreamed.Add(1)
 	if s.file != nil {
 		s.file.Close()
 	}
@@ -994,8 +1065,8 @@ func (s *streamSpool) finish() {
 	case !s.eof && s.n > 0:
 		mark = fmt.Sprintf("%s (the stream ended before the origin finished, kept %d bytes)", partialMarker, s.n)
 	}
-	s.t.wmu.Lock()
-	defer s.t.wmu.Unlock()
+	s.t.blobMu.RLock()
+	defer s.t.blobMu.RUnlock()
 	var body storedBody
 	if s.kept > 0 {
 		var err error
@@ -1005,6 +1076,8 @@ func (s *streamSpool) finish() {
 	} else if s.path != "" {
 		os.Remove(s.path) // opened but nothing was written
 	}
+	s.t.wmu.Lock()
+	defer s.t.wmu.Unlock()
 	s.t.recordStreamedLocked(s.f, 0, s.n, body, mark, s.taskID)
 }
 
@@ -1085,6 +1158,7 @@ func (t *Traffic) captureSpace(n int64) string {
 		reason = fmt.Sprintf("capture filesystem reserve reached (%d MiB free, reserve %d MiB)", free>>20, t.reserveBytes(total)>>20)
 	}
 	if reason != "" {
+		t.statReserveStops.Add(1)
 		t.spaceStop.Store(reason)
 		log.Printf("[traffic] capture disabled: %s", reason)
 	}
@@ -1120,6 +1194,8 @@ func (t *Traffic) storeStreamed(path string, sum hash.Hash, head []byte, content
 // is a capture line appended to the stored response head, so a row never reads as
 // a whole body it does not have.
 func (t *Traffic) recordStreamed(f *mproxy.Flow, status int, respLen int64, respB storedBody, mark string, taskID int64) {
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	t.recordStreamedLocked(f, status, respLen, respB, mark, taskID)
@@ -1145,9 +1221,8 @@ func (t *Traffic) recordStreamedLocked(f *mproxy.Flow, status int, respLen int64
 		respHead += mark + "\n"
 	}
 
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%08d", now.Unix(), n) // no modulo: keeps every id unique
+	id := t.nextExchangeID(now)
 	if err := t.insertExchange(id, now.Unix(), taskID, u.Hostname(), f.Request.Method, db.TemplatePath(u.EscapedPath()), u.String(), status, respHeader.Get("Content-Type"), len(f.Request.Body), int(respLen), reqHead, storedBody{}, respHead, respB); err != nil {
 		log.Printf("[traffic] failed to record streamed exchange %s: %v", u.String(), err)
 	}
@@ -1190,6 +1265,7 @@ func (s *sink) HTTPConnectError(f *mproxy.Flow, err error) {
 // seen at all; a non-zero status is the gateway's own answer to a refused
 // CONNECT.
 func (t *Traffic) recordFailure(f *mproxy.Flow, err error, status int) {
+	t.statFailed.Add(1)
 	stage := "transport"
 	var oe *mproxy.OriginError
 	if errors.As(err, &oe) && oe.Stage != "" {
@@ -1216,13 +1292,14 @@ func (t *Traffic) recordFailure(f *mproxy.Flow, err error, status int) {
 		}
 	}
 
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
 	respHead += cutMarker(reqB, storedBody{})
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%08d", now.Unix(), n) // no modulo: keeps every id unique
+	id := t.nextExchangeID(now)
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	if ierr := t.insertExchange(id, now.Unix(), taskID, u.Hostname(), f.Request.Method, db.TemplatePath(u.EscapedPath()), u.String(), status, "", len(f.Request.Body), 0, reqHead, reqB, respHead, storedBody{}); ierr != nil {
 		log.Printf("[traffic] failed to record failed exchange %s: %v", u.String(), ierr)
 	}
@@ -1232,82 +1309,34 @@ func (t *Traffic) recordFailure(f *mproxy.Flow, err error, status int) {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
-	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
-	// can run under the same lock without racing a concurrent record.
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	t.statRecorded.Add(1)
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	taskID := t.taskFor(f)
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%08d", now.Unix(), n) // no modulo: keeps every id unique
+	id := t.nextExchangeID(now)
 
 	ct := f.Response.Header.Get("Content-Type")
-	url := f.Request.URL.String()
+	rawURL := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
-	// Bodies are spilled before the transaction opens: blob writes are filesystem
-	// work and must not sit inside the SQLite write lock.
+
+	// Hold blobMu.RLock across spill + DB commit so gcBlobs cannot unlink a newly
+	// spilled blob before its blob_refs row commits, while keeping spill SHA-256
+	// and disk writes outside wmu so concurrent requests and reads never stall.
+	t.blobMu.RLock()
+	defer t.blobMu.RUnlock()
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
 	respB := t.spill(f.Response.Body, ct)
 	// A body stored as a preview only says so in the head, so the row never reads
 	// as a whole body it does not have. resp_len still carries the full length.
 	respHead += cutMarker(reqB, respB)
 
-	tx, err := t.db.Begin()
-	if err != nil {
-		log.Printf("[traffic] failed to record %s (begin transaction): %v", url, err)
-		return
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-
-	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
-	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,task_id,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,'')`,
-		id, now.Unix(), nullIfZero(taskID), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body))
-	if err != nil {
-		log.Printf("[traffic] failed to record %s (write index): %v", url, err)
-		return
-	}
-	rowid, err := res.LastInsertId()
-	if err != nil {
-		log.Printf("[traffic] failed to record %s (get rowid): %v", url, err)
-		return
-	}
-
-	if _, err := tx.Exec(`INSERT OR REPLACE INTO exchange_bodies(id,req_head,req_body,req_blob,resp_head,resp_body,resp_blob)
-VALUES(?,?,?,?,?,?,?)`,
-		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
-		log.Printf("[traffic] failed to record %s (write body): %v", url, err)
-		return
-	}
-
-	for _, h := range []string{reqB.hash, respB.hash} {
-		if h == "" {
-			continue
-		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
-			log.Printf("[traffic] failed to record %s (register blob reference): %v", url, err)
-			return
-		}
-	}
-
-	if t.fts {
-		// The index is fed from memory, so a body that spilled to _blobs is still
-		// fully searchable even though only its preview is stored inline.
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] failed to record %s (write full-text index): %v", url, err)
-			return
-		}
-	}
-
-	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] failed to record %s (commit): %v", url, err)
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	if err := t.insertExchange(id, now.Unix(), taskID, host, method, tmpl, rawURL, f.Response.StatusCode, ct, len(f.Request.Body), len(f.Response.Body), reqHead, reqB, respHead, respB); err != nil {
+		log.Printf("[traffic] failed to record %s: %v", rawURL, err)
 	}
 }
 
@@ -1374,14 +1403,15 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
 	if err := os.MkdirAll(blobDir, 0o755); err != nil {
 		log.Printf("[traffic] failed to create blob directory: %v", err)
-		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		return storedBody{inline: clipBytes(body, blobPreview), index: indexText(), partial: "creating blob directory failed: " + err.Error()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		if err := writeSpillBlob(blobDir, blobPath, body); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+			return storedBody{inline: clipBytes(body, blobPreview), index: indexText(), partial: "writing blob failed: " + err.Error()}
 		}
+		t.statSpilledBlobs.Add(1)
 	}
 	sb := storedBody{hash: h, index: indexText()}
 	if text {
@@ -1390,6 +1420,29 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		sb.inline = []byte(binaryTag(contentType, body))
 	}
 	return sb
+}
+
+func writeSpillBlob(dir, dest string, data []byte) error {
+	tmp, err := os.CreateTemp(dir, ".blob-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	_, werr := tmp.Write(data)
+	cerr := tmp.Close()
+	if err := errors.Join(werr, cerr); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Chmod(tmpName, 0o644); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // binaryTypes are content-type prefixes whose bodies are never worth indexing or
@@ -1873,6 +1926,8 @@ func likeContains(s string) string {
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	like := likeContains(host)
+	t.blobMu.Lock()
+	defer t.blobMu.Unlock()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	// Resolved before the rows go away: with a substring match, the index is the
@@ -1925,6 +1980,8 @@ func (t *Traffic) DeleteHost(host string) (int64, error) {
 // Returns the number of exchanges deleted and how many bytes of index the
 // compaction handed back.
 func (t *Traffic) DeleteAll() (deleted int64, reclaimed int64, err error) {
+	t.blobMu.Lock()
+	defer t.blobMu.Unlock()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	before := t.indexBytes()
@@ -2275,6 +2332,7 @@ func (s *HostDeleteStage) Deleted() int64 {
 // hosts, so recovery can tell a committed stage (rows already gone) from one
 // whose transaction rolled back (trees must come home).
 func (t *Traffic) StageDeleteHostsExact(hosts []string) (*HostDeleteStage, error) {
+	t.blobMu.Lock()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -2285,6 +2343,7 @@ func (t *Traffic) StageDeleteHostsExact(hosts []string) (*HostDeleteStage, error
 	}
 	abort := func(cause error) (*HostDeleteStage, error) {
 		t.wmu.Unlock()
+		t.blobMu.Unlock()
 		stage.done = true
 		return nil, cause
 	}
@@ -2379,6 +2438,7 @@ func (t *Traffic) StageDeleteExchangesForArchive(ids []string, archiveID, taskID
 // IDs. The traffic write lock is held until Commit or Rollback, so no recorder
 // can add a row or a blob reference to a task that is mid-deletion.
 func (t *Traffic) stageExchanges(selectIDs func(*sql.Tx) ([]string, int, error), archiveID, taskID int64) (*HostDeleteStage, error) {
+	t.blobMu.Lock()
 	t.wmu.Lock()
 	stage := &HostDeleteStage{traffic: t}
 	fail := func(cause error) (*HostDeleteStage, error) {
@@ -2390,6 +2450,7 @@ func (t *Traffic) stageExchanges(selectIDs func(*sql.Tx) ([]string, int, error),
 	tx, err := t.db.Begin()
 	if err != nil {
 		t.wmu.Unlock()
+		t.blobMu.Unlock()
 		stage.done = true
 		return nil, err
 	}
@@ -2490,6 +2551,8 @@ func (t *Traffic) RecoverHostDeleteStages(archiveCommitted func(int64, int64) (b
 	if t == nil {
 		return nil
 	}
+	t.blobMu.Lock()
+	defer t.blobMu.Unlock()
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	parent := filepath.Join(t.dir, "_delete_staging")
@@ -2690,6 +2753,7 @@ func (s *HostDeleteStage) rollbackLocked() error {
 	}
 	s.done = true
 	s.traffic.wmu.Unlock()
+	s.traffic.blobMu.Unlock()
 	return errors.Join(errs...)
 }
 
@@ -2705,6 +2769,7 @@ func (s *HostDeleteStage) Commit() error {
 		restoreErr := restoreTrees(s.stageDir, s.moves)
 		s.done = true
 		s.traffic.wmu.Unlock()
+		s.traffic.blobMu.Unlock()
 		return errors.Join(fmt.Errorf("submit traffic index deletion: %w", err), restoreErr)
 	}
 	// Unlinking the staged trees is what used to hold the write lock for hours;
@@ -2718,6 +2783,7 @@ func (s *HostDeleteStage) Commit() error {
 	}
 	s.done = true
 	s.traffic.wmu.Unlock()
+	s.traffic.blobMu.Unlock()
 	return errors.Join(errs...)
 }
 

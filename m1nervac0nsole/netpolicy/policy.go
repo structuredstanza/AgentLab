@@ -165,9 +165,10 @@ func publicRefusal(p Purpose, st State, host string, addrs []net.IP) (Decision, 
 	if protectedHost(host) {
 		return refuse(StagePolicy, what+" cannot reach local host "+host), true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if addr, err := netip.ParseAddr(host); err == nil {
+		ip := net.IP(addr.AsSlice())
 		if kind, ok := protectedIP(ip); ok {
-			return refuse(StagePolicy, what+" cannot reach "+kind+" address "+ip.String()), true
+			return refuse(StagePolicy, what+" cannot reach "+kind+" address "+addr.String()), true
 		}
 	}
 	for _, ip := range addrs {

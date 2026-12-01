@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 
@@ -115,9 +116,24 @@ func (t *Transport) dialPinned(ctx context.Context, addrs []net.IP, port int) (n
 	if err != nil {
 		return nil, err
 	}
+	const perAddrCap = 5 * time.Second
 	var lastErr error
-	for _, ip := range addrs {
-		conn, err := mproxy.DialUpstream(ctx, exit, net.JoinHostPort(ip.String(), strconv.Itoa(port)), false)
+	for i, ip := range addrs {
+		dialCtx := ctx
+		var cancel context.CancelFunc
+		if len(addrs) > 1 {
+			budget := perAddrCap
+			if dl, ok := ctx.Deadline(); ok {
+				if rem := time.Until(dl) / time.Duration(len(addrs)-i); rem < budget {
+					budget = max(rem, 50*time.Millisecond)
+				}
+			}
+			dialCtx, cancel = context.WithTimeout(ctx, budget)
+		}
+		conn, err := mproxy.DialUpstream(dialCtx, exit, net.JoinHostPort(ip.String(), strconv.Itoa(port)), false)
+		if cancel != nil {
+			cancel()
+		}
 		if err == nil {
 			return conn, nil
 		}

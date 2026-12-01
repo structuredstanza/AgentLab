@@ -10,7 +10,6 @@ import (
 	"errors"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/structuredstanza/cliproxyhost/internal/contract"
 )
@@ -49,18 +48,6 @@ func New(d Deps) (*Server, error) {
 	d.Token = nil
 	s.d = d
 	return s, nil
-}
-
-// HTTPServer wraps the handler with timeouts. WriteTimeout is deliberately unset so
-// NDJSON inference streams are not cut off mid-turn.
-func (s *Server) HTTPServer(addr string) *http.Server {
-	return &http.Server{
-		Addr:              addr,
-		Handler:           s,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       2 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
-	}
 }
 
 // ServeHTTP implements http.Handler.

@@ -110,12 +110,14 @@ def start_provider_proxy():
     current = installed.read_text() if installed.is_file() else None
     if installed.exists() and (current is None or not current.startswith(UNIT_MARKER)):
         raise RuntimeError(f'Refusing to replace an unrelated service: {installed}')
-    if current != rendered:
+    changed = current != rendered
+    if changed:
         if current is not None:
             print(f'Migrating {installed.name} to {ROOT}')
         installed.write_text(rendered)
     subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True, timeout=30)
-    subprocess.run(['systemctl', '--user', 'start', unit.name], check=True, timeout=40)
+    action = 'restart' if changed else 'start'
+    subprocess.run(['systemctl', '--user', action, unit.name], check=True, timeout=40)
     deadline = time.monotonic() + 30
     while True:
         try:
@@ -301,26 +303,27 @@ BUILD_SKIP_FILES = {'tsconfig.tsbuildinfo', 'next-env.d.ts'}
 
 
 def newest_build_input():
-    """Newest mtime among the guest build's inputs: the whole module, so an edit in
-    any package it links (execbox, gateway, traffic, ...) counts, plus the guest
-    scripts."""
+    """Newest mtime among the compiled binary's inputs: the Go and Next.js module,
+    excluding runtime-synced skills and guest Python scripts so editing those never
+    triggers a full binary rebuild."""
     newest = 0.0
-    for path in (M1NERVAC0NSOLE_SRC, ROOT / 'deployment/guest-start.py',
-                 ROOT / 'deployment/guest-export.py'):
-        if path.is_dir():
-            for root, dirs, files in os.walk(path):
-                dirs[:] = [d for d in dirs if d not in BUILD_SKIP]
-                for name in files:
-                    if name in BUILD_SKIP_FILES:
-                        continue
-                    newest = max(newest, os.path.getmtime(os.path.join(root, name)))
-        elif path.exists():
-            newest = max(newest, os.path.getmtime(path))
+    if M1NERVAC0NSOLE_SRC.is_dir():
+        for root, dirs, files in os.walk(M1NERVAC0NSOLE_SRC):
+            skip_skills = Path(root) == M1NERVAC0NSOLE_SRC
+            dirs[:] = [d for d in dirs if d not in BUILD_SKIP and not (skip_skills and d == 'skills')]
+            for name in files:
+                if name in BUILD_SKIP_FILES:
+                    continue
+                newest = max(newest, os.path.getmtime(os.path.join(root, name)))
+    elif M1NERVAC0NSOLE_SRC.exists():
+        newest = max(newest, os.path.getmtime(M1NERVAC0NSOLE_SRC))
     return newest
 
 
-def guest_dist_stale(binary=GUEST_DIST / 'm1nervac0nsole'):
-    """True when the guest build is missing or older than any source it is built from."""
+def guest_dist_stale(binary=None):
+    """True when the guest binary is missing or older than compiled source inputs."""
+    if binary is None:
+        binary = GUEST_DIST / 'm1nervac0nsole'
     try:
         built = os.path.getmtime(binary)
     except OSError:
@@ -328,22 +331,62 @@ def guest_dist_stale(binary=GUEST_DIST / 'm1nervac0nsole'):
     return newest_build_input() > built
 
 
+def dist_assets_stale(dist_dir=None):
+    """True when skills or guest supervisor/export scripts in dist_dir are missing
+    or out of sync with their sources."""
+    if dist_dir is None:
+        dist_dir = GUEST_DIST
+    for name in ('guest-start.py', 'guest-export.py'):
+        src = ROOT / 'deployment' / name
+        dst = dist_dir / name
+        if not dst.is_file() or (src.exists() and src.stat().st_mtime > dst.stat().st_mtime):
+            return True
+    src_skills = M1NERVAC0NSOLE_SRC / 'skills'
+    dst_skills = dist_dir / 'skills'
+    if src_skills.is_dir():
+        if not dst_skills.is_dir():
+            return True
+        src_files = {}
+        for root, _, files in os.walk(src_skills):
+            for fname in files:
+                p = Path(root) / fname
+                src_files[p.relative_to(src_skills)] = p.stat().st_mtime
+        dst_files = {}
+        for root, _, files in os.walk(dst_skills):
+            for fname in files:
+                p = Path(root) / fname
+                dst_files[p.relative_to(dst_skills)] = p.stat().st_mtime
+        if set(src_files) != set(dst_files):
+            return True
+        for rel, mtime in src_files.items():
+            if mtime > dst_files[rel]:
+                return True
+    return False
+
+
 def build_guest_dist(force=False):
     """Build the binary and stage skills and guest scripts for the /dist mount.
 
-    `lab start` calls this, so the VM runs the current source rather than whatever
-    the image baked in, and a source change rebuilds everything on the next start.
+    Binary compilation runs only when compiled Go/web sources change (or force=True);
+    changes to skills/ or guest Python scripts re-sync assets without running build.sh.
     """
-    if not force and not guest_dist_stale():
+    rebuild_binary = force or guest_dist_stale()
+    resync_assets = force or rebuild_binary or dist_assets_stale()
+    if not rebuild_binary and not resync_assets:
         return GUEST_DIST
     GUEST_DIST.mkdir(parents=True, exist_ok=True)
-    env = dict(os.environ, M1NERVAC0NSOLE_COMPRESS='off', M1NERVAC0NSOLE_SKIP_NPM_CI='1',
-               M1NERVAC0NSOLE_OUTPUT=str(GUEST_DIST / 'm1nervac0nsole'))
-    subprocess.run([str(M1NERVAC0NSOLE_SRC / 'build.sh')], env=env, check=True)
-    shutil.rmtree(GUEST_DIST / 'skills', ignore_errors=True)
-    shutil.copytree(M1NERVAC0NSOLE_SRC / 'skills', GUEST_DIST / 'skills')
-    for name in ('guest-start.py', 'guest-export.py'):
-        shutil.copy2(ROOT / 'deployment' / name, GUEST_DIST / name)
+    if rebuild_binary:
+        env = dict(os.environ, M1NERVAC0NSOLE_COMPRESS='off', M1NERVAC0NSOLE_SKIP_NPM_CI='1',
+                   M1NERVAC0NSOLE_OUTPUT=str(GUEST_DIST / 'm1nervac0nsole'))
+        subprocess.run([str(M1NERVAC0NSOLE_SRC / 'build.sh')], env=env, check=True)
+    if resync_assets:
+        shutil.rmtree(GUEST_DIST / 'skills', ignore_errors=True)
+        if (M1NERVAC0NSOLE_SRC / 'skills').is_dir():
+            shutil.copytree(M1NERVAC0NSOLE_SRC / 'skills', GUEST_DIST / 'skills')
+        for name in ('guest-start.py', 'guest-export.py'):
+            src = ROOT / 'deployment' / name
+            if src.exists():
+                shutil.copy2(src, GUEST_DIST / name)
     return GUEST_DIST
 
 
@@ -457,6 +500,24 @@ def image_build(replace=False):
     return summary
 
 
+def supervisor_running():
+    """True when /dist/guest-start.py is currently running inside the guest."""
+    probe = (
+        'import pathlib, sys\n'
+        'for p in pathlib.Path("/proc").glob("[0-9]*/cmdline"):\n'
+        '    try:\n'
+        '        if b"/dist/guest-start.py" in p.read_bytes().split(b"\\0"):\n'
+        '            sys.exit(0)\n'
+        '    except OSError:\n'
+        '        pass\n'
+        'sys.exit(1)\n'
+    )
+    return subprocess.run(
+        [str(MSB), 'exec', '--no-stdin', NAME, '--', 'python3', '-c', probe],
+        capture_output=True,
+    ).returncode == 0
+
+
 def guest_file(path):
     """True when the running guest has path (the /dist mount is present)."""
     return subprocess.run([str(MSB), 'exec', '--no-stdin', NAME, '--', 'test', '-f', path],
@@ -488,14 +549,25 @@ def start(vpn=None, quota_gb=None):
     else:
         stage_vpn(vpn)
         msb('exec', '-d', NAME, '--', 'python3', '/dist/guest-start.py')
-        deadline = time.monotonic() + 120
+        launched = time.monotonic()
+        deadline = launched + 120
+        next_proc_check = launched + 3
         while True:
             try:
                 api('/api/health')
                 break
             except Exception:
-                if time.monotonic() >= deadline:
+                now_mono = time.monotonic()
+                if now_mono >= deadline:
                     raise RuntimeError('m1nervac0nsole did not become healthy; inspect state/captures and msb logs')
+                if now_mono >= next_proc_check:
+                    next_proc_check = now_mono + 3
+                    if not supervisor_running():
+                        try:
+                            api('/api/health')
+                            break
+                        except Exception:
+                            raise RuntimeError('guest supervisor exited before m1nervac0nsole became healthy; inspect state/captures and msb logs')
                 time.sleep(1)
     token = login()
     api('/api/settings', {'llm_record': True, 'traffic_capture': True,
@@ -594,32 +666,48 @@ def execute(command):
     log = ROOT / HOST_EVENTS
     rotate_stream(log)
     command_id = uuid.uuid4().hex
-    with log.open('ab', buffering=0) as events:
+    with log.open('ab') as events:
         def event(kind, **data):
             line = json.dumps({'timestamp': now(), 'command_id': command_id, 'kind': kind, **data}) + '\n'
-            os.write(events.fileno(), line.encode())
+            events.write(line.encode())
+
         event('command_start', argv=command)
+        events.flush()
         proc = subprocess.Popen([str(MSB), 'exec', '--no-stdin', NAME, '--', *command],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with selectors.DefaultSelector() as streams:
-            streams.register(proc.stdout, selectors.EVENT_READ, ('stdout', sys.stdout.buffer))
-            streams.register(proc.stderr, selectors.EVENT_READ, ('stderr', sys.stderr.buffer))
-            while streams.get_map():
-                for key, _ in streams.select():
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        streams.unregister(key.fileobj)
-                        key.fileobj.close()
-                        continue
-                    kind, target = key.data
-                    event(kind, data_base64=base64.b64encode(chunk).decode())
-                    try:
-                        target.write(chunk)
-                        target.flush()
-                    except BrokenPipeError:
-                        pass  # Continue draining and recording the command when its display pipe closes.
-        code = proc.wait()
-        event('command_exit', argv=command, exit_code=code)
+        code = None
+        try:
+            with selectors.DefaultSelector() as streams:
+                streams.register(proc.stdout, selectors.EVENT_READ, ('stdout', sys.stdout.buffer))
+                streams.register(proc.stderr, selectors.EVENT_READ, ('stderr', sys.stderr.buffer))
+                while streams.get_map():
+                    for key, _ in streams.select():
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            streams.unregister(key.fileobj)
+                            key.fileobj.close()
+                            continue
+                        kind, target = key.data
+                        event(kind, data_base64=base64.b64encode(chunk).decode())
+                        try:
+                            target.write(chunk)
+                            target.flush()
+                        except BrokenPipeError:
+                            pass  # Continue draining and recording the command when its display pipe closes.
+            code = proc.wait()
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+            event('command_exit', argv=command, exit_code=code if code is not None else proc.returncode)
+            events.flush()
     return code
 
 

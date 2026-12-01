@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
+	"unicode/utf8"
 
 	"github.com/structuredstanza/norma/llm"
 )
@@ -42,6 +44,16 @@ const RankActive = int(^uint(0)>>1) - 1
 // ErrExhausted is returned when every member of the chain failed.
 var ErrExhausted = errors.New("LLM fallback chain: no usable configurations are available")
 
+// PoolStats holds lightweight atomic counters for pool failover and breaker
+// observability.
+type PoolStats struct {
+	Requests       int64
+	Failovers      int64
+	Trips          int64
+	HalfOpenProbes int64
+	Exhausted      int64
+}
+
 // Pool is an llm.Provider that fails over across an ordered chain of members.
 // It is safe for concurrent use: members are immutable after construction and
 // all mutable state lives in the shared Registry.
@@ -49,6 +61,23 @@ type Pool struct {
 	members []*Member // in chain order (active first, then priority DESC)
 	health  *Registry
 	rr      atomic.Uint64 // rotates the starting point within an equal-priority group
+
+	requests       atomic.Int64
+	failovers      atomic.Int64
+	trips          atomic.Int64
+	halfOpenProbes atomic.Int64
+	exhausted      atomic.Int64
+}
+
+// Stats returns a snapshot of pool failover and breaker counters.
+func (p *Pool) Stats() PoolStats {
+	return PoolStats{
+		Requests:       p.requests.Load(),
+		Failovers:      p.failovers.Load(),
+		Trips:          p.trips.Load(),
+		HalfOpenProbes: p.halfOpenProbes.Load(),
+		Exhausted:      p.exhausted.Load(),
+	}
 }
 
 // New builds a Pool over members (already in chain order). Returns nil when the
@@ -89,10 +118,13 @@ func (p *Pool) RequiresComplete() bool {
 // credit, 401 bad key, 429, 5xx) all surface during request establishment,
 // before the body is read, so they always land in the safe window.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
+	p.requests.Add(1)
+	order, releaseProbes := p.orderWithLeases(req)
 	return func(yield func(llm.StreamEvent, error) bool) {
+		defer releaseProbes()
 		var lastErr error
 		for i, m := range order {
+			start := time.Now()
 			emitted := false
 			var failed error
 			for ev, err := range m.Prov.Stream(ctx, req) {
@@ -118,15 +150,20 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 			}
 			lastErr = failed
 			hard := isHardFailure(failed)
+			durMS := time.Since(start).Milliseconds()
 			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] configuration %q(%s) circuit breaker tripped: %s", m.Name, m.Model, trimErr(failed))
+				p.trips.Add(1)
+				log.Printf("[llmpool] configuration %q(%s) id=%d status=%d hard=%t duration_ms=%d circuit breaker tripped: %s",
+					m.Name, m.Model, m.ID, statusOf(failed), hard, durMS, trimErr(failed))
 			}
 			if i+1 < len(order) {
+				p.failovers.Add(1)
 				n := order[i+1]
-				log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(failed))
+				log.Printf("[llmpool] LLM failover: %q(%s) id=%d → %q(%s) id=%d, status=%d duration_ms=%d reason: %s",
+					m.Name, m.Model, m.ID, n.Name, n.Model, n.ID, statusOf(failed), durMS, trimErr(failed))
 			}
 		}
+		p.exhausted.Add(1)
 		if lastErr == nil {
 			lastErr = ErrExhausted
 		}
@@ -141,9 +178,12 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // tried without risk of duplicated output. Mirrors Stream's health-tripping and
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+	p.requests.Add(1)
+	order, releaseProbes := p.orderWithLeases(req)
+	defer releaseProbes()
 	var lastErr error
 	for i, m := range order {
+		start := time.Now()
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
 		if errors.Is(err, llm.ErrHistoryRejected) {
 			return llm.Message{}, "", llm.Usage{}, err
@@ -154,21 +194,25 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 		}
 		if !shouldFailover(ctx, err) {
 			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
+			// without tripping or clearing health, matching Stream's non-failover path.
 			return llm.Message{}, "", llm.Usage{}, err
 		}
 		lastErr = err
 		hard := isHardFailure(err)
+		durMS := time.Since(start).Milliseconds()
 		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] configuration %q(%s) circuit breaker tripped: %s", m.Name, m.Model, trimErr(err))
+			p.trips.Add(1)
+			log.Printf("[llmpool] configuration %q(%s) id=%d status=%d hard=%t duration_ms=%d circuit breaker tripped: %s",
+				m.Name, m.Model, m.ID, statusOf(err), hard, durMS, trimErr(err))
 		}
 		if i+1 < len(order) {
+			p.failovers.Add(1)
 			n := order[i+1]
-			log.Printf("[llmpool] LLM failover: %q(%s) → %q(%s), reason: %s",
-				m.Name, m.Model, n.Name, n.Model, trimErr(err))
+			log.Printf("[llmpool] LLM failover: %q(%s) id=%d → %q(%s) id=%d, status=%d duration_ms=%d reason: %s",
+				m.Name, m.Model, m.ID, n.Name, n.Model, n.ID, statusOf(err), durMS, trimErr(err))
 		}
 	}
+	p.exhausted.Add(1)
 	if lastErr == nil {
 		lastErr = ErrExhausted
 	}
@@ -176,27 +220,40 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr)
 }
 
-// order picks the members to try, in order: skip those in a cooling-off window
-// and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
-func (p *Pool) order(req llm.CompletionRequest) []*Member {
+// orderWithLeases picks the members to try, in order: skip those in a cooling-off
+// window (or currently held by another half-open probe) and those whose context
+// window can't hold this request, then rotate within each equal-priority group.
+// Never returns an empty slice — if everything is filtered out, the head of the
+// chain is tried anyway, since stalling the engine is worse than one more failed request.
+func (p *Pool) orderWithLeases(req llm.CompletionRequest) ([]*Member, func()) {
 	est := estimateTokens(req)
 	var open []*Member
+	var releases []func()
 	for _, m := range p.members {
-		if p.health.IsOpen(m.ID) {
-			continue
-		}
 		if m.WindowTokens > 0 && est > m.WindowTokens {
 			continue // would 400 on length — not a useful failover target
 		}
+		skip, halfOpen, rel := p.health.TryAcquire(m.ID)
+		if skip {
+			continue
+		}
+		if halfOpen {
+			p.halfOpenProbes.Add(1)
+		}
+		if rel != nil {
+			releases = append(releases, rel)
+		}
 		open = append(open, m)
 	}
-	if len(open) == 0 {
-		return p.members[:1] // last resort: probe the head rather than stall
+	releaseAll := func() {
+		for _, rel := range releases {
+			rel()
+		}
 	}
-	return rotateGroups(open, p.rr.Add(1)-1)
+	if len(open) == 0 {
+		return p.members[:1], releaseAll // last resort: probe the head rather than stall
+	}
+	return rotateGroups(open, p.rr.Add(1)-1), releaseAll
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing
@@ -303,7 +360,11 @@ func redactSecrets(s string) string {
 func trimErr(err error) string {
 	s := redactSecrets(strings.TrimSpace(strings.ReplaceAll(err.Error(), "\n", " ")))
 	if len(s) > 300 {
-		s = s[:300] + "…"
+		cut := 300
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "…"
 	}
 	return s
 }
@@ -321,8 +382,12 @@ func estimateTokens(req llm.CompletionRequest) int {
 	}
 	for _, t := range req.Tools {
 		// InputSchema is a decoded map, so its serialized size isn't available
-		// cheaply — charge a flat ~120 chars per top-level property instead.
-		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
+		// cheaply — charge a flat ~120 chars per declared property instead.
+		propCount := len(t.InputSchema)
+		if props, ok := t.InputSchema["properties"].(map[string]any); ok {
+			propCount = len(props)
+		}
+		n += len(t.Name) + len(t.Description) + propCount*120
 	}
 	return n * 2 / 7 // ≈ len/3.5
 }
