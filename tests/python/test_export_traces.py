@@ -2033,4 +2033,3 @@ class HardenedRedactionSpillsAndContrastivePairs(ExportTest):
             manifest = json.load(f)
         self.assertEqual(manifest["capped_out"], 1)
         self.assertEqual(manifest["anchors_added"], 1)
-

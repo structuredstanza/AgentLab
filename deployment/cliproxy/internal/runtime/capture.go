@@ -44,8 +44,8 @@ type captureStore struct {
 	limit  atomic.Int64
 	dirty  bool
 	ch     chan captureOp
+	stop   chan struct{}
 	done   chan struct{}
-	closed atomic.Bool
 
 	closeOnce sync.Once
 	closeErr  error
@@ -72,6 +72,7 @@ func newCaptureStore(root string) (*captureStore, error) {
 	c := &captureStore{
 		dir:      dir,
 		ch:       make(chan captureOp, captureQueueCap),
+		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 		requests: make(map[requestKey][]byte),
 	}
@@ -183,32 +184,36 @@ func (c *captureStore) writerLoop() {
 	ticker := time.NewTicker(captureSyncInterval)
 	defer ticker.Stop()
 
-	for {
-		select {
-		case op, ok := <-c.ch:
-			if !ok {
-				_ = c.flushAndSync()
+	shutdown := func() {
+		for {
+			select {
+			case op := <-c.ch:
+				c.handleOp(op)
+			default:
+				flushErr := c.flushAndSync()
+				var closeErr error
 				if c.file != nil {
-					_ = c.file.Close()
+					closeErr = c.file.Close()
 					c.file = nil
 					c.bw = nil
 				}
+				c.closeErr = errors.Join(flushErr, closeErr)
 				return
 			}
+		}
+	}
+
+	for {
+		select {
+		case <-c.stop:
+			shutdown()
+			return
+		case op := <-c.ch:
 			c.handleOp(op)
 		drain:
 			for {
 				select {
-				case next, ok := <-c.ch:
-					if !ok {
-						_ = c.flushAndSync()
-						if c.file != nil {
-							_ = c.file.Close()
-							c.file = nil
-							c.bw = nil
-						}
-						return
-					}
+				case next := <-c.ch:
 					c.handleOp(next)
 				default:
 					break drain
@@ -264,26 +269,38 @@ func (c *captureStore) flushAndSync() error {
 }
 
 func (c *captureStore) Flush() error {
-	if c.closed.Load() {
+	select {
+	case <-c.stop:
 		return nil
+	default:
 	}
 	errCh := make(chan error, 1)
-	c.ch <- captureOp{flush: errCh}
-	return <-errCh
+	select {
+	case <-c.stop:
+		return nil
+	case c.ch <- captureOp{flush: errCh}:
+	}
+	select {
+	case <-c.done:
+		return nil
+	case err := <-errCh:
+		return err
+	}
 }
 
 func (c *captureStore) Close() error {
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
-		close(c.ch)
+		close(c.stop)
 		<-c.done
 	})
 	return c.closeErr
 }
 
 func (c *captureStore) Record(rec privacy.Record) error {
-	if c.closed.Load() {
+	select {
+	case <-c.stop:
 		return errors.New("capture persistence failed")
+	default:
 	}
 	line, err := json.Marshal(rec)
 	if err != nil {
@@ -296,8 +313,12 @@ func (c *captureStore) Record(rec privacy.Record) error {
 		c.requests[key] = append(c.requests[key][:0], rec.Body...)
 		c.reqMu.Unlock()
 	}
-	c.ch <- captureOp{line: line}
-	return nil
+	select {
+	case <-c.stop:
+		return errors.New("capture persistence failed")
+	case c.ch <- captureOp{line: line}:
+		return nil
+	}
 }
 
 func (c *captureStore) captured(ctx context.Context) ([]byte, bool) {
