@@ -74,7 +74,7 @@ func TestFinalizeToolMalformedJSONReturnsExplicitError(t *testing.T) {
 		MaxTurns:       5,
 	}
 	var term *Terminal
-	for ev, err := range RunQueryWithDeps(context.Background(), in, QueryDeps{CallModel: callModel}) {
+	for ev, err := range Query(context.Background(), in, QueryDeps{CallModel: callModel}) {
 		if err != nil {
 			t.Fatalf("err: %v", err)
 		}
@@ -128,7 +128,7 @@ func TestToolLoopBreakerNudgesAndAborts(t *testing.T) {
 		MaxTurns:       20,
 	}
 	var term *Terminal
-	for ev, err := range RunQueryWithDeps(context.Background(), in, QueryDeps{CallModel: callModel}) {
+	for ev, err := range Query(context.Background(), in, QueryDeps{CallModel: callModel}) {
 		if err != nil {
 			t.Fatalf("unexpected iterator err: %v", err)
 		}

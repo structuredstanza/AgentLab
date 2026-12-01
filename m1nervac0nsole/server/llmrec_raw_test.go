@@ -103,10 +103,13 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	if got.RawResponse != sse {
 		t.Errorf("raw_response is not the wire bytes:\n got: %q\nwant: %q", got.RawResponse, sse)
 	}
-	// The tool call is absent from the normalized body but present in the raw one
-	// — the specific gap this feature closes.
-	if strings.Contains(got.ResponseBody, "toolu_raw") {
-		t.Error("normalized body unexpectedly contains the tool_use block; test no longer proves the gap")
+	// Normalized response_body now preserves structured tool_use blocks (for
+	// wake-phase trace replay), while raw SSE wire framing remains unique to raw_response.
+	if !strings.Contains(got.ResponseBody, "toolu_raw") {
+		t.Error("normalized body lost the structured tool_use block")
+	}
+	if strings.Contains(got.ResponseBody, "event: content_block_delta") {
+		t.Error("normalized body unexpectedly contains SSE wire framing; test no longer proves the gap")
 	}
 	if !strings.Contains(got.RawResponse, "toolu_raw") {
 		t.Error("raw_response lost the tool_use block")
