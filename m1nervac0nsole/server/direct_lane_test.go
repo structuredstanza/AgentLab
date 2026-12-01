@@ -202,7 +202,7 @@ func TestDirectLaneAllExecutionPaths(t *testing.T) {
 				s.m = manager
 				_, err = s.runScriptTool(ctx, "fixture", json.RawMessage(`{"code":"print('ok')"}`), nil, &actool.ToolContext{Env: env})
 			case "manifest":
-				_, _, err = runManifestProcess(ctx, m, []string{"-c", "echo ok"}, 30, "http://cred@127.0.0.1:8788", "")
+				_, _, _, err = runManifestProcess(ctx, m, []string{"-c", "echo ok"}, 30, "http://cred@127.0.0.1:8788", "")
 			}
 			if err != nil {
 				t.Fatal(err)

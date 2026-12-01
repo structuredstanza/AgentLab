@@ -63,8 +63,8 @@ func ReflectionJudgementKey(kind, summary string, about []string, verdict string
 	return reflectionDedupeKey(kind+"|"+strings.Join(ids, ",")+"|"+verdict, summary)
 }
 
-const reflectionColumns = `id, task_id, COALESCE(intent_id,0), kind, source, dedupe_key,
-	summary, detail, COALESCE(signal,'{}'::jsonb), created_at`
+const reflectionColumns = `id, task_id, COALESCE(intent_id,0) AS intent_id, kind, source, dedupe_key,
+	summary, detail, COALESCE(signal,'{}'::jsonb) AS signal, created_at`
 
 func scanReflection(sc interface{ Scan(dest ...any) error }, extra ...any) (Reflection, error) {
 	var r Reflection

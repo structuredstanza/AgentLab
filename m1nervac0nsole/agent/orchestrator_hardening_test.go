@@ -28,7 +28,9 @@ func TestPlannerTodoStoreResolverSurvivesRebuild(t *testing.T) {
 	shared := actool.NewTodoStore()
 	p1 := NewPlanner(nil, "m", t.TempDir(), nil, 0, 2)
 	p1.SetTodoStoreResolver(func(int64) *actool.TodoStore { return shared })
-	p1.todoFor(77).Set([]actool.Todo{{Content: "step 1", Status: actool.TodoPending}})
+	if _, err := p1.todoFor(77).Tool().Call(context.Background(), []byte(`{"todos":[{"content":"step 1","status":"pending"}]}`), nil); err != nil {
+		t.Fatalf("TodoWrite failed: %v", err)
+	}
 
 	p2 := NewPlanner(nil, "m", t.TempDir(), nil, 0, 2)
 	p2.SetTodoStoreResolver(func(int64) *actool.TodoStore { return shared })
