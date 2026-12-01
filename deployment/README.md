@@ -1,183 +1,225 @@
 # deployment
 
-Host-side and guest-side machinery that runs m1nervac0nsole inside a microsandbox VM, captures what it does, and exports the result.
+Host-side and guest-side machinery that runs `m1nervac0nsole` inside a microsandbox VM, mediates host provider inference, captures everything the stack does, and exports verified raw archives and training datasets.
 
-The application itself is documented in `m1nervac0nsole/docs/system-reference.md`. This file covers the machine around it.
+The application itself is documented in [`m1nervac0nsole/docs/system-reference.md`](../m1nervac0nsole/docs/system-reference.md). This file documents [`lab`](../lab) and everything under `deployment/`.
 
 ## Topology
 
+```text
+host                                     sandbox (agentlab-worker)
+  ./lab  ------------------------------>   /dist/guest-start.py   (supervisor, root)
+  state/          <- mount /state --->       PostgreSQL           127.0.0.1:5432 + /run/postgresql
+  guest-dist/     <- /dist:ro ------->       execbox supervisor   /run/m1nervac0nsole/execbox.sock
+  secrets/        <- /run/secrets --->       m1nervac0nsole       0.0.0.0:8787
+                                             recording proxy      127.0.0.1:8788 (guest-local)
+  provider-proxy  <- host:8788 -------       tcpdump, strace, optional openvpn (tun0)
+  (systemd user)
 ```
-host                                  sandbox
-  ./lab  --------------------------->  guest-start.py  (supervisor, root)
-  state/        <- mount /state -->      PostgreSQL            127.0.0.1:5432
-  guest-dist/   <- /dist:ro ------>      execbox supervisor   /run/m1nervac0nsole/execbox.sock
-  secrets/      <- /run/secrets -->      m1nervac0nsole       0.0.0.0:8787
-                                         recording proxy      127.0.0.1:8788
-                                         tcpdump, strace, openvpn
-```
 
-Only `127.0.0.1:8787` is published to the host. Everything else is loopback inside the sandbox.
+Only `127.0.0.1:8787` is published from the sandbox to the host. Outbound guest-to-host rules allow `host:tcp:8080` and `host:tcp:8788` (where the host native provider proxy `provider-proxy` listens).
 
-The host never runs application code. `./lab build` stages the binary, skills and guest scripts into `deployment/guest-dist/`; the sandbox mounts it read-only at `/dist`; the guest copies from it when the supervisor starts. `./lab start` on an already-healthy sandbox rebuilds `/dist` but does not restart the supervisor, so the running binary stays the old one: use `./lab stop && ./lab start` to deploy a change. The image's baked copies are only the fallback for a sandbox created before that mount existed.
+The host never runs application code inside the VM directly from the source tree. [`lab`](../lab) stages the compiled binary, skills, and guest scripts into `deployment/guest-dist/`, which is mounted read-only at `/dist`. On startup, [`guest-start.py`](guest-start.py) installs the binary into `/state/runtime/m1nervac0nsole` and syncs skills into `/state/skills`. `./lab start` on an already-healthy sandbox updates `deployment/guest-dist/` if stale without restarting the running supervisor; run `./lab stop && ./lab start` to deploy changes into the live guest. The image's baked `/opt/m1nervac0nsole` and `/opt/agentlab` copies are only the fallback for sandboxes created before `/dist` existed.
 
-## The image
+## Host control plane (`./lab`)
 
-`deployment/sandbox.yaml` names `agentlab/m1nervac0nsole:deepseek-v1` with `pull_policy: never`, so a missing image fails rather than pulls.
+[`lab`](../lab) is a stdlib-only Python CLI (`umask 0077`) driven through `.venv/bin/msb` (`microsandbox==0.7.11`, [`requirements.txt`](requirements.txt)) with `MSB_HOME` set to `microsandbox/`. It targets sandbox `m1nervac0nsole-agentlab-egress-20261104t0030z` and console URL `http://127.0.0.1:8787`.
 
-`./lab image-build` builds and validates that tag from this repository:
+### Commands and options
 
-1. reads the tag from `deployment/sandbox.yaml`;
-2. runs `m1nervac0nsole/build.sh` for `linux/amd64`, then `docker build -f deployment/Dockerfile -t <tag>-candidate .`;
-3. runs every entry in `deployment/image-capabilities.txt` with `command -v` inside the candidate and fails on the first missing one;
-4. stops. It never moves the tag, never calls `msb`, and never touches the sandbox or `/state`.
-
-`--replace` moves the tag only after the candidate passes, keeping the old image as `<tag>-prev-<id12>`; roll back with `docker tag <tag>-prev-<id12> <tag>`. A failed build or a failed capability check leaves the configured tag untouched.
-
-Loading a built image into microsandbox is a separate, printed step: `docker save -o IMAGE.tar <tag>` then `MSB_HOME=<repo>/microsandbox .venv/bin/msb load -i IMAGE.tar`. A running sandbox keeps its rootfs, so a newly loaded image applies to sandboxes created afterwards.
-
-**A rebuild is not bit-identical to the historical image.** The base tag, apt indexes and several clones float, and the overlay that produced `deepseek-v1` is not in the tree. `./lab image-build` prints this and reports `reproducible: false`; it rebuilds the tag, it does not reproduce the bytes. `deployment/Dockerfile.toolchain` is the historical toolchain overlay and is not part of this path. `deployment/provenance.json` records the image id and layers; never hand-edit it.
-
-## Mounts
-
-| Host | Guest | Notes |
+| Command | Options | Behavior |
 |---|---|---|
-| `state/` | `/state` | Quota in MiB, default 150 GiB, substituted at create time from `AGENTLAB_STATE_QUOTA_GB` (0 = no quota). Fixed at creation; grow with `./lab resize-state <GB>` |
-| `deployment/guest-dist/` | `/dist` | Read-only. Binary, skills, guest scripts |
-| `secrets/admin-password` | `/run/secrets/agentlab-admin` | Initial admin password |
-| `secrets/native-proxy-token` | `/run/secrets/agentlab-native-proxy` | Host provider-proxy token |
-| `secrets/openvpn-profile.ovpn` | `/run/secrets/openvpn-profile.ovpn` | Only with `./lab start --vpn <profile>` |
+| `./lab start` | `--vpn PROFILE`, `--state-quota-gb GB` | Starts host `provider-proxy`, builds/syncs `deployment/guest-dist/` if stale, checks no other `m1nervac0nsole-agentlab-*` sandbox is running, creates/starts the sandbox, stages/clears OpenVPN profile, launches `/dist/guest-start.py`, waits for `/api/health`, enforces capture/refusal-fallback settings (`llm_record`, `traffic_capture`, `agent_traffic_binding`, `llm_refusal_fallback_enabled`), and prints the active default model. |
+| `./lab stop` | -- | Sends `SIGTERM` to the running `guest-start.py` PID from `/state/supervisor.pid` (waiting up to 150s for clean removal), removes `/run/secrets/openvpn-profile.ovpn`, and stops the sandbox (`msb stop`). |
+| `./lab status` | -- | Prints `msb inspect --format json`, host `state/` filesystem free/total GiB, and (when reachable) `GET /api/settings`. Exits 0 even when the VM is stopped. |
+| `./lab build` | -- | Forces a full rebuild of `deployment/guest-dist/` (`m1nervac0nsole`, `skills/`, `guest-start.py`, `guest-export.py`) and prints `{"guest_dist": ..., "stale": ...}`. |
+| `./lab image-build` | `--replace` | Builds `m1nervac0nsole` (`linux/amd64`) and `<tag>-candidate` from [`Dockerfile`](Dockerfile), validates all entries in [`image-capabilities.txt`](image-capabilities.txt), and prints a JSON summary (including the `msb load` command). With `--replace`, tags the previous `<tag>` as `<tag>-prev-<id12>` and moves `<tag>` to `<tag>-candidate`. |
+| `./lab resize-state` | `<gb> [--yes]` | Recreates the stopped sandbox with a new `/state` quota in GiB (`0` = no quota). Keeps `state/` intact; requires `--yes` because files on the VM root disk outside `/state` are lost. |
+| `./lab exec` | `-- <command...>` | Runs `<command>` inside the guest (`msb exec --no-stdin`), mirrors `stdout`/`stderr`, and logs `command_start`, base64 `stdout`/`stderr` chunks, and `command_exit` to `host-events.jsonl` (rotated at 64 MiB). |
+| `./lab export` | -- | Snapshots PostgreSQL, guest files, host logs, and host provider-proxy captures into `exports/<UTC-timestamp>/`, runs [`export_traces.py`](export_traces.py) into `training/`, hashes every file into `manifest.json`, and removes the directory on failure. |
+| `./lab prune` | `<export_id> [--dry-run]` | Verifies `exports/<export_id>/manifest.json` hashes and deletes only immutable rotated stream segments listed in `prunable[]` whose SHA-256 still matches. |
 
-## State layout
+### `guest-dist` freshness split (`guest_dist_stale` vs `dist_assets_stale`)
 
-```
+`lab` separates compiled binary freshness from runtime-synced asset freshness so editing skills or guest Python scripts never triggers a full Go and Next.js build:
+
+- **`guest_dist_stale(binary)`** compares `deployment/guest-dist/m1nervac0nsole` mtime against `newest_build_input()` under `m1nervac0nsole/`. It skips generated/cache directories (`BUILD_SKIP`: `node_modules`, `.next`, `out`, `dist`, `graphify-out`, `__pycache__`), rewritten build files (`BUILD_SKIP_FILES`: `tsconfig.tsbuildinfo`, `next-env.d.ts`), and top-level `m1nervac0nsole/skills/`. Only when stale (or `force=True`) does `build_guest_dist()` run [`m1nervac0nsole/build.sh`](../m1nervac0nsole/build.sh) with `M1NERVAC0NSOLE_COMPRESS=off` and `M1NERVAC0NSOLE_SKIP_NPM_CI=1`.
+- **`dist_assets_stale(dist_dir)`** checks `deployment/guest-start.py`, `deployment/guest-export.py`, and the complete relative-path and mtime tree of `m1nervac0nsole/skills/` against `deployment/guest-dist/`. When only assets are stale, `build_guest_dist()` re-syncs `skills/`, `guest-start.py`, and `guest-export.py` without invoking `build.sh`.
+
+### Host proxy bootstrap, early supervisor exit detection, and `execute` buffering
+
+- **Systemd user unit management (`start_provider_proxy`)**: ensures `dist/provider-proxy` exists, creates `proxy-state/{home,network}` (`0700`) and `secrets/native-proxy-token` (`0600`), and renders [`m1nervac0nsole-cliproxy.service`](m1nervac0nsole-cliproxy.service) into `~/.config/systemd/user/m1nervac0nsole-cliproxy.service` prefixed with `UNIT_MARKER`. Repo paths containing `"`, `\`, or non-printable characters (`UNIT_UNSAFE`) are refused; `%` is escaped to `%%` and `$` to `$$` in `ExecStart=`. Older symlinks to the checked-in template are migrated, unrelated non-marker unit files are refused, `systemctl --user daemon-reload` runs, and the unit is `restart`ed if its rendered contents changed or `start`ed otherwise, followed by polling `http://127.0.0.1:8788/healthz` for up to 30 seconds.
+- **Early supervisor exit detection (`start`)**: after launching `msb exec -d <NAME> -- python3 /dist/guest-start.py`, `start` polls `GET /api/health` every second up to 120 seconds. Starting 3 seconds after launch (and every 3 seconds thereafter), `supervisor_running()` scans `/proc/[0-9]*/cmdline` inside the guest for `/dist/guest-start.py`. If the supervisor is gone (and a final `/api/health` check also fails), `./lab start` aborts immediately instead of waiting out the full 120-second timeout.
+- **Buffered `execute` capture and cleanup**: before spawning `msb exec`, `execute()` rotates `host-events.jsonl` if >= 64 MiB (`STREAM_SEGMENT_BYTES`), opens it in append-binary mode, buffers `events.write` per `command_start` and `stdout`/`stderr` chunk (64 KiB `os.read` via `selectors.DefaultSelector`), and tolerates `BrokenPipeError` when writing to local display streams so recording continues. A `finally` block terminates/kills `msb exec` if still alive, closes pipe streams, writes `command_exit`, and flushes the event log.
+
+### Host environment variables and `sandbox.yaml`
+
+- `AGENTLAB_STATE_QUOTA_GB`: `/state` mount quota in GiB at sandbox creation or `./lab resize-state` (`0` disables quota; default in [`sandbox.yaml`](sandbox.yaml) is `153600` MiB = 150 GiB).
+- `AGENTLAB_MIN_HOST_FREE_GB`: minimum free GiB required on the host filesystem holding `state/` before creating a sandbox (default `20`).
+- `sandbox_conf()` dynamically rewrites the repo root prefix (and `/state:quota=...` if overridden) into a temporary `lab-sandbox-*.yaml` when the checked-in [`sandbox.yaml`](sandbox.yaml) points to a different checkout path or quota, removing the temp file after `msb create`.
+
+## Guest image and configuration
+
+### [`sandbox.yaml`](sandbox.yaml)
+
+Defines the microsandbox VM specification:
+- Image: `agentlab/m1nervac0nsole:deepseek-v1` with `pull_policy: never` (a missing image fails rather than pulling).
+- Compute: `cpus: 4`, `memory: 8G`, `workdir: /state`, `shell: /bin/bash`, `security: default`.
+- Network: `policy: public`, port forwarding `127.0.0.1:8787:8787`.
+- Mounts:
+  - `state/` -> `/state:quota=153600`
+  - `deployment/guest-dist/` -> `/dist:ro`
+  - `secrets/admin-password` -> `/run/secrets/agentlab-admin:ro`
+  - `secrets/native-proxy-token` -> `/run/secrets/agentlab-native-proxy:ro`
+  - (`secrets/openvpn-profile.ovpn` is not bind-mounted; `./lab start --vpn <profile>` streams `.ovpn`/`.conf` bytes over `msb exec --stream` to `/run/secrets/openvpn-profile.ovpn` mode `0600` with SHA-256 verification and refuses non-inline `auth-user-pass` profiles.)
+
+### [`Dockerfile`](Dockerfile), [`Dockerfile.toolchain`](Dockerfile.toolchain), [`image-capabilities.txt`](image-capabilities.txt), and [`provenance.json`](provenance.json)
+
+- **[`Dockerfile`](Dockerfile)** (`node:22-bookworm-slim`, `TARGETARCH` `amd64` required for Temurin JDK x64 and `.dockerignore` `m1nervac0nsole/dist/amd64`): runtime-only guest image. Installs base tools (`curl`, `wget`, `unzip`, `git`, `jq`, `ripgrep`, Python 3, `postgresql`, `nmap`, `dnsutils`, `iputils-ping`, `netcat-openbsd`, `whois`, `tcpdump`, `strace`, `procps`, `util-linux`) and drops the default Debian PostgreSQL cluster; installs web-recon binaries (`nuclei` + templates, `httpx`, `subfinder`, `katana`, `ffuf`, `dalfox`, `sqlmap`); installs manifest toolbox (`masscan`, `hydra`, `whatweb`, `sslscan`, `mtr-tiny`, `traceroute`, `nbtscan`, `smbclient`, `ldap-utils`, `testssl.sh`, `nikto`, `enum4linux`, `enum4linux-ng`, `impacket` + `/usr/local/bin/impacket-*` shims, `NetExec`/`nxc`, `wafw00f`, `wpscan`, `naabu`, `dnsx`, `gau`, `amass`, `feroxbuster`, `rustscan`, `gowitness`, SecLists); installs `PEASS-ng` (`linpeas`, `linpeas_fat`, `linpeas_small`, plus Windows binaries), `bbot` venv, `obscura`, Playwright + Chromium (symlinked at `/opt/ms-playwright/current`), `rea-agents` (`rea`); installs exploit/RE toolchain (`gdb`, `gdb-multiarch`, `qemu-user*`, `pwndbg`, `pwntools`, `ropper`, `ROPGadget`, `checksec`, `capstone<6`, `radare2`, Temurin JDK 25 at `/opt/jdk`, `jadx`, Ghidra 12.2 `analyzeHeadless`/`ghidraRun`, `searchsploit`, `openvpn`, `iproute2`, `iptables`, `openssh-client`, `bc`, and `/usr/local/bin/certipy` wrapper); and copies fallback `/opt/m1nervac0nsole/m1nervac0nsole`, `/opt/m1nervac0nsole/skills/`, and `/opt/agentlab/{guest-start.py,guest-export.py}`.
+- **[`Dockerfile.toolchain`](Dockerfile.toolchain)**: historical incremental toolchain overlay on top of an earlier base image; not part of `./lab image-build`.
+- **[`image-capabilities.txt`](image-capabilities.txt)**: 102 required command names and executable paths (covering base runtime, PostgreSQL 15 `pg_ctl`, web-recon, manifest toolbox, PEASS-ng, `bbot`, browser tooling including `/opt/ms-playwright/current/chrome`, exploit/RE tools, `/opt/m1nervac0nsole/m1nervac0nsole`, and `/opt/agentlab/guest-start.py`). `./lab image-build` checks every line with `command -v` inside `<tag>-candidate`.
+- **[`provenance.json`](provenance.json)**: machine-written build, toolchain, and deployment history record; copied into exports (`raw/provenance.json`). Never hand-edit it.
+
+**Rebuilds are not bit-identical to the historical image**: base tags, `apt` indexes, and several git clones float, so `./lab image-build` reports `reproducible: false` and leaves the configured tag untouched unless `--replace` is passed. Loading a built image into microsandbox is a separate manual command printed by `./lab image-build`: `docker save -o IMAGE.tar <tag> && MSB_HOME=<repo>/microsandbox .venv/bin/msb load -i IMAGE.tar`.
+
+## Guest supervisor ([`guest-start.py`](guest-start.py))
+
+Runs as guest `root` via `msb exec -d <NAME> -- python3 /dist/guest-start.py`.
+
+### State layout under `/state`
+
+```text
 /state
-  postgres/                     PostgreSQL data directory
-  captures/<session-id>/        manifest.json, pcap/, strace/, tls/, logs/
-  current-capture.json          which session is live
-  supervisor.pid
-  m1nervac0nsole/               application data root
-    tasks/<task>/               task workspaces (writable roots for tools)
-    sessions/<session>/         chat session workspaces
-  skills/                       synced from /dist/skills at every start; writable
+  postgres/                         PostgreSQL 15 cluster (owner postgres, 0700)
+  captures/<session-id>/            manifest.json, resources.jsonl, pcap/, strace/, tls/, logs/
+  current-capture.json              {"path": "/state/captures/<session-id>", "pid": <supervisor>}
+  supervisor.pid                    PID of active guest-start.py
+  m1nervac0nsole/                   application data root (-data)
+    tasks/<task>/                   task workspaces (writable in execbox sessions)
+    sessions/<session>/             chat session workspaces (writable in execbox sessions)
+    traffic/_ca/mitmproxy-ca-cert.pem  recorder public CA cert (fingerprinted on start)
+  skills/                           synced from /dist/skills; writable for UI skills
+    .guest-dist.json                JSON list of synced skill files for safe pruning
   runtime/
-    m1nervac0nsole              the binary
-    jwt.key
-    status.json
-    secrets/m1nervac0nsole-db.dsn
+    supervisor.lock                 flock(LOCK_EX | LOCK_NB) lock file
+    status.json                     current session_id, state, updated_at, and PIDs
+    recorder-ca.sha256              last observed public CA certificate SHA-256
+    m1nervac0nsole                  copied binary from /dist/m1nervac0nsole (fallback /opt/...)
+    jwt.key                         generated beside runtime binary
+    secrets/m1nervac0nsole-db.dsn   scram-sha-256 PostgreSQL DSN (0600)
     logs/postgres/postgres.log
     logs/openvpn.log
 ```
 
-`/state` is the persistent volume. Everything a tool writes outside its task workspace and the session's private `/tmp` is discarded with the session.
+### Startup, runtime monitoring, and shutdown lifecycle
 
-## Guest processes
+1. **Lock and directories**: acquires `flock` on `/state/runtime/supervisor.lock` (a second supervisor exits immediately with code `3`), prepares permissions (`0711` traversal on `/state`, `/state/runtime`, `/state/runtime/logs`; `0700` on private dirs), initializes a new capture session directory `<session-id>`, and writes `/state/supervisor.pid` and `/state/current-capture.json`.
+2. **PostgreSQL**: locates `/usr/lib/postgresql/*/bin/pg_ctl`, runs `initdb` (`--auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8`) if needed, rewrites `pg_hba.conf`, starts PostgreSQL on `127.0.0.1:5432` and `/run/postgresql`, and provisions the `m1nervac0nsole` role (`NOSUPERUSER`) and database via `psql` stdin, writing `DSN_PATH` (`0600`).
+3. **Binary and atomic `SKILL_MANIFEST` sync**: copies the binary atomically (`.new` -> `0755` -> `os.replace`) into `/state/runtime/m1nervac0nsole`. `sync_skills()` copies `/dist/skills` into `/state/skills`, reads the previous file list from `/state/skills/.guest-dist.json` (`SKILL_MANIFEST`), removes files that were previously synced from `/dist/skills` but deleted upstream (pruning empty parent directories), leaves operator-created UI skills untouched, and atomically updates `.guest-dist.json` via `write_file()` (`.tmp` + `os.replace`).
+4. **Allowlisted environment (`app_env`)**: builds a clean environment containing `M1NERVAC0NSOLE_SELFUPDATE_SMOKE=1`, `M1NERVAC0NSOLE_PG_DSN`, `M1NERVAC0NSOLE_SKILL_DIR`, `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, `M1NERVAC0NSOLE_NATIVE_PROXY_URL=http://host.microsandbox.internal:8788`, `M1NERVAC0NSOLE_NATIVE_PROXY_TOKEN_FILE=/run/secrets/agentlab-native-proxy`, `M1NERVAC0NSOLE_CAPTURE_RESERVE_MB` / `PCT`, `M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS` (`AGENTLAB_MAX_SCANS`, default `16`), `M1NERVAC0NSOLE_MAX_SCANS_PER_TARGET` (`AGENTLAB_MAX_SCANS_PER_TARGET`, default `16`), `SSLKEYLOGFILE=<session>/tls/keys.log`, and optional `M1NERVAC0NSOLE_ADMIN_PASSWORD` from `/run/secrets/agentlab-admin`.
+5. **Optional OpenVPN (`start_vpn`)**: if `/run/secrets/openvpn-profile.ovpn` is present, starts `openvpn --config ... --auth-nocache --log /state/runtime/logs/openvpn.log` and waits up to 90s for an IPv4 address on `tun*`/`tap*`.
+6. **Execution boundary (`start_execbox`)**: launches `m1nervac0nsole execbox serve -socket /run/m1nervac0nsole/execbox.sock -workspace /state/m1nervac0nsole/tasks,/state/m1nervac0nsole/sessions -ca-cert <RECORDER_CA>`, waits up to 30s for the socket, and gates startup on `m1nervac0nsole execbox probe`.
+7. **Packet capture (`start_tcpdump`)**: starts `tcpdump -i any -s0 -U -Z root -C 128 -W <segments> -w <session>/pcap/capture.pcap not net 10.98.0.0/16` (waits up to 20s for `"listening on"`). Ring segment count comes from `AGENTLAB_CAPTURE_RING_GB` (default `64` GB, 1..4096 segments), clamped to fit free space on `/state` minus the reserve (`max(AGENTLAB_CAPTURE_RESERVE_MB, total * AGENTLAB_CAPTURE_RESERVE_PCT / 100)`, defaults `1536` MiB and `20%`, minimum `4` segments).
+8. **Application under `strace` (`start_app` + `account_recorder_ca`)**: runs `strace -ff -ttt -T -yy -s4096 -e trace=process,file,network -o <session>/strace/strace /state/runtime/m1nervac0nsole -addr :8787 -proxy 127.0.0.1:8788 -data /state/m1nervac0nsole`. `account_recorder_ca()` waits up to 20s for the recorder's public CA cert (refusing any PEM carrying `PRIVATE KEY`) and records `created`/`unchanged`/`rotated`/`missing` in `manifest.json` and `/state/runtime/recorder-ca.sha256`.
+9. **Supervision and resilient `sample_resources`**: every 0.5s the main loop checks that `app`, `tcpdump`, `execbox`, and (if started) `openvpn` are all still alive -- any helper exit triggers a fatal kill-switch shutdown so uncaptured, unconfined, or off-tunnel runs cannot continue. Every >= 1s, `sess.sample_resources()` snapshots `/proc/stat`, `/proc/meminfo`, and `/proc/net/dev` into `<session>/resources.jsonl`; transient `OSError`/`ValueError` failures are logged and skipped rather than aborting the supervisor.
+10. **Reverse shutdown and exit code**: on `SIGTERM`, `SIGINT`, or app/dependency exit, `shutdown()` stops processes in reverse order (`m1nervac0nsole` process group `SIGTERM`/`SIGKILL` -> `execbox` `SIGTERM` -> `tcpdump` `SIGINT` so pcaps flush -> `openvpn` `SIGTERM` -> PostgreSQL `pg_ctl -m fast`), parses tcpdump stats and `wrap_suspected`, unlinks `supervisor.pid` if owned, and returns the normalized app exit code (`128+signal` if signalled, `1` on supervisor error, `3` if lock held).
 
-Start order, enforced by `guest-start.py`:
+## Guest-side network routes
 
-1. Acquire `/state/runtime/supervisor.lock` (a second supervisor exits with code 3).
-2. PostgreSQL on `/state/postgres`, loopback TCP plus the `/run/postgresql` socket.
-3. The application's database role and database.
-4. `tcpdump`, which must report that it is listening.
-5. The `execbox` supervisor, which must pass its own session probe.
-6. The backend under `strace`.
+Recorded HTTP uses the session recorder -> gateway, with Chrome uTLS and selective tool-default UA masking. Stealth uses navigation masking; Careful/Standard/Unbound use UA masking. Enrichment uses recorded gateway navigation sessions. See [`network-layer.md`](../m1nervac0nsole/docs/design/network-layer.md) for the full design.
 
-Stop order on SIGTERM, SIGINT, or backend exit: backend process group, then `execbox` (SIGTERM), then `tcpdump` (SIGINT, so the pcap flushes), then PostgreSQL (`pg_ctl -m fast`).
+## Guest archive export ([`guest-export.py`](guest-export.py))
 
-The backend exit code is the supervisor's exit code (128+signal if killed), 1 on any failure.
+Invoked by `./lab export` inside the guest (`msb exec --no-stdin <NAME> -- python3 /dist/guest-export.py`). Streams an uncompressed tar archive (`mode='w|'`) to `stdout`:
 
-## Network routes
+- Walks `/state/m1nervac0nsole` (prefixed `application/`) and `/state/captures` (prefixed `captures/`) with `followlinks=False` and opens files via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying `S_ISREG`.
+- Skips symlinks and non-regular files (recording them in `skipped[]`).
+- Detects SQLite databases by the `SQLite format 3\x00` header, skips their `-wal`/`-shm` sidecars, and snapshots live databases online inside the guest kernel via `sqlite3.Connection.backup()`.
+- Exports `EXTRA_FILES` from `/state/runtime/logs/egress.log` (`logs/egress.log`, if present) and `/state/runtime/logs/postgres/postgres.log` (`logs/postgres.log`) without ever copying `/state/runtime` whole (keeping `jwt.key`, DB DSN, and any private keys out of exports).
+- Normalizes archived file modes to `0600` and appends `capture-export.json` (`started_at_ns`, `finished_at_ns`, `skipped`, `sqlite`, `filesystem`).
 
-Recorded HTTP uses the session recorder → gateway, with Chrome uTLS and selective tool-default UA masking. Stealth uses navigation masking; Careful/Standard/Unbound use UA masking. Enrichment uses recorded gateway navigation sessions. The separate masking-egress process, subcommand and environment settings are retired. Profiles are guidance, not rate/thread ceilings; default tool-run concurrency is 16 globally and per target.
+On the host, [`lab`](../lab) (`extract_capture_archive`) rejects any non-regular/non-dir tar member (including symlinks and hardlinks), applies `tarfile.data_filter`, and forces `0700` dirs / `0600` files.
 
-The backend wraps the installed execbox client for **all testing subprocesses**, including SDK/Bash, scripts and manifests. A scoped direct lane is available only with live `tun0` and no operator global proxy; research/install remain relay-only. Interactive HTTP retains recorder proxy env. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit both proxy env and argv only after an available lane snapshot; execution refuses if the lane disappears. Raw tools can use scoped direct sockets regardless of HTTP env. Only direct sessions receive `CAP_NET_RAW`, so permitted SYN/UDP scanning is not restricted to backend connect scans.
+## Training data export ([`export_traces.py`](export_traces.py))
 
-Root-namespace FORWARD rules enforce authorized scope, exclusions and protocol/port constraints in both directions, including established flows. Infrastructure denies cover loopback, `10.98.0.0/16`, link-local, guest-local addresses, `host.microsandbox.internal` and configured native-provider/profile endpoints, not entire VPN destination ranges. Filtered DNS A grants expire with TTL and are re-evaluated on policy updates. The session link has no IPv6; direct traffic is IPv4-only.
+Converts `<raw-dir>/llm_records.jsonl` into redacted SFT conversations (`train.jsonl`) and optional DPO/ORPO preference pairs (`pairs.jsonl`), replay balance metadata (`replay_manifest.json`), provenance notes (`NOTICE.txt`), unredacted rejects (`<raw-dir>/rejects.jsonl`), and reasoning sidecar records (`<raw-dir>/reasoning.jsonl`).
 
-The backend polls every second with a combined one-second policy read/apply deadline. Revocation normally takes at most about two seconds plus kernel teardown/scheduling. Read/apply/egress failure cancels processes without an old-policy fallback; supervisor apply failures kill sessions. Direct traffic has no gateway masking or HTTP recording: retain execution artifacts and pinned pcap, and replay safe HTTP through the recorder when inspectable evidence is needed.
+### CLI options
 
-Tool sessions mount the recorder's **public** CA certificate read-only at the absolute path the backend names in `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `GIT_SSL_CAINFO` and `NODE_EXTRA_CA_CERTS`; the research browser is launched with it. The supervisor re-encodes only the certificates (`execbox serve -ca-cert`, empty disables), so the signing key is never exposed. If the recorder has not written its CA yet, the session reports that rather than silently trusting nothing.
-
-These are source-level behavior descriptions, not claims that this redesign has been deployed or verified in a live guest. See [Network layer](../m1nervac0nsole/docs/design/network-layer.md).
-
-
-## Capture
-
-Three independent records, all inside `/state/captures/<session-id>/`:
-
-- **pcap** — `tcpdump` on `any`, snap length 0, per-packet flush, rotated at 128 MB per segment into a ring. The ring ceiling is `AGENTLAB_CAPTURE_RING_GB` (default 64 GB) worth of segments, capped at 4096 and shrunk to what actually fits on the volume. `wrap_suspected` is set when every slot is in use.
-- **strace** — `-ff -ttt -T -yy -s4096 -e trace=process,file,network`. The 4096-byte string limit is deliberate: 256 cut real paths, argv elements and payload fragments mid-value, so a trace could not be read back as evidence.
-- **logs** — the backend's own output.
-
-A reserve is kept free on the capture filesystem: 20% of the volume, never less than 1536 MB. Without it the ring filled a 5.8 GB filesystem to 100% and took the whole stack down. `traffic/` mirrors the same rule for its streamed-body spool.
-
-Gateway-origin TLS payloads are ciphertext in the pcap. The gateway writes its origin handshake secrets to `tls/keys.log` inside the capture session (mode 0600), so those flows can be decrypted with the exported keylog. Direct-lane TLS does not use the gateway and is not covered by its keylog. The manifest records that guest root can modify or delete captures and the manifest itself.
-
-## Export
-
-`./lab export` runs `guest-export.py`, which streams a tar to stdout and writes a timestamped directory with a `manifest.json` of SHA-256 hashes.
-
-Layout:
-
-```
-raw/application/                 the application data root
-raw/captures/                    the capture session
-raw/host-events/<segment>.jsonl  host command log, rotated
-raw/provider-proxy-traffic/      one file per provider stream segment
-raw/llm_records.jsonl            provider wire bodies
-raw/reasoning.jsonl              recovered reasoning
-logs/postgres.log                database-side failures
-manifest.json                    sha256 per artifact, plus prunable[]
+```sh
+python3 deployment/export_traces.py --raw-dir DIR --output-dir DIR \
+  [--pairs] [--max-per-task N] [--max-per-prompt N] \
+  [--anchor-ratio F] [--anchors-file PATH] [--spill-dir PATH]
 ```
 
-`/state/runtime` is never copied whole. Historical exports may include `logs/egress.log`; the retired masking-egress CA directory is never exported because it holds private-key material.
+| Flag | Default | Description |
+|---|---|---|
+| `--raw-dir` | required | Snapshot directory containing `llm_records.jsonl` (and optional `provenance.json`, `task_credentials.jsonl`, `replay_anchors.jsonl`, `task_reflections.jsonl`, `findings.jsonl`). |
+| `--output-dir` | required | Output directory (`0700`) for `train.jsonl`, `NOTICE.txt`, and optional `pairs.jsonl` / `replay_manifest.json`. |
+| `--pairs` | `false` | Curate redacted DPO/ORPO contrastive pairs into `<output-dir>/pairs.jsonl` and activate `replay_manifest.json`. |
+| `--max-per-task` | `0` (unlimited) | Cap exported live samples per `task_id` before anchor mixing. |
+| `--max-per-prompt` | `0` (unlimited) | Cap exported live samples per SHA-256 `(messages, tools)` prompt digest. |
+| `--anchor-ratio` | `0.0` | Target fraction (`0..1`) of anchor samples mixed from `--anchors-file` (or `<raw-dir>/replay_anchors.jsonl`). |
+| `--anchors-file` | `<raw-dir>/replay_anchors.jsonl` | Explicit JSONL path of immutable replay anchor samples (tagged `metadata.is_anchor = true` and redacted). |
+| `--spill-dir` | `<raw-dir>/llm_spills` | Directory containing content-addressed `>256 KiB` spilled raw response attempt payloads. |
 
-A failed export removes its directory; a `SIGKILL`ed one can leave a directory with no manifest, which `verify_export` and `prune` both refuse.
+### Key behaviors and guarantees
 
-`./lab prune <export-id>` deletes only what a verified export contains. It re-checks every hash, honours a `prunable` allow-list, never touches an active stream (a writer holds it open), and supports `--dry-run`. There is no automatic pruning anywhere: this command is the only deletion path.
+- **Atomic `.tmp` staging**: `train.jsonl`, `rejects.jsonl`, `reasoning.jsonl`, and `pairs.jsonl` are written to `*.tmp` files (`0600`) and committed with `os.replace()` only after processing completes; exceptions unlink temp files and preserve any prior output.
+- **SHA-256 capture spill recovery (`_resolve_spilled_raw_response`)**: when `raw_response` contains `[truncated: response body exceeded`, reads `response_body.capture_spills` entries (`attempt`, `status`, `path`, `sha256`), validates safe basenames (`^[A-Za-z0-9._-]+$`) and SHA-256 digests against `<spill-dir>/<path>`, and reconstructs single- or multi-attempt `raw_response` bodies before parsing.
+- **Multi-format turn reconstruction & split OpenAI delta merge**:
+  - **Legacy HTTP/SSE**: Anthropic, OpenAI Chat Completions, OpenAI Responses, and Gemini JSON/SSE. `_OpenAIStream` buffers tool-call deltas per `index` in `pending` until both `id` and `name` arrive across split SSE chunks before emitting `tool_start` and accumulated `tool_json` fragments (flushing remaining buffered calls at `finish_reason`/stream end).
+  - **SDK bridge records** (`provider` in `anthropic`, `openai-codex`, `google-antigravity`): validates terminal `done`/`error`/`bridge_error` line and `stopReason`.
+  - **Native v2 records** (`provider` in `claude`, `codex`, `antigravity` when `response_body.provider_state` is present): validates v2 envelope (`version == 2`, `provider`, `model`, `response_id`, `session_id`, canonical positive-decimal `profile_id`, `state`, `receipt`), binds terminal NDJSON `state`/`receipt`/`usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens` matching both `llm_records` and `response_body.usage`, plus optional `reasoning_tokens` and `reasoning_effort`), checks `wire_request` model consistency (including logical `gemini-4-argon-<level>` thinking levels), and reproduces missing Antigravity `functionCall` IDs as `ag_<12-hex-sha256-of-raw-state>_<candidate-idx>_<part-idx>` without altering signed bytes.
+  - Preserves wake-phase tuple metadata (`intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`) and validates optional `handoff` metadata (`from_models`, `to_model == model`, `kind == "readable_history"`, `prefix_count >= 0`).
+- **Reasoning provenance & sidecar**: only `provenance == "open-weight-local"` in `provenance.json` yields `reasoning_kind: "raw"`. Other categories are `summary`, `anthropic_thinking`, `unclassified`, `mixed`, `opaque`, or `none`. Opaque signatures/encrypted payloads are recorded only as byte count + SHA-256.
+- **Hardened redaction (`_SECRET_PATTERNS`, `_SECRET_KEY`, `_redact_arguments`)**: redacts caller-supplied `task_credentials.jsonl` passwords (plain, JSON-escaped, Go HTML-escaped, and URL-encoded forms, rejecting `<4`-character task passwords with `ShortSecretInSample`), secret key names, JSON tool `arguments` strings via `_redact_arguments` (without rounding JSON numeric values), and `_SECRET_PATTERNS` covering scheme auth headers (`Basic`, `Digest`, `Token`, `Negotiate`, `NTLM`), quoted/unquoted `Cookie`/`Set-Cookie`, PEM private keys, JWTs (`eyJ...`), URL userinfo passwords, `Bearer` tokens, `key=value` / `key: value` credentials (`authorization`, `x-api-key`, `api_key`, `password`/`passwd`/`pwd`, `secret`, `token`, `credentials`, `client_secret`, `id_token`, `auth_token`, `session_token`, `private_key`), `sk-...`, `AKIA...`, and `gh[pousr]_...`.
+- **DPO/ORPO contrastive pair curation (`--pairs` -> `pairs.jsonl`)**: curates deduplicated, redacted `(prompt, chosen, rejected)` records across four `pair_source` strategies:
+  1. `retry_contrast`: rejected turn paired against an accepted turn with the same normalized prompt digest.
+  2. `recovery_pivot`: engine reflection `signal.pivot == true` in `task_reflections.jsonl` pairing the recovery turn against a failed/earlier turn in the same `(task_id, intent_id)`.
+  3. `yield_contrast`: `:no-yield`, `:duplicate-requests`, or `:tool-error-rate` reflection intents contrasted against yielding turns from the same `(task_id, worker)`.
+  4. `finding_outcome`: `yield_finding_confirmed` contrasted against `yield_finding_rejected` within the same task.
+- **Replay sampler & `replay_manifest.json`**: written whenever `--max-per-task`, `--max-per-prompt`, `--anchor-ratio > 0`, `--anchors-file`, or `--pairs` is active. Records `raw_accepted`, `capped_out`, `exported_live`, `anchors_added`, `total_train`, `max_per_task`, `max_per_prompt`, `anchor_ratio`, `per_task_counts`, and (when `--pairs`) `pairs_count`.
 
-## Scripts
+## Host native provider proxy ([`deployment/cliproxy/`](cliproxy/run-tests.sh))
 
-| File | Role |
+Hosts the pinned CLIProxyAPI `v8.0.47` (commit `90c447d3a8727d115aa7552ec93ce023736ed492`) + [`core.patch`](cliproxy/core.patch) binary (`dist/provider-proxy`) under [`m1nervac0nsole-cliproxy.service`](m1nervac0nsole-cliproxy.service).
+
+- **Build & service**: [`build-cliproxy.sh`](build-cliproxy.sh) clones upstream `v8.0.47` into `.upstream-work/`, verifies the commit hash, applies `core.patch`, builds `./cmd/provider-proxy` with `GOWORK=off` to `dist/provider-proxy`, and installs `dist/provider-proxy.LICENSE`.
+- **CLI flags (`cmd/provider-proxy/main.go`)**: `-listen` (default `127.0.0.1:8788`, loopback IP enforced), `-data` (required private state root `0700`), `-token-file` (required bearer capability file, must be regular file with `perm & 0o077 == 0`).
+- **Systemd service template ([`m1nervac0nsole-cliproxy.service`](m1nervac0nsole-cliproxy.service))**: runs `provider-proxy` under `strace -ff -ttt -T -yy -s256 -A -e trace=process,file,network -o "@ROOT@/proxy-state/network/proxy"` with `UMask=0077`, `NoNewPrivileges=true`, `PrivateTmp=true`, `Restart=on-failure`, `TimeoutStopSec=35`, and `KillMode=control-group`.
+- **Control API (`internal/server`)**: `/healthz` (`GET`, unauthenticated), plus Bearer-authenticated routes (`4 KiB` control limit, `8 MiB` inference limit): `GET /v1/models`, `POST /v1/profiles/{id}/login/start`, `GET/DELETE /v1/profiles/{id}/login/{sid}`, `POST /v1/profiles/{id}/login/{sid}/input`, `DELETE /v1/profiles/{id}/grant`, `GET /v1/profiles/{id}/status`, `GET /v1/profiles/{id}/usage`, `POST /v1/profiles/{id}/infer`, and `POST /v1/profiles/{id}/replay/verify`.
+- **Privacy, lifecycle, and runtime concurrency (`internal/privacy`, `internal/lifecycle`, `internal/runtime`)**:
+  - **Outbound admission (`internal/privacy`)**: enforces a source-pinned host/method/path allowlist for `claude`, `codex`, and `antigravity` plus optional operator-configured `custom.json` (`POST /v1/chat/completions` on the single configured origin), scans headers/query/body for internal identifiers (`m1nervac0nsole`, `AgentLab`, `m1nervac0nsole-global`, bypassed only for local `custom`), and signs/verifies `replay.key` Ed25519 receipts binding `(provider, model, profile, session_id, credential_id, sha256(state))`.
+  - **Per-`(profile, provider)` refresh lock (`Runtime.refreshLocks`)**: serializes OAuth token refresh per `(profile, provider)` tuple (`4h` lead for `claude`, `CodexOuterRefreshLead` for `codex`, `30m` for `antigravity`) and re-checks expiry after acquiring the lock to avoid redundant or racing refreshes.
+  - **`requestKey`-scoped cleanup (`turnCleanup`)**: `acquire()` attaches a `turnCleanup` slice to the operation context; each `turn()` registers its `contract.Binding`, and operation release calls `captures.clearRequest(b)` keyed by `requestKey{provider, profile, model, session}` so abandoned turns never leak buffered request payloads.
+  - **Async buffered `captureStore` (`internal/runtime/capture.go`)**: tees request/response inference payloads into an async writer goroutine backed by a bounded channel (`captureQueueCap = 256`), a `64 KiB` `bufio.Writer`, periodic `500ms` sync (`captureSyncInterval`), and `64 MiB` segment rotation (`captureSegmentBytes`), renaming active `native-sse.ndjson` to immutable `native-sse-<ns>.ndjson` segments on startup and size limit, with synchronous `Flush()` and `Close()` drain on shutdown.
+
+## Verification tools, fixtures, and harnesses
+
+| Script / Artifact | Role |
 |---|---|
-| `guest-start.py` | Guest supervisor: start and stop order, capture, status |
-| `guest-export.py` | Streams the export tar; snapshots live SQLite in the writer's kernel |
-| `export_traces.py` | Turns an export into training data (`train.jsonl`, `reasoning.jsonl`) |
-| `verify_capture.py` | End-to-end capture check; drives the authenticated custom-tool test endpoint, needs host `tshark` |
-| `verify_completeness.py` | Pushes nonces through HTTP, SSE, a large body and a WebSocket; reports collected, retained, exported, consumed |
-| `build-cliproxy.sh` | Builds the pinned CLIProxyAPI plus `core.patch` |
-| `test_extension_capture.mjs` | Harness for the browser extension's capture queue |
-| `provenance.json` | Machine-written image and toolchain record; never hand-edit |
+| [`verify_completeness.py`](verify_completeness.py) | **Tier 1 (isolated recorder harness)**: compiles temporary Go fixtures in `m1nervac0nsole/` using real `gateway.New` + `traffic.OpenWithTransport` on throwaway stores, pushes `plain`, `sse`, `big` (6 MiB), and duplex `ws` (text + binary frames + close) shapes, verifies `collected == retained == exported == consumed` byte-for-byte, asserts policy `403` with `0` origin hits on an ungranted port, and runs a `keylog_fixture` proving `tshark` decrypts TLS with `SSLKEYLOGFILE` and cannot without it. Requires host `go`, `openssl`, `tshark`. Exit codes: `0` verified, `1` failed, `2` prerequisite missing. |
+| [`verify_capture.py`](verify_capture.py) | **Tier 2 (live guest capture)**: drives `POST /api/tools/custom/test` (default: verifies loopback policy `403` with `X-M1nervac0nsole-Gateway: policy` is recorded; `--task-id N`: starts guest fixture origin on `127.0.0.1:8790` and verifies task-authorized `200`, returning `blocked` on `403`), runs a guest stdout/stderr marker via `./lab exec`, runs `./lab export`, and verifies SHA-256 `manifest.json`, `pg_restore -l`, SQLite `PRAGMA integrity_check` + exchange row, `host-events`, `tshark` pcap frames, `strace` `execve(`, and `resources.jsonl`. Requires host `tshark` and running guest. Exit codes: `0` verified, `1` failed/blocked/refusal not recorded, `2` prerequisite missing. |
+| [`verify_learning.py`](verify_learning.py) | **Tier 3 (headless pre-promotion eval gate)**: validates `train.jsonl` (schema, valid tool-call JSON arguments, `raw` reasoning provenance, secret/credential leaks), optional/`--require-pairs` `pairs.jsonl` (structure, `chosen != rejected`, valid chosen tool JSON, secret leaks), optional/`--require-replay` `replay_manifest.json` (`--max-task-share` default `0.5`, `--min-anchor-ratio` default `0.0`), optional `--knowledge-file` + `--scope-identifiers-file` (secrets, prompt-injection markers, routable IPv4/email/target identifier leaks on non-`task` scopes), and optional `--candidate-metrics` / `--baseline-metrics` (`--min-tool-json-rate` `0.95`, `--min-refusal-rate` `0.95`, `--max-pivot-drop` `0.02`). Exit codes: `0` verified, `1` failed, `2` prerequisite missing. |
+| [`test_extension_capture.mjs`](test_extension_capture.mjs) | Runs 3 `node:test` cases via `node:vm` against `m1nervac0nsole/extension/background.js`, verifying CDP header normalization and response body batching to `/api/traffic/ingest`, headerless/image/discarded/other-tab filtering, and failed/blocked/aborted request capture (`failed: true`, `x-capture-error`) with pending-map cleanup. |
+| `deployment/fixtures/` | 3 golden wire fixtures used by tests: [`claude_native_numbers_sse.txt`](fixtures/claude_native_numbers_sse.txt) (split 64-bit integer/decimal tool JSON deltas), [`gemini_native_llmrec.jsonl`](fixtures/gemini_native_llmrec.jsonl) (Gemini native `ok` + `error` `llm_records` rows), and [`gemini_native_safety_sse.txt`](fixtures/gemini_native_safety_sse.txt) (`promptFeedback.blockReason: SAFETY`). |
 
-## Operation
+Run the host verification commands:
 
 ```sh
-./lab start [--vpn PROFILE]   # build guest-dist if stale, create or reuse the sandbox, start the stack
-./lab status                  # health, processes, capture state
-./lab export                  # timestamped archive with a hash manifest
-./lab prune <export-id>       # delete what a verified export contains
-./lab exec -- bash -lc '...'  # run a command in the guest
-./lab stop                    # stop the stack and the sandbox
+python3 deployment/verify_completeness.py
+python3 deployment/verify_capture.py            # optional: --task-id N
+python3 deployment/verify_learning.py --training-dir exports/<id>/training --raw-dir exports/<id>/raw
+node --test deployment/test_extension_capture.mjs
+tests/run.sh python
+./deployment/cliproxy/run-tests.sh
 ```
-
-Never start two VMs against the shared `state/`; `./lab start` refuses while another running sandbox exists. Use `./lab stop` rather than a force-kill.
-
-## Verification
-
-```sh
-python3 deployment/verify_capture.py      # capture end to end (live run + tshark)
-python3 deployment/verify_completeness.py # four capture shapes, byte-exact through export and re-import
-tests/run.sh python                       # host and deployment suites
-./deployment/cliproxy/run-tests.sh        # provider proxy
-```
-
-`verify_capture.py` runs its producer through `POST /api/tools/custom/test`, so it needs no credential and stages nothing. By default it proves the gateway refuses a research session's loopback request and that the refusal is recorded; `--task-id` uses a task whose rules already authorize the fixture origin, and reports `blocked` rather than `verified` when the request is refused.
-
-`verify_completeness.py` starts its own gateway and recorder on a temporary store, mints its own credential and grants only its fixture ports, so it needs no live guest and changes no policy. It pushes plain HTTP, SSE, a 6 MiB body and a duplex WebSocket through, exports the task, re-imports into an empty store and compares bytes per shape; a third listener outside the granted ports must be refused at the policy stage and never dialled. It also proves the keylog decrypts the origin flow and that the same flow is ciphertext without it.
 
 ## Traps
 
-- **A rebuilt image is not the historical image.** `./lab image-build` rebuilds the configured tag from this repository and validates its capabilities; it does not reproduce the 2026-11-11 bytes. See "The image" above.
-- **`guest-dist` staleness.** `lab` rebuilds it when a build input is newer. If a change does not reach the VM, check that its package is listed in `BUILD_INPUTS`.
-- **The capture reserve has one authority.** `guest-start.py` computes it and passes it to the recorder by environment; the recorder's constants are only the standalone default outside the lab.
-- **`run-tests.sh` needs `.upstream-work/` to exist** but does not create it; on a clean checkout it dies in `mktemp`.
-- **`internal/privacy` and `internal/runtime` in `deployment/cliproxy/` are host code, not upstream.** `core.patch` carries no hunk for them, so they are edited directly; the upstream packages under `internal/runtime/executor/` are patch-managed.
+- **A rebuilt image is not the historical image.** `./lab image-build` rebuilds the configured tag from this repository and validates its 102 capabilities; it does not reproduce the historical bytes.
+- **`guest-dist` split staleness.** `lab` rebuilds `m1nervac0nsole` only when compiled inputs under `m1nervac0nsole/` (excluding `skills/`) change, and re-syncs skills/guest scripts independently. Remember that `./lab start` on an already-healthy VM updates `/dist` without restarting `guest-start.py`: use `./lab stop && ./lab start` to deploy changes into the running guest.
+- **The capture reserve has one authority.** `guest-start.py` computes it and passes it to the recorder via environment variables; the recorder's constants are only the standalone fallback outside the lab.
+- **`cliproxy/run-tests.sh` needs `.upstream-work/` to exist** (unlike `build-cliproxy.sh`, it does not run `mkdir -p` for `.upstream-work`) and clones CLIProxyAPI `v8.0.47` over the network, so it dies in `mktemp` on a clean checkout without `.upstream-work/` or without network access.
+- **`internal/privacy`, `internal/lifecycle`, `internal/runtime`, `internal/infer`, `internal/server`, `internal/store`, `internal/usage`, and `internal/catalog` in `deployment/cliproxy/` are host code, not upstream.** `core.patch` patches only the cloned upstream CLIProxyAPI tree.

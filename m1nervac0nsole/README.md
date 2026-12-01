@@ -147,12 +147,13 @@ Both reach the network through the gateway, so their traffic is recorded and jud
 
 ## System architecture
 
-A single Go backend serves the API, the SSE stream and the embedded Next.js UI, with PostgreSQL as the application store (the traffic recorder keeps its own SQLite index under `data/`). Agent capabilities come from the owned [Norma SDK source](third_party/norma), based on BaaRai/Norma v0.4.6.
+A single Go backend serves the API, the SSE stream and the embedded Next.js UI, with PostgreSQL as the application store (the traffic recorder keeps its own SQLite WAL index under `data/`). Agent capabilities come from the owned [Norma SDK source](third_party/norma), based on BaaRai/Norma v0.4.6.
 
 - **Dual graph.** The asset graph is global truth about what exists; the exploration graph is per-task progress (`goal → intent → fact → finding`). Anchors pin exploration nodes to assets, so either direction is queryable.
-- **Engine.** Graph changes wake the planner; it emits intents only when there is a new direction; a worker claims one intent, executes it, and writes results back. A per-task todolist keeps a dependent attack chain ordered across fresh planner sessions.
-- **Process-level exchange.** Workers can search other workers' execution traces in the same task, so an observation that never became a formal fact is still reusable.
-- **Supporting packages.** `traffic` (recorder), `gateway` (origin transport and selective identity masking), `execbox` (subprocess isolation and scoped direct lane), `enrich` (async probes), `guard` and `intercept` (scope and approval), plus MCP, skills, memory and reporting.
+- **Engine.** Graph changes wake the planner; it emits intents only when there is a new direction; workers wait on event-driven `wakeSignal` broadcasts rather than polling, claim one intent, execute it, and return structured `IntentOutcome` metadata to the planner. Terminal tasks immediately detach and cancel their `taskRuntime` loops. A task-scoped `Task.PlanTodos()` store keeps a dependent attack chain ordered across fresh planner sessions, and `CompactorHooks` tracks out-of-band cold-node compaction.
+- **Prompts, tools and harness safety.** `workerSystem` orders task-invariant guidance before `DynamicBoundary` for KV prefix caching across intents; Planners are trimmed to read/orchestration tools (`defaultToolsExcept("Write", "Edit", "MultiEdit", "Bash", "Sleep")`); compatibility aliases (`HiddenTools` / `IsHiddenAlias()`) stay directly callable without polluting `DeferredTools` or `SearchExtraTools`; manifests are discovered via filtered `list_tools` and `describe_tool` and parsed through streaming `Manifest.RunReader` / `ParseReader` with `Emit` hygiene (`dedup_by`, `max_records`, `max_field_runes`, `Emit.Source`); and `norma/harness` validates tool JSON arguments strictly (`json.Valid`) and enforces a sliding-window stall/loop breaker.
+- **Process-level exchange.** Workers can search other workers' execution traces in the same task, so an observation that never became a formal fact is still reusable. Subprocess outputs in `execbox` are memory-capped at 32 MiB (`MaxRunOnceMemoryBytes`) while full streams and `meta.json` telemetry persist to per-call run artifacts.
+- **Supporting packages.** `traffic` (non-blocking WAL/spill recorder), `gateway` (origin transport, `AuthorizeResolved` / `DropSession`, and selective identity masking), `execbox` (subprocess isolation and scoped direct lane), `llmpool` (failover with single-flight half-open probe leases), `llmrec` (wake-phase tuple tracking and >256 KiB capture spill), `enrich` (async probes), `limits` (broadcast-waiter concurrency limits), `guard`, `intercept`, and `scope` (scope and approval), `browser`, `extension`, `notify`, `plan`, `report`, `evidence`, `sidequestion`, `mcphttp`, `nativeproxy`, and `useragent`. See [docs/system-reference.md](docs/system-reference.md) for the full architecture.
 
 ## Safety controls in the code
 
@@ -192,6 +193,7 @@ go test github.com/structuredstanza/norma/...    # nested SDK module
 cd web && npm run test -- --run                  # vitest
 cd web && npm run check                          # biome lint/format/a11y
 cd web && npm run build:static                   # export build (includes type check)
+python3 scripts/check-cjk.py                     # ASCII source / HTML gate
 python3 -I scripts/check-doc-links.py            # internal links, images and anchors
 ```
 
@@ -199,12 +201,15 @@ CI workflows live at the repository root in `.github/workflows/` (`ci.yml`, `web
 
 | Path | Contents |
 |---|---|
-| `cmd/m1nervac0nsole`, `server` | Entry point, flags, HTTP API, auth, SSE, embedded UI handler |
-| `agent` | Goals, planner, worker, main agent, prompts, providers |
-| `db` | PostgreSQL store, schema, migrations, seeds |
-| `traffic`, `gateway`, `execbox`, `enrich`, `guard`, `intercept` | Recording, origin transport, subprocess isolation, async enrichment, scope checks, approval gate |
+| `cmd/m1nervac0nsole`, `config`, `server` | Entry point, config/env loading, flags, HTTP API, auth, SSE, `Manager`, `Engine`, embedded UI handler |
+| `agent` | Goals, planner, worker, main agent, prompts, tool catalog/assembly, cold-node compaction |
+| `db` | PostgreSQL store, schema, migrations, knowledge base, reflection pool, scrubbing, seeds |
+| `traffic`, `gateway`, `execbox`, `netpolicy`, `evidence` | Non-blocking WAL/blob recorder, origin transport (`DropSession`), subprocess isolation (`MaxRunOnceMemoryBytes`, `meta.json`), policy authorization (`AuthorizeResolved`), finding evidence pinning |
+| `enrich`, `limits`, `useragent`, `guard`, `intercept`, `scope` | Async enrichment, broadcast-waiter concurrency limits, outbound identity, safety pipeline |
+| `llmpool`, `llmrec`, `nativeproxy`, `mcphttp`, `manifest` | LLM failover/half-open probe leases, wake-phase/spill capture, host native-proxy client, remote MCP clients, streaming TOML manifests |
+| `browser`, `extension`, `notify`, `plan`, `report`, `sidequestion`, `internal/testlock` | CDP Chromium driver, MV3 capture extension, notification adapters, plan validation, report rendering, `/btw` side questions, DB test suite lock |
 | `web` | Next.js app; `web/out` is the export embedded into the binary |
-| `third_party/norma`, `docs` | Owned SDK source, design docs |
+| `third_party/norma`, `third_party/go-mitmproxy`, `docs`, `tests` | Owned SDK source, patched MITM proxy, design/system docs, relocated black-box Go suites and fixtures |
 
 ## Names
 

@@ -20,13 +20,13 @@ The application can run without the AgentLab VM. The VM/capture layer is a separ
 
 | Area | Capabilities |
 | --- | --- |
-| Engagements | Planner/worker orchestration, task scope, goals, findings, pause/resume and operator handoff when blocked |
-| Operator control | Tool interception, allow/deny/ask rules, approval history and human-in-the-loop conversations |
-| Evidence | Asset and exploration graphs, findings, task reports, tool output, HTTP traffic and LLM records |
-| Memory | Knowledge and reflection management, search, editing, promotion/demotion, graduation and prompt-injection preview |
+| Engagements | Planner/worker orchestration, task scope, goals, findings, pause/resume, draft plan validation, Markdown reporting and operator handoff when blocked |
+| Operator control | Tool interception, allow/deny/ask rules, approval history, notifications (`webhook`/`telegram`/`email`), human-in-the-loop conversations and tool-free side questions |
+| Evidence | Asset and exploration graphs, findings, task reports, tool output, HTTP traffic, browser/extension capture and LLM wake/spill records |
+| Memory | Knowledge and reflection management (including same-intent `recovery-pivot` reflections), search, editing, promotion/demotion, graduation and prompt-injection preview |
 | Curator | A persistent chat workspace for reading sources and proposing task-private knowledge; every write proposal requires approval |
-| Providers | Configurable model profiles, OpenAI-compatible transports and optional native provider-proxy integrations |
-| Research lab | Optional microsandbox VM, VPN-backed runs, packet/process/resource capture and reviewable training exports |
+| Providers | Configurable model profiles, OpenAI-compatible transports, failover health pooling and optional native provider-proxy integrations |
+| Research lab | Optional microsandbox VM, VPN-backed runs, packet/process/resource capture, curated SFT/DPO training exports and headless pre-promotion verification |
 
 Existing m1nervac0nsole module paths, environment variables, binary/database names, the `m1nervac0nsole_token` cookie and forensic markers remain compatibility contracts; the rebrand does not migrate those identifiers. The single operator account is `minerva`.
 
@@ -59,13 +59,17 @@ flowchart LR
     Tools --> Evidence[Evidence and reports]
 ```
 
-The browser is a static application embedded into the Go binary. PostgreSQL owns task, graph, finding and memory state; HTTP capture uses a separate file tree and SQLite index. Provider recording and evidence retention are separate from disposable traffic capture.
+The browser is a static application embedded into the Go binary. PostgreSQL owns task, graph, finding, reflection and memory state; HTTP capture uses a separate file tree and SQLite index. Provider recording and evidence retention are separate from disposable traffic capture.
 
-Recorded HTTP follows the session recorder → gateway path: Chrome uTLS and selective tool-default User-Agent masking, with `navigation` headers for Stealth and `ua` masking for Careful/Standard/Unbound. Profiles are guidance, not request-rate ceilings; tool-run concurrency defaults to 16 globally and per target. Enrichment uses recorded gateway sessions with navigation masking.
+Recorded HTTP follows the session recorder -> gateway path: Chrome uTLS and selective tool-default User-Agent masking, with `navigation` headers for Stealth and `ua` masking for Careful/Standard/Unbound. Profiles are guidance, not request-rate ceilings; tool-run concurrency defaults to 16 globally and per target. Revoking a session drops only that session's pooled origin connections via `gateway.DropSession` without disturbing other live sessions. Enrichment uses recorded gateway sessions with navigation masking.
 
-All testing subprocesses, including SDK/Bash, scripts and manifests, use the backend-wrapped execbox client. With live `tun0` and no operator global proxy, they can receive a scoped IPv4 direct lane; research/install stay relay-only. Interactive HTTP keeps recorder proxy settings. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit proxy environment and argv only after a lane snapshot is available, and refuse execution if it disappears. Raw tools can use the lane regardless of HTTP proxy settings.
+All testing subprocesses, including SDK/Bash, scripts and manifests, use the backend-wrapped execbox client (with a 32 MiB `MaxRunOnceMemoryBytes` output cap and execution telemetry). With live `tun0` and no operator global proxy, they can receive a scoped IPv4 direct lane; research/install stay relay-only. Interactive HTTP keeps recorder proxy settings. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit proxy environment and argv only after a lane snapshot is available, and refuse execution if it disappears. Raw tools can use the lane regardless of HTTP proxy settings.
 
 Root-namespace FORWARD rules enforce authorized scope and exclusions in both directions, including established flows. They deny infrastructure (loopback, `10.98.0.0/16`, link-local, guest-local addresses, `host.microsandbox.internal` and configured native-provider/profile endpoints), not entire VPN destination ranges. DNS A grants are filtered, TTL-expiring and re-evaluated on policy updates; the session link has no IPv6. Policy refresh polls every second with a combined one-second read/apply deadline: revocation normally takes at most about two seconds plus kernel teardown/scheduling. Failures cancel processes rather than retain an old policy; supervisor apply failures kill sessions.
+
+Inside the runtime, `Engine` wakes idle workers on graph/intent changes via event-driven `Task.workWake` broadcasts (`wakeWorkers()` / `workWakeCh()`) with bounded fallback timers, and `stopTaskRuntime` tears down terminal task loops immediately. Tool assembly partitions `HiddenTools` (such as drift-tolerant CamelCase aliases) from skill-gated `DeferredTools` so compatibility aliases remain directly callable without polluting model schemas or `SearchExtraTools` discovery, while manifest discovery uses filtered `list_tools` (`query`, `category`, `accepts`, `ready_only`, `tool`) and `describe_tool`. The vendored `norma/harness` turn loop enforces strict `json.Valid` argument validation and a sliding-window loop breaker before aborting repeated identical calls.
+
+For learning and trace provenance, `llmrec` records wake-phase lineage tuples (`intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`) and spills response attempts above 256 KiB into content-addressed `.raw` files (`M1NERVAC0NSOLE_LLM_SPILL_DIR`), while the host `cliproxy` writes native SSE captures asynchronously through a bounded `captureStore`. At intent end, the reflection engine (`db/reflect_engine.go`) records `recovery-pivot` learning reflections when a failed or repeated attempt pivots to a yielding tool, while excluding platform guard/intercept denials from error-rate noise.
 
 Direct traffic has no gateway masking or HTTP recording. Preserve execution artifacts and pinned packet captures, and replay safe HTTP through the recorder for inspectable evidence. See the [network reference](m1nervac0nsole/docs/design/network-layer.md). These source behavior descriptions are not deployment or test claims.
 
@@ -73,11 +77,18 @@ Direct traffic has no gateway masking or HTTP recording. Preserve execution arti
 
 | Path | Purpose |
 | --- | --- |
-| [`m1nervac0nsole/`](m1nervac0nsole/) | Console application, backend, frontend, agent tools and application documentation |
-| [`lab`](lab) | Host CLI for the optional research VM |
-| [`deployment/`](deployment/) | Guest image, supervision, provider-proxy integration, capture and export tooling |
-| [`tests/`](tests/) | Cross-layer test runners and Python suites |
+| [`m1nervac0nsole/`](m1nervac0nsole/) | Console application, backend packages, frontend, agent tools and application documentation |
+| [`lab`](lab) | Host CLI for the optional research VM (builds, asset/binary staleness, lifecycle, exports, pruning) |
+| [`deployment/`](deployment/) | Guest image (`Dockerfile`, `Dockerfile.toolchain`, `image-capabilities.txt`), VM spec (`sandbox.yaml`), guest supervision/export (`guest-start.py`, `guest-export.py`), host provider proxy (`cliproxy/`, `build-cliproxy.sh`, `m1nervac0nsole-cliproxy.service`), trace/DPO export (`export_traces.py`), verification gates (`verify_capture.py`, `verify_completeness.py`, `verify_learning.py`), fixtures and extension capture tests (`test_extension_capture.mjs`) |
+| [`tests/`](tests/) | Umbrella runner (`tests/run.sh`) and Python suites (`tests/python/`) |
 | [`.github/workflows/`](.github/workflows/) | CI workflows |
+
+Inside [`m1nervac0nsole/`](m1nervac0nsole/), the Go workspace spans:
+
+- **Core orchestration & API**: `cmd/m1nervac0nsole/`, `server/`, `agent/`, `config/`, `db/`, `plan/`, `report/`, `notify/`, `sidequestion/`
+- **Network, isolation & safety**: `traffic/`, `intercept/`, `guard/`, `scope/`, `netpolicy/`, `gateway/`, `execbox/`, `enrich/`, `evidence/`, `limits/`, `useragent/`
+- **Tools, browser & LLM transport**: `manifest/`, `browser/`, `extension/`, `llmpool/`, `llmrec/`, `nativeproxy/`, `mcphttp/`
+- **Vendored SDKs, UI, tests & assets**: `third_party/norma/`, `third_party/go-mitmproxy/`, `web/`, `internal/testlock/`, `tests/` (black-box Go suites in `tests/go/`), `skills/`, `docs/`, `scripts/`, `screenshots/`
 
 ## Relationship to upstream ARTEX
 
@@ -85,13 +96,13 @@ m1nervac0nsole is a rebrand and extension of [ARTEX](https://github.com/structur
 
 | Deviation | What this tree does beyond ARTEX |
 | --- | --- |
-| RSI memory loop | ARTEX ships the RSI contract and shadow lessons; this tree adds the working memory layer: a knowledge base plus a per-task reflection pool, write-time credential scrubbing, task-private candidates, an owner-only promotion path and a propose-only curator, with usage telemetry. See [RSI.md](m1nervac0nsole/RSI.md). |
-| One outbound boundary | Recorded tool traffic leaves through a recording proxy whose origin side is a gateway: backend-issued session credentials, destination authorization against task scope, uTLS Chrome handshakes and selective tool-default identity masking; non-proxied tools take the kernel-scoped direct lane instead. ARTEX records traffic but has no authorization transport. |
-| Subprocess isolation | Every testing subprocess runs unprivileged in its own network namespace via `execbox`, admitted only to the gateway and the resolver, with kernel-enforced scope on the direct lane. ARTEX runs tools in the host process. |
+| RSI memory loop | ARTEX ships the RSI contract and shadow lessons; this tree adds the working memory layer: a knowledge base plus a per-task reflection pool (including `recovery-pivot` signals), write-time credential scrubbing, task-private candidates, an owner-only promotion path and a propose-only curator, with usage telemetry. See [RSI.md](m1nervac0nsole/RSI.md). |
+| One outbound boundary | Recorded tool traffic leaves through a recording proxy whose origin side is a gateway: backend-issued session credentials, destination authorization against task scope, uTLS Chrome handshakes, per-session connection drop (`gateway.DropSession`) and selective tool-default identity masking; non-proxied tools take the kernel-scoped direct lane instead. ARTEX records traffic but has no authorization transport. |
+| Subprocess isolation | Every testing subprocess runs unprivileged in its own network namespace via `execbox`, admitted only to the gateway and the resolver, with a 32 MiB output cap and kernel-enforced scope on the direct lane. ARTEX runs tools in the host process. |
 | Evidence pinning | Findings bind recorded exchanges, execution artifacts and content-addressed pcap flow slices pinned from the guest capture ring, so non-HTTP work keeps inspectable proof. |
-| Browser roles | Two browsers an agent cannot promote between: a research reader that refuses engagement targets, and a task-scoped Chromium under the same gateway boundary. |
-| Research environment | The repository root adds the `lab`/`deployment` layer: a microsandbox VM, VPN-backed runs with kill switches, packet/process/resource capture and reviewable training exports. |
-| Owned source trees | The vendored Norma SDK and a patched go-mitmproxy live in `third_party/` and travel with this tree; ARTEX consumes them as plain dependencies. |
+| Browser roles & capture | Two browsers an agent cannot promote between: a research reader that refuses engagement targets, and a task-scoped headless Chromium over the CDP pipe (`browser/`), alongside an MV3 capture extension (`extension/`). |
+| Research environment | The repository root adds the `lab`/`deployment` layer: a microsandbox VM, VPN-backed runs with kill switches, packet/process/resource capture, SFT/DPO trace exports and a headless learning eval gate. |
+| Owned source trees | The vendored Norma SDK (with `HiddenTools`, strict tool-call JSON validation and loop breaker) and a patched go-mitmproxy live in `third_party/` and travel with this tree; ARTEX consumes them as plain dependencies. |
 | English-only discipline | One message catalog and an ASCII-only source gate for every string that must match non-English input. |
 
 ### Ingress and egress flow
@@ -119,7 +130,7 @@ flowchart LR
     P -->|recorded exchanges| EV
 ```
 
-The host also runs a native provider proxy on its own :8788 for LLM provider traffic; it is a separate service from the guest-local recorder, not part of the tool path. Enrichment probes use recorded gateway sessions like any other client, so the direct lane is the only traffic without an HTTP record, and its evidence is the capture ring. The packet-level detail is in the [network reference](m1nervac0nsole/docs/design/network-layer.md).
+The host also runs a native provider proxy (`deployment/cliproxy/`) on its own :8788 for LLM provider traffic; it is a separate service from the guest-local recorder, not part of the tool path. Enrichment probes use recorded gateway sessions like any other client, so the direct lane is the only traffic without an HTTP record, and its evidence is the capture ring. The packet-level detail is in the [network reference](m1nervac0nsole/docs/design/network-layer.md).
 
 ## Getting started
 
@@ -136,7 +147,7 @@ Start with the [application guide](m1nervac0nsole/README.md) for configuration, 
 
 The lab requires a Linux host with KVM, a provisioned microsandbox runtime and an imported guest image. Docker is used to build that image; the workload itself runs in a VM, not an ordinary Docker container. The Python dependency is pinned in [`deployment/requirements.txt`](deployment/requirements.txt).
 
-Review [`deployment/sandbox.yaml`](deployment/sandbox.yaml), [`deployment/Dockerfile`](deployment/Dockerfile) and the host/provider settings before provisioning. The sandbox pins `agentlab/m1nervac0nsole:deepseek-v1` with `pull_policy: never`, so build or import an image under exactly that tag first — `lab` does not pull one. Image names, mounts and host services must match your environment. Existing state must not be shared by two running VMs.
+Review [`deployment/sandbox.yaml`](deployment/sandbox.yaml), [`deployment/Dockerfile`](deployment/Dockerfile), [`deployment/image-capabilities.txt`](deployment/image-capabilities.txt) and the host/provider settings before provisioning. The sandbox pins `agentlab/m1nervac0nsole:deepseek-v1` with `pull_policy: never`, so build or import an image under exactly that tag first — `lab` does not pull one, and `./lab image-build` verifies every command/path in `image-capabilities.txt` inside the candidate image. Image names, mounts and host services must match your environment. Existing state must not be shared by two running VMs.
 
 After provisioning, run these commands from the repository root:
 
@@ -152,13 +163,19 @@ After provisioning, run these commands from the repository root:
 ./lab stop                          # Graceful shutdown and capture finalization
 ```
 
-`lab start` refreshes the host-built application through a read-only `/dist` mount. Change source and rebuild/restart; do not manually replace guest binaries. Use `./lab --help` for the command interface. A lab-provisioned UI is published on `http://127.0.0.1:8787`; credentials are local deployment state, not a public default login.
+`lab` separates compiled binary staleness (`guest_dist_stale`, which excludes `m1nervac0nsole/skills` and guest Python scripts) from runtime asset staleness (`dist_assets_stale`), so skill or script edits sync into `deployment/guest-dist/` without forcing a full binary rebuild. `lab start` refreshes the host-built application through a read-only `/dist` mount (while `guest-export.py` streams `/state` captures, online SQLite backups, and logs during `./lab export`). Change source and rebuild/restart; do not manually replace guest binaries. Use `./lab --help` for the command interface. A lab-provisioned UI is published on `http://127.0.0.1:8787`; credentials are local deployment state, not a public default login.
 
-To check a running lab end to end, run `python3 deployment/verify_capture.py` (needs host `tshark`; it drives the authenticated custom-tool test endpoint, so it needs no credential) and `python3 deployment/verify_completeness.py` (nonces through HTTP, SSE, a large body and a WebSocket, plus a keylog fixture; it runs its own isolated gateway and recorder, so it needs no credential and changes no policy). Both are manual and read-only.
+To turn raw LLM snapshots into redacted training data and DPO/ORPO contrastive pairs, run [`deployment/export_traces.py`](deployment/export_traces.py) (with optional `--pairs` -> `pairs.jsonl`, `--max-per-task`, `--max-per-prompt`, `--anchor-ratio` / `--anchors-file` -> `replay_manifest.json`, and `--spill-dir` to recover `>256 KiB` spilled responses).
+
+To verify a running lab or export end to end:
+
+- `python3 deployment/verify_capture.py` (needs host `tshark`; drives the authenticated custom-tool test endpoint, so it needs no credential)
+- `python3 deployment/verify_completeness.py` (nonces through HTTP, SSE, a large body and a WebSocket, plus a keylog fixture; runs its own isolated gateway and recorder, so it needs no credential and changes no policy)
+- `python3 deployment/verify_learning.py` (headless pre-promotion eval gate checking `train.jsonl`, `pairs.jsonl`, `replay_manifest.json`, candidate knowledge entries and optional offline eval regression thresholds; exit codes `0` verified, `1` failed, `2` prerequisite missing)
 
 ## Capture, privacy and limitations
 
-The optional lab records configured model requests/responses, tool activity, inspectable HTTP traffic, raw packets, process/syscall traces and resource samples. Exports include per-table database dumps, application artifacts and a curated conversation format for downstream analysis.
+The optional lab records configured model requests/responses, tool activity, inspectable HTTP traffic, raw packets, process/syscall traces and resource samples. Exports include per-table database dumps, application artifacts and a curated conversation format (`train.jsonl`, optional `pairs.jsonl` and `replay_manifest.json`) for downstream analysis.
 
 Important boundaries:
 
@@ -173,7 +190,12 @@ Important boundaries:
 
 See the [contribution guide](m1nervac0nsole/CONTRIBUTING.en.md) for build and test commands and the [changelog](m1nervac0nsole/CHANGELOG.en.md) for implementation details. Verification work targets local fixtures or explicitly authorized scope only.
 
-Database-backed Go tests can skip without `M1NERVAC0NSOLE_PG_DSN`; use a disposable test database, never a live engagement database.
+From the repository root, [`tests/run.sh`](tests/run.sh) runs all or selected suites (`./tests/run.sh [all|go|proxy|python|web]`):
+
+- **Go (`go`)**: `go vet ./...` and serial `go test -p 1 ./...` inside `m1nervac0nsole/`. Database-backed Go tests silently skip without `M1NERVAC0NSOLE_PG_DSN`; use a disposable test database, never a live engagement database.
+- **Provider proxy (`proxy`)**: `deployment/cliproxy/run-tests.sh`.
+- **Python (`python`)**: 6 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 242 tests).
+- **Web (`web`)**: Vitest suite under `m1nervac0nsole/web/tests/` (149 tests across 34 files).
 
 ## Contributing and security
 

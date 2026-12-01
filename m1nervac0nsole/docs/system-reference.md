@@ -56,20 +56,25 @@ Priorities and source locations are advisory, not a verdict or a CI pass/fail si
 | Path | Responsibility |
 |---|---|
 | `cmd/m1nervac0nsole/` | Binary entry and `execbox serve\|probe` subcommands |
+| `config/` | `config.json` and environment variable loading (`M1NERVAC0NSOLE_CONFIG`, `M1NERVAC0NSOLE_PG_DSN`, `M1NERVAC0NSOLE_SKILL_DIR`) |
 | `server/` | HTTP API, `Manager`, `Engine`, LLM wiring, auth, scheduler, DTOs |
-| `agent/` | LLM roles, prompts, tool surface, provider construction, capture |
+| `agent/` | LLM roles, prompts, tool surface, provider construction, capture, cold-node compaction |
 | `db/` | PostgreSQL stores and the embedded idempotent `schema.sql` |
-| `traffic/` | Recording proxy addon: file tree plus a SQLite index; streamed bodies spool to content-addressed blobs |
-| `netpolicy/` | Session identity and destination authorization |
-| `gateway/` | The origin transport every recorded request dials through |
-| `execbox/` | Privileged supervisor that runs each tool session unprivileged in its own namespaces |
+| `traffic/` | Recording proxy addon: file tree plus a SQLite WAL index; streamed and oversized bodies spool to content-addressed blobs |
+| `netpolicy/` | Session identity and destination authorization (`Authorize`, `AuthorizeResolved`, `AuthorizeRecorded`) |
+| `gateway/` | The origin transport every recorded request dials through, with per-session connection pooling and `DropSession` |
+| `execbox/` | Privileged supervisor that runs each tool session unprivileged in its own namespaces, with 32 MiB `MaxRunOnceMemoryBytes` and `meta.json` artifacts |
 | `intercept/`, `guard/`, `scope/` | The tool-call safety pipeline; protected surfaces |
-| `enrich/`, `limits/`, `useragent/` | Asset auto-completion, concurrent-run limits and shared identity |
-| `llmpool/`, `llmrec/`, `nativeproxy/`, `mcphttp/` | LLM transport decorators and MCP clients |
-| `manifest/` | Declarative TOML tool manifests, embedded and overlaid by the `tool_manifests` table |
-| `report/`, `evidence/` | Deterministic report rendering; content-addressed evidence |
+| `enrich/`, `limits/`, `useragent/` | Asset auto-completion, broadcast-waiter concurrent-run limits, and shared outbound identity |
+| `llmpool/`, `llmrec/`, `nativeproxy/`, `mcphttp/` | LLM failover chain and half-open probe leases, wire/turn recording and spill, host native-proxy client, remote Streamable HTTP / legacy SSE MCP clients |
+| `manifest/` | Declarative TOML tool manifests (`builtin/*.toml`), streaming `RunReader`/`ParseReader`, output hygiene, overlaid by `tool_manifests` |
+| `plan/`, `report/`, `evidence/` | Operator-drafted plan validation (`plan.Validate`), deterministic Markdown/finding report rendering, and content-addressed evidence pinning |
+| `browser/`, `extension/` | Headless Chromium CDP driver (`--remote-debugging-pipe`, multi-target `Fetch` gating, screencast, console/download capture); unpacked MV3 traffic-capture extension (`chrome.storage.local` queue) |
+| `notify/`, `sidequestion/` | Leaf notification adapters (webhook, Telegram, email); `/btw` side-question snapshot capture and streaming service |
+| `internal/testlock/` | Cross-package PostgreSQL advisory lock (`LockKey = 7337741002`) serializing DB-backed Go test suites |
 | `web/` | Next.js App Router frontend, statically exported |
-| `third_party/norma/` | Vendored agent SDK, a nested module with local changes |
+| `third_party/norma/` | Vendored agent SDK (nested module `github.com/structuredstanza/norma`, based on v0.4.6 with local `agentcore`, `harness`, and `compaction` changes) |
+| `third_party/go-mitmproxy/` | Pinned `go-mitmproxy` v1.9.2 copy with the `OriginTransport` hook, bounded stream retention, and `WebSocketRecorder` |
 
 **The web layer.** `web/` is a Next.js App Router application, statically exported (`NEXT_EXPORT=1 next build`) and embedded into the Go binary behind the `embedui` tag; without that tag the binary serves 404 for the UI. Route groups are `(auth)` for login and setup, `(main)` for the console, and `(external)` for pages reachable outside the shell. Every backend call goes through `web/src/lib/api.ts` and `web/src/lib/types.ts`; a component never fetches ad hoc, and local state lives in hooks and `localStorage`. The English-only edition has one catalog, `web/messages/en.json`, and `scripts/check-cjk.py` fails CI when authored source contains characters in its configured Unicode ranges. Appearance is fixed — no theme, preset or font preferences — and only the sidebar open state is configurable. Tests live in `web/tests/`, mirror `src/`, import via `@/...`, and mock `next-intl`, `sonner` and `@/lib/api`. Gates: `npm run build:static`, `npm run test -- --run`, `npm run check`.
 
@@ -77,8 +82,8 @@ Priorities and source locations are advisory, not a verdict or a CI pass/fail si
 
 Recorded HTTP uses one recorder → gateway boundary; testing subprocesses may additionally receive a scoped direct lane.
 
-- A run's recorder proxy URL carries a `netpolicy` session credential. Missing, unknown or revoked credentials are refused, never dialled direct behind the recorder.
-- The recording proxy (`traffic/`) writes exchanges to the file tree and SQLite index. The gateway authorizes, resolves and pins addresses, uses Chrome uTLS with strict verification, applies the operator's global proxy when configured (otherwise direct), and tags its failures with `X-M1nervac0nsole-Gateway`.
+- A run's recorder proxy URL carries a `netpolicy` session credential. Missing, unknown or revoked credentials are refused, never dialled direct behind the recorder. `Manager.RevokeSession` calls `gateway.Transport.DropSession(id)` so revoking one credential closes only that session's pooled origin connections without disturbing other live sessions; closing a proxied upstream connection also closes its idle upstream transport (`dropState`).
+- The recording proxy (`traffic/`) writes exchanges to the file tree and SQLite WAL index. The gateway authorizes pre-resolution (`Authorize`), checks every DNS A/AAAA answer (`AuthorizeResolved`) or independently checks task-recorded mappings (`AuthorizeRecorded`), pins addresses across a 5-second per-address dial budget (`dialPinned`), uses Chrome uTLS with strict verification, applies the operator's global proxy when configured (otherwise direct), and tags its failures with `X-M1nervac0nsole-Gateway`. Research and install sessions also refuse zone-scoped private/link-local IPv6 literals (such as `fe80::1%eth0`).
 - Gateway masking selectively replaces missing or recognized tool-default UAs, preserving deliberate custom identities and credentials. Stealth uses `navigation` masking for eligible bodyless GET/HEAD requests; Careful/Standard/Unbound use `ua` on recorded traffic. Enrichment uses recorded gateway sessions with navigation masking. The separate masking-egress proxy and its subcommand/environment settings are retired.
 - Profiles provide guidance, not enforced request-rate or thread ceilings. Default tool-run concurrency is 16 global and 16 per target.
 - The backend wraps the installed execbox client for **all testing subprocesses**, including SDK/Bash, scripts and manifests. A scoped direct lane requires live `tun0` and no operator global proxy; research/install remain relay-only. Interactive HTTP retains recorder proxy env. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit both proxy env and argv only after a lane snapshot is available, and execution refuses if it disappears. Raw tools may use scoped direct sockets regardless of HTTP proxy env.
@@ -102,19 +107,26 @@ PostgreSQL is authoritative. `db/schema.sql` is applied on every start, is idemp
 
 **Findings** — `findings`, `finding_retests`, `traffic_evidence_snapshots`, `finding_traffic_bindings`. Evidence above the inline limit is content-addressed under the evidence directory and referenced, so a list query never carries megabytes it does not read.
 
-**LLM** — `llm_profiles`, `oauth_grants`, `llm_profile_health` (circuit breaker with exponential cooldown), `llm_records` (raw wire bodies), `llm_usage` (dimensions only, never content).
+**LLM** — `llm_profiles`, `oauth_grants`, `llm_profile_health` (circuit breaker with exponential cooldown), `llm_records` (raw wire bodies plus wake-phase trajectory linkage columns `intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`), `llm_usage` (dimensions only, never content).
 
 **Memory** — `knowledge_entries` (scopes global/environment/company/task, full-text), `knowledge_usage`, `task_reflections` (per-task reflection pool), `rsi_lessons`, `rsi_lesson_evidence`, `rsi_lesson_usage`.
 
-**Operations** — `settings`, `agents`, `agent_prompts`, `agent_prompt_vars`, `agent_triggers`, `mcp_servers`, `mcp_tools_cache`, `agent_visibility`, `agent_skill_visibility`, `skill_usage`, `tool_usage`, `tools`, `tool_manifests`, `intercept_rules`, `intercept_pending`, `asset_intercept_rules`, `notification_channels`, `notification_events`, `notification_deliveries`, `server_logs`, `policy_audit`, `cert_exceptions`, `api_tokens`, `mcp_audit`, `conversations`, `conversation_activities`, `side_question_sessions`, `side_question_requests`, `scheduler_state`.
+**Operations** — `settings`, `agents`, `agent_prompts`, `agent_prompt_vars`, `agent_triggers`, `mcp_servers`, `mcp_tools_cache`, `agent_visibility`, `agent_skill_visibility`, `skill_usage`, `tool_usage`, `tools`, `tool_manifests`, `intercept_rules`, `intercept_pending`, `asset_intercept_rules`, `task_intercept_rules`, `task_credentials`, `notification_channels`, `notification_events`, `notification_deliveries`, `server_logs`, `policy_audit`, `cert_exceptions`, `api_tokens`, `mcp_audit`, `conversations`, `conversation_activities`, `side_question_sessions`, `side_question_requests`, `scheduler_state`.
 
-Two tables deliberately have no foreign keys: `llm_usage`, `skill_usage` and `tool_usage` must survive the deletion of the task they describe.
+Three tables deliberately have no foreign keys: `llm_usage`, `skill_usage` and `tool_usage` must survive the deletion of the task they describe.
 
 ## 7. The engine and agent roles
 
-`Engine.Run` starts one planner loop, N worker loops (`workers` setting, default 3) and a deadline coordinator. The planner is the sole intent producer. A worker claims one intent, executes real tools, and writes facts, assets and findings back. When only a human can unblock the engagement, the planner calls `report_blocked`, which parks the task in `needs_operator` with a `blocked_reason` until the operator resumes it.
+`Engine.Run` starts one planner loop, N worker loops (`workers` setting, default 3) and a deadline coordinator under a task-scoped `taskRuntime`. Workers wait on an event-driven `wakeSignal` (`Task.workWake` via `waitCh()` / `broadcast()`) triggered by `wakeWorkers()` after planner rounds and intent writes instead of tight polling, and `Engine.stopTaskRuntime` cancels and detaches a terminal task's runtime into `retiredRuntimes` (retained for `StopTask` join barriers) so idle loops and gateway sessions release immediately. The planner is the sole intent producer (`Planner.Plan`). Its multi-step `TodoWrite` scratchpad is backed by `Task.PlanTodos()`, injected via `Planner.SetTodoStoreResolver` so plans survive planner bundle rebuilds, and background cold-node compaction reports admission, LLM call accounting, and delete/shutdown cancellation through `agent.CompactorHooks` (`BeginOp`, `EndOp`, `BeginLLM`, `EndLLM`, `RootCtx`).
 
-Roles: planner (decomposes and re-plans), worker (executes one intent), main agent (operator conversation, can drive the browser), chat (conversation without a task), retester (manual retest session), tool curator (proposes and installs tools behind approval).
+A worker claims one intent, executes real tools, and returns a structured `IntentOutcome` (`ExecuteOutcome` / `ExecuteWithMessageOutcome`: `State`, `TerminalReason`, `Writes`, `BlockerCode`, `DeltaSummary`) via `Task.NotifyOutcome`, which feeds `TriggerEvent.Outcome` in the planner's next wake prompt. Worker system prompts (`workerSystem`) order the invariant prefix (`workerStaticSystem`, `lessonsBlock`, `constraintBlock`, `deferredSystem`) before `DynamicBoundary` so KV prefix caching carries across intents, placing per-intent dynamic state (`workerArtifactSpec`, `renderIntentTask`, `reflectionsBlock`, target assets) after the boundary. Role-aware tool trimming keeps Planners read/orchestration-only (`defaultToolsExcept("Write", "Edit", "MultiEdit", "Bash", "Sleep")` and `DropCoverageTools`), while Workers omit `MultiEdit`, `Glob`, and `Grep` (`defaultToolsExcept("MultiEdit", "Glob", "Grep")`). When only a human can unblock the engagement, the planner calls `report_blocked`, which parks the task in `needs_operator` with a `blocked_reason` until the operator resumes it.
+
+Roles: planner (decomposes and re-plans), worker (executes one intent), main agent (operator conversation, can drive the browser), chat (conversation without a task), retester (manual retest session), tool curator (proposes and installs tools behind approval), plan drafter (`plan.Validate` checks `Proposal` bounds before transactional apply), and side-question service (`sidequestion/` snapshots structured `norma` context for isolated `/btw` Q&A).
+
+Within `third_party/norma/`:
+- **Tool visibility (`agentcore`)**: `Options.DeferredTools` withholds schemas from the prompt while keeping tools discoverable via `SearchExtraTools` and callable via `ExecuteExtraTool` (gated by `UnlockSet`, seeded with global MCP/deferred host tools and unlocked when skills load or replay from history). `Options.HiddenTools` and tools implementing `IsHiddenAlias() bool` (such as `aliasTool` lowercase/snake_case compatibility spellings from `agent/toolcatalog.go`) are partitioned out of `DeferredTools` and withheld from both model schemas and `SearchExtraTools` while remaining directly callable in the registry.
+- **Harness safety (`third_party/norma/harness/query.go`)**: both streaming and non-streaming tool calls enforce `json.Valid` on accumulated arguments (malformed JSON becomes an error `tool_result` via `addMalformed` without invoking the handler), and a sliding-window loop breaker (`toolLoopWindowSize = 12`, `toolLoopRepeatLimit = 4`, `toolLoopErrorLimit = 3`) injects one `[harness loop-breaker]` nudge on repeated identical calls and aborts with `ReasonMaxTurns` if repeated again.
+- **LLM failover (`llmpool/`)**: `Registry.TryAcquire` issues a single-flight `halfOpenLease` (2 minutes) when a cooling-off breaker elapses so concurrent callers do not stampede recovery probes, and `estimateTokens` sizes tool schemas by counting `InputSchema["properties"]` entries (120 chars per property) rather than top-level schema keys.
 
 Evidence guidance is appended to planner, worker and main-agent prompts even when an operator overrides the editable role body. Negative results remain bounded by the tested route, input and controls; conflicting operator observations require reconciliation with original responses. Writeup reproduction requires retrieved source text, and template probes isolate expressions so one parse error cannot mask every control. Asset counts and failed path guesses do not establish that every mechanism is exhausted.
 
@@ -126,27 +138,29 @@ Cancellation uses `context.WithCancelCause` plus a named `agent.AbortCause`, rea
 
 Three kinds, one contract:
 
-- **Manifest tools** — TOML in `manifest/builtin/` (32 shipped: nmap, nuclei, ffuf, sqlmap, hydra, masscan and others), overlaid at run time by the `tool_manifests` table. Adding one requires a golden case under `tests/go/manifest/testdata/golden/`.
+- **Manifest tools** — TOML in `manifest/builtin/` (32 shipped: nmap, nuclei, ffuf, sqlmap, hydra, masscan and others), overlaid at run time by the `tool_manifests` table. Adding one requires a golden case under `tests/go/manifest/testdata/golden/`. Agents discover manifests through filtered `list_tools` (`query`, `category`, `accepts`, `ready_only`, or single-tool `tool`) and inspect parameters, defaults, enums, and limits with `describe_tool` (`server/assembly.go`, `server/manifest_tools.go`). `Manifest.RunReader` / `ParseReader` stream output according to `Emit.Source` (`stdout`, `stderr`, or `both`) and enforce `dedup_by`, `max_records`, and `max_field_runes` hygiene before emitting targets and facts.
 - **Database tools** — seeded in `agent/toolcatalog.go`, handler in code.
 - **Custom script tools** — written by the operator or the agent, executed by the backend.
 
-Subprocess tools run inside an `execbox` session. Their working directory is a task workspace or private `/tmp`. Interactive HTTP receives recorder proxy env with a session credential; selected Standard/Unbound bulk-HTTP manifests omit proxy env and argv only when a scoped lane is available. Custom script bodies and parameters travel on stdin to a fixed bootstrap, not argv, and the executed script is retained under the run workspace.
+Concurrent manifest tool runs are bounded by `limits.Limiter` (`limits/limits.go`), which uses a closed-and-replaced `notify` broadcast channel under mutex on slot release (`Acquire` / `broadcastLocked`) rather than polling. Subprocess tools run inside an `execbox` session (`execbox/`). `execbox.MaxRunOnceMemoryBytes` (32 MiB) caps in-memory `RunOnce` and manifest output buffering (`cappedBuffer`), while per-call process artifacts on disk capture the full stdin/stdout/stderr streams alongside `meta.json` (`artifactMeta`: schema version, `tool_use_id`, `origin`, `task_id`, `conversation_id`, `argv`, `dir`, timestamps, `duration_ms`, `exit_code`, `outcome`, `timed_out`, `truncated`, `error`, stream byte counts and SHA-256 digests). Their working directory is a task workspace or private `/tmp`. Interactive HTTP receives recorder proxy env with a session credential; selected Standard/Unbound bulk-HTTP manifests omit proxy env and argv only when a scoped lane is available. Custom script bodies and parameters travel on stdin to a fixed bootstrap, not argv, and the executed script is retained under the run workspace.
 
 Installation is approval-gated: `toolbox_install` runs in an install-purpose session, stages into a writable prefix, and the supervisor publishes the result into the persistent toolbox `bin/` with a temp name and a rename, owner root, mode 0755. The published artifact's path, size, install time and SHA-256 are reported on the manifest row. The install's process capture carries the tool call that caused it (`Origin: tool` plus its `tool_use_id`) when the curator triggered it, and `Origin: operator` with no id when the operator started it from the Toolbox, so an install is always attributable to whatever actually ran it.
 
 ## 9. Memory
 
-`db/knowledge.go` holds a full-text knowledge base with scopes `global`, `environment`, `company`, `task`. `db/reflection.go` and `db/reflect_engine.go` derive a per-task reflection pool at intent end and task end. `db/scrub.go` scrubs credentials and target identifiers on every write.
+`db/knowledge.go` holds a full-text knowledge base with scopes `global`, `environment`, `company`, `task` (and up to `MaxKnowledgePerTask = 100` machine-written task entries). `db/reflection.go` and `db/reflect_engine.go` derive a per-task reflection pool (`MaxReflectionsPerTask = 300`) at intent end and task end, including `intent:<id>:recovery-pivot` (`learning`) reflections when a failed or repeated tool attempt pivots to a different working approach that yields facts or findings, while excluding platform guard/intercept denials from error-rate noise. `db/scrub.go` unifies credential scrubbing (`ScrubSecrets`, including quoted `Authorization`/`Proxy-Authorization` Digest/Negotiate/NTLM headers and `Cookie`/`Set-Cookie` pairs) and longest-first, whole-token target-identifier generalisation (`compileTargetIdentifiers` + `scrubWithIdentifiers` with a bounded 4096-entry compiled regex cache shared across `ScrubTargetIdentifiers`, `identifierScrubber`, and `UpdateKnowledge`).
 
-Agents use `recall`, `knowledge_add` and `reflect`. `server/memory.go` builds the start-of-task block (adopted `environment` entries are always included) and the per-round provider (`M1NERVAC0NSOLE_MEMORY=off|inject`). An agent's writes are task-private candidates, generalized on write; only an owner promotes one. `knowledge_usage` records what was actually read back, so "refine the memory" is not guesswork.
+Agents use `recall`, `knowledge_add` and `reflect`. `server/memory.go` builds the start-of-task block (`ListEnvironmentKnowledge` loads adopted `environment` entries directly) and the per-round provider (`M1NERVAC0NSOLE_MEMORY=off|inject`). An agent's writes are task-private candidates, generalized on write (and refused when colliding with an operator-owned or `retired` title); only an owner promotes one. `knowledge_usage` records what was actually read back, so "refine the memory" is not guesswork.
 
 ## 10. Capture and evidence
 
-`traffic/` is a go-mitmproxy addon. It writes a file tree plus a SQLite index, and nothing else: graphs, tasks, findings and LLM records live in PostgreSQL.
+`traffic/` is a go-mitmproxy addon. It writes a file tree plus a SQLite WAL index (`journal_mode=WAL`), and nothing else: graphs, tasks, findings and LLM records live in PostgreSQL. Readers and archive/evidence exports acquire a shared `blobMu.RLock()` and SQLite `ReadOnly: true` WAL snapshot transactions so exports and queries do not block live capture (`Delete*`/`gcBlobs`/`Import` acquire `blobMu.Lock()` before `wmu`). Buffered bodies over `maxInlineBody` (256 KiB) spill via atomic `writeSpillBlob` (temp file + `chmod` + `rename`) and record partial markers when directory creation or blob writes fail.
 
 A captured exchange carries its URL, method, status, headers, body and the run's identity. Streamed bodies (SSE, WebSocket, large bodies) are spooled to content-addressed blobs with no per-exchange cap; the only bound is the capture filesystem reserve, which `guest-start.py` owns and hands to the recorder by environment. When the reserve trips, or the filesystem cannot be measured, capture stops and the stored head is labelled, never dropped silently; forwarding is unaffected. A run outside the lab uses the standalone default, `max(1536 MiB, 20% of the volume)`, so a capture filesystem more than 80% full starts with capture already disabled and says so once in the log; set `M1NERVAC0NSOLE_CAPTURE_RESERVE_MB`/`_PCT` to lower it.
 
 A WebSocket exchange carries a JSONL transcript as its body: a header line stating that ordering is proxy-arrival order and that ping/pong are not observable, then one line per data frame (sequence, direction, text or binary, length, base64 payload) and one close line per direction with its code, reason or error. The stored body length is the transcript's length on disk, so archive, evidence and restore compare the same bytes; payload totals live in the capture marker. A session is labelled partial when a direction ended with a real transport error, or when no close frame was seen at all. The proxy closes one side as soon as the other ends, so a `use of closed network connection` error is that teardown and decides nothing; the direction that reported the real cause does. Close codes 1005 and 1006 are local reports of a torn-down connection, never an agreement between the peers.
+
+`llmrec/` records every provider `Stream` and `Complete` call to `llm_records` and `llm_usage`, attaching wake-phase trajectory metadata (`intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`) via `WithIntentID` / `WithTurnMetadata`. When raw wire response bodies exceed 256 KiB (`maxCaptureBytes`), `llmrec.Capture` truncates the inline column safely on UTF-8 rune boundaries and, when `Recorder.SetSpillDir` or `M1NERVAC0NSOLE_LLM_SPILL_DIR` is set, writes the full stream to `<sha256>.raw` and records `capture_spills` metadata in `response_body`.
 
 `evidence/` pins finding evidence blobs independently of the disposable traffic store, so deleting traffic does not destroy a finding's proof.
 
@@ -159,7 +173,7 @@ A WebSocket exchange carries a JSONL transcript as its body: a header line stati
 - `guard/` audits and can block. Its refusal prefix is a neutral platform-control marker, `[platform control - not target defense]`, so an agent can tell a platform block from a target-side defense.
 - `netpolicy/` decides whether the network will authorize the destination at all, independently of the tool layer.
 
-These three are protected surfaces: a change to them is a change to the authorization boundary.
+These four are protected surfaces: a change to them is a change to the authorization boundary.
 
 ## 12. Configuration
 
@@ -169,6 +183,10 @@ These three are protected surfaces: a change to them is a change to the authoriz
 | `M1NERVAC0NSOLE_PG_DSN` | PostgreSQL DSN; there is no built-in fallback and startup fails loudly |
 | `M1NERVAC0NSOLE_SKILL_DIR` | Skill directory |
 | `M1NERVAC0NSOLE_MEMORY` | `off` or `inject` for the per-round memory provider |
+| `M1NERVAC0NSOLE_LLM_SPILL_DIR` | Directory where `llmrec` spills oversized (>256 KiB) wire responses as `<sha256>.raw` |
+| `M1NERVAC0NSOLE_EXECBOX_SOCKET`, `M1NERVAC0NSOLE_TOOLBOX_ROOT` | Override the `execbox` supervisor socket and persistent toolbox directory |
+| `M1NERVAC0NSOLE_CAPTURE_RESERVE_MB`, `M1NERVAC0NSOLE_CAPTURE_RESERVE_PCT` | Capture filesystem free-space reserve overrides for the traffic recorder |
+| `M1NERVAC0NSOLE_CAPTURE_PCAP_DIR` | Pcap directory used when pinning packet evidence (`evidence/pcap_pin.go`) |
 | `M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS`, `M1NERVAC0NSOLE_MAX_SCANS_PER_TARGET` | Concurrent tool-run limits (defaults: 16 global, 16 per target); no request-rate ceiling |
 
 Runtime toggles are rows in the `settings` table, read per run.
@@ -194,11 +212,12 @@ Never start two VMs against the shared `state/`; `./lab start` refuses while ano
 | Web typecheck and build | `npm run build:static` |
 | Web tests | `npm run test -- --run` |
 | Web lint | `npm run check` |
-| ASCII gate | `python3 scripts/check-cjk.py` |
-| Doc links | `python3 scripts/check-doc-links.py` |
+| ASCII gate | `python3 m1nervac0nsole/scripts/check-cjk.py` |
+| Doc links | `python3 -I m1nervac0nsole/scripts/check-doc-links.py` |
 | Host suites | `tests/run.sh [all\|go\|proxy\|python\|web]` |
 | Capture | `python3 deployment/verify_capture.py` |
 | Completeness | `python3 deployment/verify_completeness.py` |
+| Learning / DPO gate | `python3 deployment/verify_learning.py` |
 
 DB-backed Go suites silently `--- SKIP` without `M1NERVAC0NSOLE_PG_DSN`, so a green local run can still fail CI. Root-only kernel tests report `BLOCKED` on the host and must run in the guest.
 

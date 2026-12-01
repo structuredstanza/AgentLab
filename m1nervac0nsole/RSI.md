@@ -76,6 +76,13 @@ A future Loop C PR is acceptable only with:
   Status stays `candidate`.
 - `GET /api/skill-gaps` (PR #106) turns the existing miss ledger into a
   capability backlog.
+- `llm_records` records wake-phase trajectory tuple columns (`intent_id`,
+  `turn_index`, `parent_record_id`, `verifier_outcome`) alongside raw wire
+  bodies (spilling oversized >256 KiB responses to content-addressed
+  `<sha256>.raw` files referenced in `response_body.capture_spills`). Offline
+  export (`deployment/export_traces.py --pairs`) and the headless evaluation gate
+  (`deployment/verify_learning.py`) consume those traces; live promotion remains
+  an explicit operator action.
 
 None of these changes an agent's instructions on its own. Shadow mode exists to
 measure whether retrieval helps before any harness edit is attempted.
@@ -98,7 +105,8 @@ or a skill; both stay inside Loop B (data an agent may read), never Loop C.
   Scopes are `global`, `environment`, `company` and
   `task`; `environment` holds what is true of the platform the agents run on
   (proxy behaviour, network shape) rather than of a target, carries an
-  `env:<name>` tag, and its adopted entries are injected at task start whatever
+  `env:<name>` tag, and its adopted entries are loaded directly via
+  `ListEnvironmentKnowledge` and injected at task start whatever
   the task is about. `lead` is a route that was reasoned out but never executed:
   `knowledge_add` takes a `proof_basis`, and a `playbook` that cannot cite
   `executed-live` or `executed-lab` is stored as a `lead`. Shortcut: keyword
@@ -108,9 +116,13 @@ or a skill; both stay inside Loop B (data an agent may read), never Loop C.
   kind: `opsec` (what a defender could see), `noise` (redundant or low-yield
   work), `lookfor` (leads not chased), `learning`, `mistake`. Two sources: the
   engine derives them from run data at the end of every intent and at task close
-  (error rate, duplicate requests, no-yield intents, guard denials, finding
-  quality, calls per finding, skill misses), and agents add
-  their own with `reflect` before finishing an intent.
+  (error rate excluding platform guard/intercept denials, duplicate requests,
+  no-yield intents, guard denials, `recovery-pivot` learning when an error or
+  repeated attempt pivots to a distinct working approach that yields facts or
+  findings, finding quality, calls per finding, skill misses), and agents add
+  their own with `reflect` before finishing an intent. `memoryReflections`
+  groups duplicate summaries in SQL (`count(*) OVER (PARTITION BY summary)`) and
+  preserves tooling/same-asset and agent-authored ordering.
 
 Loop closure: one selector (`db.SelectMemory`) builds the block the planner
 carries every round and each worker receives at launch, so a lesson written
@@ -127,23 +139,30 @@ a reason to stop, and the ids it wrote are the ids the usage ledger records.
 Everything rendered is flattened to one line, length capped and framed as data
 from earlier work, because it can contain target-controlled text.
 
-Operational security rules, all enforced in code:
+Operational security rules, all enforced in code (`db/scrub.go`, `db/knowledge.go`, `db/reflection.go`):
 
-1. Every write is scrubbed for credentials (bearer tokens, key=value secrets,
-   JWTs, cloud keys, private keys, URL userinfo, cookies, long opaque blobs).
+1. Every write is scrubbed for credentials via `ScrubSecrets` (bearer tokens,
+   key=value secrets, JWTs, cloud keys, private keys, URL userinfo, quoted or
+   unquoted `Authorization`/`Proxy-Authorization` Digest/Negotiate/NTLM headers,
+   `Cookie`/`Set-Cookie` pairs, long opaque blobs).
 2. Agent-written entries are task-private candidates, generalised on write with
    the task's own identifiers replaced, so a lesson reads as a condition and a
    mechanism rather than as one box's address (the concrete values stay in the
    exploration graph). A candidate never leaves its task, so nothing crosses an
    engagement until the owner promotes it.
-3. Promotion to company or global scope is an owner action and re-scrubs the
-   entry with the origin task's scope identifiers (hosts, IPs, company names)
+3. Promotion to company or global scope (and edits to non-task entries in
+   `UpdateKnowledge`) is an owner action and re-scrubs the entry using the
+   canonical `compileTargetIdentifiers` / `scrubWithIdentifiers` pipeline
+   (longest-first, whole-token matchers backed by a bounded 4096-entry regex
+   cache) with the origin task's scope identifiers (hosts, IPs, company names)
    replaced by `<target>`, `<ip>` and `<email>`. The response reports how many
    redactions were made.
 4. An agent can never set `adopted`; status changes stay owner actions, as for
-   lessons.
-5. Per-task caps (50 agent knowledge entries, 300 reflections) and field length
-   caps bound noise. Overflow is an error, not a silent drop.
+   lessons. Agent writes are also refused if they collide with an
+   operator-owned or `retired` title.
+5. Per-task caps (`MaxKnowledgePerTask = 100` machine-written knowledge entries,
+   `MaxReflectionsPerTask = 300` reflections) and field length caps bound noise.
+   Overflow is an error, not a silent drop.
 
 Flag: `M1NERVAC0NSOLE_MEMORY=off|inject` (default `inject`), read per task-bundle build.
 Deleting a task deletes its task-scoped knowledge and reflections.
