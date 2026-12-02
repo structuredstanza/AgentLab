@@ -73,7 +73,7 @@ func TestServerHandlersResponses(t *testing.T) {
 			req: func() *http.Request {
 				// MaxTaskSourceCount=8 → 9 items exceeds the limit (returns before the loop).
 				r := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(
-					"{\"goal\":\"\ubaa9\ud45c\",\"source_task_ids\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}"))
+					"{\"goal\":\"goal\",\"source_task_ids\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\"]}"))
 				return r
 			},
 			handler: func(s *Server) http.HandlerFunc { return s.createTask },
@@ -84,7 +84,7 @@ func TestServerHandlersResponses(t *testing.T) {
 			name: "createTask/source-invalid",
 			req: func() *http.Request {
 				r := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(
-					"{\"goal\":\"\ubaa9\ud45c\",\"source_task_ids\":[\"abc\"]}"))
+					"{\"goal\":\"goal\",\"source_task_ids\":[\"abc\"]}"))
 				return r
 			},
 			handler: func(s *Server) http.HandlerFunc { return s.createTask },
@@ -96,7 +96,7 @@ func TestServerHandlersResponses(t *testing.T) {
 			req: func() *http.Request {
 				// 999 is not in the tasks map → not found (no DB access, map lookup).
 				r := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(
-					"{\"goal\":\"\ubaa9\ud45c\",\"source_task_ids\":[\"999\"]}"))
+					"{\"goal\":\"goal\",\"source_task_ids\":[\"999\"]}"))
 				return r
 			},
 			handler: func(s *Server) http.HandlerFunc { return s.createTask },
@@ -111,7 +111,7 @@ func TestServerHandlersResponses(t *testing.T) {
 				for i := range ids {
 					ids[i] = fmt.Sprintf("%d", i+1)
 				}
-				body := "{\"goal\":\"\ubaa9\ud45c\",\"company_ids\":[" + strings.Join(ids, ",") + "]}"
+				body := "{\"goal\":\"goal\",\"company_ids\":[" + strings.Join(ids, ",") + "]}"
 				return httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(body))
 			},
 			handler: func(s *Server) http.HandlerFunc { return s.createTask },
@@ -123,7 +123,7 @@ func TestServerHandlersResponses(t *testing.T) {
 			req: func() *http.Request {
 				// llm_profile_ids:[0] → validateTaskProfileIDs returns before loadProfileConfig (DB).
 				r := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(
-					"{\"goal\":\"\ubaa9\ud45c\",\"llm_profile_ids\":[0]}"))
+					"{\"goal\":\"goal\",\"llm_profile_ids\":[0]}"))
 				return r
 			},
 			handler: func(s *Server) http.HandlerFunc { return s.createTask },

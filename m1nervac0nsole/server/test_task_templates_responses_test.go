@@ -9,11 +9,11 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 )
 
-// TestTaskTemplateResponsesLocalized drives the real response paths that do not
+// TestTaskTemplateResponses drives the real response paths that do not
 // touch the database: the body decoder rejects an oversized request, the field
 // validator rejects an over-length name, and writeTaskTemplateErr maps the
 // name-conflict sentinel to an HTTP 409 response.
-func TestTaskTemplateResponsesLocalized(t *testing.T) {
+func TestTaskTemplateResponses(t *testing.T) {
 	// decodeTaskTemplateRequest — MaxBytesReader errors on an oversized body
 	// before any DB access, so the 413 message is produced on its own.
 	body := `{"name":"` + strings.Repeat("a", maxTaskTemplateRequestBytes+1) + `"}`

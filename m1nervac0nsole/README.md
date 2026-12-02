@@ -193,7 +193,6 @@ go test github.com/structuredstanza/norma/...    # nested SDK module
 cd web && npm run test -- --run                  # vitest
 cd web && npm run check                          # biome lint/format/a11y
 cd web && npm run build:static                   # export build (includes type check)
-python3 scripts/check-cjk.py                     # ASCII source / HTML gate
 python3 -I scripts/check-doc-links.py            # internal links, images and anchors
 ```
 

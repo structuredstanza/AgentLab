@@ -14,7 +14,6 @@ Additional standalone checks outside `tests/run.sh`:
 
 ```sh
 node --test deployment/test_extension_capture.mjs       # browser extension capture (3 tests, runs in CI)
-python3 -I m1nervac0nsole/scripts/check-cjk.py          # English-only source/HTML gate
 python3 -I m1nervac0nsole/scripts/check-doc-links.py    # internal Markdown link & anchor gate
 python3 deployment/verify_completeness.py               # tier 1: isolated recorder byte-completeness + keylog
 python3 deployment/verify_capture.py                    # tier 2: live guest capture + export check
@@ -53,7 +52,7 @@ Fixtures for the manifest goldens live in `m1nervac0nsole/tests/go/manifest/test
 
 | Area | Files | Tests |
 |---|---|---|
-| `server/` | 159 | 571 |
+| `server/` | 156 | 567 |
 | `db/` | 78 | 310 |
 | `agent/` | 55 | 178 |
 | `third_party/norma/` | 41 | 161 |

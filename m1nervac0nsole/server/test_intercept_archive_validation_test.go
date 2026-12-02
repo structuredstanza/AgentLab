@@ -5,8 +5,8 @@ import (
 	"testing"
 )
 
-// TestInterceptArchiveErrorsLocalized checks that the pure validators in intercept.go and task_archives.go reject bad input.
-func TestInterceptArchiveErrorsLocalized(t *testing.T) {
+// TestInterceptAndArchiveValidation checks that the pure validators in intercept.go and task_archives.go reject bad input.
+func TestInterceptAndArchiveValidation(t *testing.T) {
 	// intercept.go: interceptFilterParams — query-string validation.
 	if _, err := interceptFilterParams(url.Values{"status": {"bogus"}}); err == nil {
 		t.Fatal("status validation must not pass")

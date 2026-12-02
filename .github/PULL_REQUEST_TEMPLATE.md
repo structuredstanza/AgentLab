@@ -27,7 +27,6 @@
 
 - [ ] Go changes: `go build ./...` · `go vet ./...` · `go test ./...` · `go test github.com/structuredstanza/norma/...` pass
 - [ ] Web changes: `npm run check` · `npm run test -- --run` · `npm run build:static` pass
-- [ ] Docs/ASCII: `python3 -I scripts/check-cjk.py` passes
 - [ ] UI changes: screenshots attached
 
 ## Authorized use check

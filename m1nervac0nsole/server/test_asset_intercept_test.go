@@ -3,7 +3,7 @@ package server
 import "testing"
 
 // Validators for asset and task intercept rules reject bad input before any DB access.
-func TestAssetInterceptErrorsLocalized(t *testing.T) {
+func TestAssetInterceptRuleValidation(t *testing.T) {
 	// Actual path: the four rejection branches in validateAssetInterceptRuleReq
 	for _, c := range []struct {
 		label string

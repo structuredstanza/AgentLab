@@ -8,10 +8,10 @@ import (
 	"testing"
 )
 
-// TestWorkspaceHandlerResponsesLocalized drives the workspace file-manager handlers
+// TestWorkspaceHandlerResponses drives the workspace file-manager handlers
 // over real HTTP and checks their status codes. They only touch s.m.dir and the
 // filesystem (never s.m.pg), so a temp-dir Manager is enough — no DB.
-func TestWorkspaceHandlerResponsesLocalized(t *testing.T) {
+func TestWorkspaceHandlerResponses(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)

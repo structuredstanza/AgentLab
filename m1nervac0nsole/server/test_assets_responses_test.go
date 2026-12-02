@@ -7,11 +7,11 @@ import (
 	"testing"
 )
 
-// TestAssetResponsesLocalized drives the attachTaskAssets request validators that return before
+// TestAssetResponses drives the attachTaskAssets request validators that return before
 // any database access and confirms the error status. The scope/asset_ids conflict guard returns
 // before s.m.Assets() is read and MaxBytesReader trips mid-decode, so a Manager holding only the
 // task map reaches both paths.
-func TestAssetResponsesLocalized(t *testing.T) {
+func TestAssetResponses(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{"1": {ID: "1"}}}}
 
 	// attachTaskAssets — scope and asset_ids may not be submitted together.

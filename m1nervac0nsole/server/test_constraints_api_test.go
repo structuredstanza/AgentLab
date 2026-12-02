@@ -9,8 +9,8 @@ import (
 
 // constraints_api.go handler tests: constraint endpoint error responses checked over HTTP.
 
-// TestConstraintHandlersResponsesLocalized checks status codes on handler paths that finish before DB access.
-func TestConstraintHandlersResponsesLocalized(t *testing.T) {
+// TestConstraintHandlersResponses checks status codes on handler paths that finish before DB access.
+func TestConstraintHandlersResponses(t *testing.T) {
 	// deleting: For a server with a barrier set up, beginTaskOperation returns false and responds with 409.
 	deletingServer := func() *Server {
 		s := &Server{m: &Manager{tasks: map[string]*Task{"t1": {ID: "t1"}}}, engine: &Engine{}}

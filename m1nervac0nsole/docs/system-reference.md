@@ -76,7 +76,7 @@ Priorities and source locations are advisory, not a verdict or a CI pass/fail si
 | `third_party/norma/` | Vendored agent SDK (nested module `github.com/structuredstanza/norma`, based on v0.4.6 with local `agentcore`, `harness`, and `compaction` changes) |
 | `third_party/go-mitmproxy/` | Pinned `go-mitmproxy` v1.9.2 copy with the `OriginTransport` hook, bounded stream retention, and `WebSocketRecorder` |
 
-**The web layer.** `web/` is a Next.js App Router application, statically exported (`NEXT_EXPORT=1 next build`) and embedded into the Go binary behind the `embedui` tag; without that tag the binary serves 404 for the UI. Route groups are `(auth)` for login and setup, `(main)` for the console, and `(external)` for pages reachable outside the shell. Every backend call goes through `web/src/lib/api.ts` and `web/src/lib/types.ts`; a component never fetches ad hoc, and local state lives in hooks and `localStorage`. The English-only edition has one catalog, `web/messages/en.json`, and `scripts/check-cjk.py` fails CI when authored source contains characters in its configured Unicode ranges. Appearance is fixed — no theme, preset or font preferences — and only the sidebar open state is configurable. Tests live in `web/tests/`, mirror `src/`, import via `@/...`, and mock `next-intl`, `sonner` and `@/lib/api`. Gates: `npm run build:static`, `npm run test -- --run`, `npm run check`.
+**The web layer.** `web/` is a Next.js App Router application, statically exported (`NEXT_EXPORT=1 next build`) and embedded into the Go binary behind the `embedui` tag; without that tag the binary serves 404 for the UI. Route groups are `(auth)` for login and setup, `(main)` for the console, and `(external)` for pages reachable outside the shell. Every backend call goes through `web/src/lib/api.ts` and `web/src/lib/types.ts`; a component never fetches ad hoc, and local state lives in hooks and `localStorage`. The English-only UI has one catalog, `web/messages/en.json`. Appearance is fixed — no theme, preset or font preferences — and only the sidebar open state is configurable. Tests live in `web/tests/`, mirror `src/`, import via `@/...`, and mock `next-intl`, `sonner` and `@/lib/api`. Gates: `npm run build:static`, `npm run test -- --run`, `npm run check`.
 
 ## 5. The network boundary
 
@@ -212,7 +212,6 @@ Never start two VMs against the shared `state/`; `./lab start` refuses while ano
 | Web typecheck and build | `npm run build:static` |
 | Web tests | `npm run test -- --run` |
 | Web lint | `npm run check` |
-| ASCII gate | `python3 m1nervac0nsole/scripts/check-cjk.py` |
 | Doc links | `python3 -I m1nervac0nsole/scripts/check-doc-links.py` |
 | Host suites | `tests/run.sh [all\|go\|proxy\|python\|web]` |
 | Capture | `python3 deployment/verify_capture.py` |

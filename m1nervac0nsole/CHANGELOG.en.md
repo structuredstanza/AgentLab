@@ -19,6 +19,7 @@ This document records the changes in this edition. The format follows [Keep a Ch
   - Add conservative `dedup_by`, `max_records`, and `max_field_runes` pre-filter defaults across 20 high-volume built-in manifests in `manifest/builtin/*.toml`, and seed `describe_tool` in `agent/toolcatalog.go` (`BuiltinToolSeeds()`) alongside `list_tools` and `run_tool` for `auto`, `worker`, and `planner` (honoring DB overrides in `server/assembly.go` while keeping the `hasListTools` fallback).
   - Expose live `traffic.TrafficStats` (`traffic`) and registered `llmpool.PoolStats` (`llm_pools`, pruned on task termination and profile reload) via authenticated `GET /api/system/runtime-stats` (`server/server.go`, `server/manager.go`, `server/task_llm.go`).
   - Prune redundant/tautological Go and Python tests and consolidate repetitive suites into table-driven tests (`238` Python `unittest` methods across `tests/python/`).
+  - Remove completed translation-work scaffolding (`scripts/check-cjk.py`, CI CJK gate, `.translation-work/`), rename `m1nervac0nsole/server/test_*_localized_test.go` files/tests, and prefix all first-party Go test files with `test_` (`test_*_test.go`).
 
 ### Defensive closeout
 

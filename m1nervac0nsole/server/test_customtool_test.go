@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/execbox"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/netpolicy"
 	actool "github.com/structuredstanza/norma/tool"
@@ -830,5 +831,34 @@ func TestTestCustomToolHTTPGoesThroughTheRecordingProxy(t *testing.T) {
 	}
 	if n := targetHits.Load(); n != 0 {
 		t.Fatalf("the target was reached directly %d time(s)", n)
+	}
+}
+
+// newCustomToolServer creates a Server that passes the pg gate (s.pg) without a live DB connection.
+// &db.DB{} has a nil embedded *sql.DB, so validation paths that return before any DB call
+// (such as pg.GetTool) run without hitting a nil pointer.
+func newCustomToolServer() *Server {
+	return &Server{m: &Manager{pg: &db.DB{}}}
+}
+
+// TestCustomToolTestRunValidation drives the three pgTestCustomTool validation paths over HTTP.
+func TestCustomToolTestRunValidation(t *testing.T) {
+	cases := []struct {
+		name, body string
+	}{
+		{"bad-body", `not-json`},
+		{"shell", `{"kind":"shell"}`},
+		{"unknown-kind", `{"kind":"bogus"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := newCustomToolServer()
+			req := httptest.NewRequest(http.MethodPost, "/api/tools/custom/test", strings.NewReader(c.body))
+			rec := httptest.NewRecorder()
+			s.pgTestCustomTool(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("expected status code 400 but got %d (body %q)", rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

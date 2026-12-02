@@ -3,8 +3,8 @@ package server
 import "testing"
 
 // TestValidateTrigger directly calls the pure function validateTrigger to check that missing-condition and no-tool-
-// selected paths return English message constants and valid input returns an empty string. This return value is
-// pgCreateTrigger and pgUpdateTrigger expose the msg directly to the user via writeErr(400, msg).
+// selected paths return the expected error constants and valid input returns an empty string.
+// pgCreateTrigger and pgUpdateTrigger expose msg directly to the user via writeErr(400, msg).
 func TestValidateTrigger(t *testing.T) {
 	if msg := validateTrigger(&triggerReq{}); msg != errTriggerNoCondition {
 		t.Fatalf("missing-condition message = %q, expected = %q", msg, errTriggerNoCondition)

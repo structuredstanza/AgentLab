@@ -9,8 +9,8 @@ import (
 
 // intent_intervention.go handler tests: Worker intervention error responses checked over HTTP.
 
-// TestSendWorkerMessageInputValidationLocalized checks the four input-validation paths return the expected status.
-func TestSendWorkerMessageInputValidationLocalized(t *testing.T) {
+// TestSendWorkerMessageInputValidation checks the four input-validation paths return the expected status.
+func TestSendWorkerMessageInputValidation(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{"t1": {ID: "t1"}}}}
 
 	call := func(body string) *httptest.ResponseRecorder {

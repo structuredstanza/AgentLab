@@ -20,9 +20,9 @@ func TestServerMgmtPGGate503(t *testing.T) {
 	}
 }
 
-// TestServerMgmtDeleteTaskBadIDLocalized drives pgDeleteTask through its first
-// guard (non-numeric id → 400) without any DB or engine.
-func TestServerMgmtDeleteTaskBadIDLocalized(t *testing.T) {
+// TestServerMgmtDeleteTaskBadID drives pgDeleteTask through its first
+// guard (non-numeric id -> 400) without any DB or engine.
+func TestServerMgmtDeleteTaskBadID(t *testing.T) {
 	s := &Server{}
 	req := httptest.NewRequest(http.MethodDelete, "/api/tasks/abc", nil)
 	req.SetPathValue("id", "abc")
@@ -33,9 +33,9 @@ func TestServerMgmtDeleteTaskBadIDLocalized(t *testing.T) {
 	}
 }
 
-// TestServerMgmtListModelsNoKeyLocalized drives pgListModels with no api key and
+// TestServerMgmtListModelsNoKey drives pgListModels with no api key and
 // no profile id, so it returns {"ok":false,"error":...} before touching the DB.
-func TestServerMgmtListModelsNoKeyLocalized(t *testing.T) {
+func TestServerMgmtListModelsNoKey(t *testing.T) {
 	s := &Server{}
 	req := httptest.NewRequest(http.MethodPost, "/api/llm/models", strings.NewReader("{}"))
 	rec := httptest.NewRecorder()

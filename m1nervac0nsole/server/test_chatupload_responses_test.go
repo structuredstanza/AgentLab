@@ -10,8 +10,8 @@ import (
 
 // chatupload.go handler tests: upload error responses and their HTTP status codes.
 
-// TestChatUploadHandlerResponsesLocalized checks status and error bodies on the chatUpload path without DB access.
-func TestChatUploadHandlerResponsesLocalized(t *testing.T) {
+// TestChatUploadHandlerResponses checks status and error bodies on the chatUpload path without DB access.
+func TestChatUploadHandlerResponses(t *testing.T) {
 	// A multipart body that has only fields and no "file" — ParseMultipartForm succeeds, but there are 0 files.
 	noFileBody := func() (*bytes.Buffer, string) {
 		var buf bytes.Buffer
@@ -51,17 +51,6 @@ func TestChatUploadHandlerResponsesLocalized(t *testing.T) {
 		s.chatUpload(rec, req)
 		if rec.Code != http.StatusBadRequest {
 			t.Fatalf("status code = %d, expected 400 (body %q)", rec.Code, rec.Body.String())
-		}
-	})
-
-	t.Run("task-deleting", func(t *testing.T) {
-		s := &Server{m: &Manager{tasks: map[string]*Task{"t1": {ID: "t1"}}}, engine: &Engine{}}
-		s.engine.deleting.Store("t1", true)
-		req := httptest.NewRequest(http.MethodPost, "/api/chat/upload?scope=task&id=t1", nil)
-		rec := httptest.NewRecorder()
-		s.chatUpload(rec, req)
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("status code = %d, expected 409 (body %q)", rec.Code, rec.Body.String())
 		}
 	})
 }

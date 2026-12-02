@@ -38,6 +38,9 @@ func TestChatMentionParsing(t *testing.T) {
 	if actual, err := composeChatMentionMessage(nil, "\u666e\u901a\u6d88\u606f user@example.com @\u6f0f\u6d1e"); err != nil || actual != "\u666e\u901a\u6d88\u606f user@example.com @\u6f0f\u6d1e" {
 		t.Fatalf("plain chat changed: %s %v", actual, err)
 	}
+	if _, err := composeChatMentionMessage(nil, "@[finding#1]"); err == nil {
+		t.Fatal("citation resolution must not pass without a DB")
+	}
 }
 
 func TestChatMentionPagination(t *testing.T) {

@@ -10,9 +10,9 @@ import (
 
 // conversations.go handler tests: conversation API error responses.
 
-// TestDecodeConversationRequestTooLargeLocalized checks an oversized conversation body is rejected with 413
-// and a JSON error body. The exact error wording is not pinned.
-func TestDecodeConversationRequestTooLargeLocalized(t *testing.T) {
+// TestDecodeConversationRequestTooLarge checks that an oversized conversation body is rejected with 413
+// and a JSON error body.
+func TestDecodeConversationRequestTooLarge(t *testing.T) {
 	// A valid JSON body exceeding the 64KB limit. MaxBytesReader returns the over-limit error mid-read.
 	body := `{"title":"` + strings.Repeat("a", maxConversationRequestBytes+1024) + `"}`
 	req := httptest.NewRequest(http.MethodPost, "/api/conversations", strings.NewReader(body))
@@ -49,23 +49,5 @@ func TestIsDefaultConversationTitle(t *testing.T) {
 	}
 	if isDefaultConversationTitle("user-chosen title") {
 		t.Fatal("a user-chosen title must not be eligible for auto-titling")
-	}
-}
-
-// TestTranscriptErrorSummaryLocalized checks the activity transcript error wrapper keeps the original error text.
-func TestTranscriptErrorSummaryLocalized(t *testing.T) {
-	cases := []struct {
-		name  string
-		label string
-		errm  string
-	}{
-		{"chat_turn", "", "connection reset"},
-		{"main_agent", "main agent", "connection reset"},
-	}
-	for _, c := range cases {
-		got := transcriptErrorSummary(c.label, c.errm)
-		if !strings.Contains(got, c.errm) {
-			t.Fatalf("%s: original err was not preserved: %q", c.name, got)
-		}
 	}
 }

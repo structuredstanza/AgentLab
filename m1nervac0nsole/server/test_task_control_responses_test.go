@@ -8,13 +8,10 @@ import (
 	"testing"
 )
 
-// TestTaskControlApplyResponsesLocalized is a pause control that finishes without going through DB or engine state
-// Actually execute the path through applyTaskControl, so that the constant is really carried on the returned error connection
-// Confirm it. All three branches go in order: s.m.Task (map lookup) → deletion barrier → t.lifecycleSnapshot() (reads the in-memory
-// Reads the Status/Paused fields directly), so with just one task in the tasks map and an empty Engine,
-// Runs without the Store or DB. The success path (actual pause) goes through ApplyTaskPause(DB), so
-// Does not fall through here — all error branches return before this point.
-func TestTaskControlApplyResponsesLocalized(t *testing.T) {
+// TestTaskControlApplyResponses exercises the pause-control error branches in applyTaskControl
+// without DB or engine state. All three paths return before ApplyTaskPause(DB) using only
+// s.m.Task, the deletion barrier, and t.lifecycleSnapshot().
+func TestTaskControlApplyResponses(t *testing.T) {
 	// Terminal-status task: isTerminalStatus(done) branch.
 	terminalServer := func() (*Server, *Task) {
 		tk := &Task{ID: "1", Status: "done"}
@@ -56,12 +53,10 @@ func TestTaskControlApplyResponsesLocalized(t *testing.T) {
 	}
 }
 
-// TestControlTasksBatchResponsesLocalized checks the response body of the batch control endpoint against the actual
-// Checks over HTTP. ① An empty task_ids is rejected with writeErr as a 400 with a size error before s.m is accessed
-// Also reachable via &Server{}. ② Pausing a single finished-state job in a batch returns 200 with items[].error as
-// so the path by which the applyTaskControl error propagates into the batch JSON
-// verify this behavior.
-func TestControlTasksBatchResponsesLocalized(t *testing.T) {
+// TestControlTasksBatchResponses checks the batch control endpoint HTTP responses: an empty
+// task_ids slice is rejected with 400 before s.m is accessed, and a finished task returns
+// 200 with items[].error populated from applyTaskControl.
+func TestControlTasksBatchResponses(t *testing.T) {
 	t.Run("size-error", func(t *testing.T) {
 		s := &Server{}
 		req := httptest.NewRequest(http.MethodPost, "/api/tasks/control",

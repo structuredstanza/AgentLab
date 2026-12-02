@@ -18,11 +18,11 @@ import (
 )
 
 func TestValidSkillName(t *testing.T) {
-	ok := []string{"web-recon", "a", "nuclei2", "localised-skill", "port-scan-x", "café-skill"}
+	ok := []string{"web-recon", "a", "nuclei2", "sample-skill", "port-scan-x", "café-skill"}
 	bad := []string{
-		"", "Web-Recon", "-lead", "trail-", "dou--ble", "has space", "localised skill",
-		"dot.name", "a/b", `a\b`, "..", ".", "localised/skill", "sk\x00ill", "a\u202eb",
-		strings.Repeat("a", 65), "1abc", "localised-skill!",
+		"", "Web-Recon", "-lead", "trail-", "dou--ble", "has space", "sample skill",
+		"dot.name", "a/b", `a\b`, "..", ".", "sample/skill", "sk\x00ill", "a\u202eb",
+		strings.Repeat("a", 65), "1abc", "sample-skill!",
 	}
 	for _, n := range ok {
 		if !validSkillName(n) {
@@ -40,7 +40,7 @@ func TestSkillRelPath(t *testing.T) {
 	ok := map[string]string{
 		"SKILL.md":                     "SKILL.md",
 		"scripts/run.py":               "scripts/run.py",
-		"reference/localised notes.md": "reference/localised notes.md",
+		"reference/sample notes.md":    "reference/sample notes.md",
 		"references/café.md":           "references/café.md",
 		"references/a b.txt":           "references/a b.txt",
 		"./SKILL.md":                   "SKILL.md",
@@ -54,7 +54,7 @@ func TestSkillRelPath(t *testing.T) {
 	}
 	bad := []string{
 		"", "../etc/passwd", "a/../../b", "/abs/path", "a//b", `..\..\x`,
-		"%2e%2e/x", "a\x00b", "localised\u00a0name.md", "localised\u202ename.md", "a#b.md", "a?b.md",
+		"%2e%2e/x", "a\x00b", "sample\u00a0name.md", "sample\u202ename.md", "a#b.md", "a?b.md",
 		"a:b.md", string([]byte{0xd6, 0xd0}) + ".md", // Raw GBK bytes: invalid UTF-8
 		strings.Repeat("a", maxSkillPathLen+1),
 	}
@@ -127,28 +127,28 @@ func uploadZip(t *testing.T, skillDir string, filename string, data []byte) (*ht
 	return rr, out
 }
 
-const localizedSkillMD = "---\nname: localised-skill\ndescription: test\n---\nbody\n"
+const sampleSkillMD = "---\nname: sample-skill\ndescription: test\n---\nbody\n"
 
 // A zstd-compressed archive (WinZip's optional compression method) used to blow up with
 // "zip: unsupported compression"; it now installs like any Deflate archive.
 func TestUploadSkillZstdAndUTF8Names(t *testing.T) {
 	dir := t.TempDir()
 	data := buildZip(t,
-		zipFile{name: "localised-skill/SKILL.md", body: localizedSkillMD, method: zipMethodZstd},
-		zipFile{name: "localised-skill/reference/notes doc.md", body: "reference", method: zipMethodZstd},
+		zipFile{name: "sample-skill/SKILL.md", body: sampleSkillMD, method: zipMethodZstd},
+		zipFile{name: "sample-skill/reference/notes doc.md", body: "reference", method: zipMethodZstd},
 		// Keep a multibyte path to cover UTF-8 entry names.
-		zipFile{name: "localised-skill/reference/\u6587\u6863.md", body: "reference", method: zipMethodZstd},
-		zipFile{name: "localised-skill/scripts/run.py", body: "print(1)", method: zip.Deflate},
+		zipFile{name: "sample-skill/reference/\u6587\u6863.md", body: "reference", method: zipMethodZstd},
+		zipFile{name: "sample-skill/scripts/run.py", body: "print(1)", method: zip.Deflate},
 	)
-	rr, out := uploadZip(t, dir, "localised-skill.zip", data)
+	rr, out := uploadZip(t, dir, "sample-skill.zip", data)
 	if rr.Code != 201 {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body)
 	}
-	if out["name"] != "localised-skill" {
-		t.Fatalf("name = %v, want localised-skill", out["name"])
+	if out["name"] != "sample-skill" {
+		t.Fatalf("name = %v, want sample-skill", out["name"])
 	}
 	for _, rel := range []string{"SKILL.md", "reference/notes doc.md", "reference/\u6587\u6863.md", "scripts/run.py"} {
-		if _, err := os.Stat(filepath.Join(dir, "localised-skill", rel)); err != nil {
+		if _, err := os.Stat(filepath.Join(dir, "sample-skill", rel)); err != nil {
 			t.Errorf("missing extracted file %q: %v", rel, err)
 		}
 	}
@@ -165,17 +165,17 @@ func TestUploadSkillGBKNames(t *testing.T) {
 	}
 	dir := t.TempDir()
 	data := buildZip(t,
-		zipFile{name: "localised-skill/SKILL.md", body: localizedSkillMD, method: zip.Deflate},
-		zipFile{name: gbk("localised-skill/\u6587\u6863.md"), body: "content", method: zip.Deflate, nonUTF8: true},
+		zipFile{name: "sample-skill/SKILL.md", body: sampleSkillMD, method: zip.Deflate},
+		zipFile{name: gbk("sample-skill/\u6587\u6863.md"), body: "content", method: zip.Deflate, nonUTF8: true},
 	)
 	rr, out := uploadZip(t, dir, "skill.zip", data)
 	if rr.Code != 201 {
 		t.Fatalf("status = %d, body = %s", rr.Code, rr.Body)
 	}
-	if out["name"] != "localised-skill" {
-		t.Fatalf("name = %v, want localised-skill", out["name"])
+	if out["name"] != "sample-skill" {
+		t.Fatalf("name = %v, want sample-skill", out["name"])
 	}
-	if _, err := os.Stat(filepath.Join(dir, "localised-skill", "\u6587\u6863.md")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "sample-skill", "\u6587\u6863.md")); err != nil {
 		t.Errorf("GBK-named entry not extracted: %v", err)
 	}
 }
@@ -230,8 +230,8 @@ func TestUploadSkillRejectsTraversal(t *testing.T) {
 }
 
 func TestSkillNameFromFrontmatterQuoted(t *testing.T) {
-	got := skillNameFromFrontmatter([]byte("---\nname: \"localised-skill\"\ndescription: x\n---\n"))
-	if got != "localised-skill" {
-		t.Fatalf("name = %q, want localised-skill", got)
+	got := skillNameFromFrontmatter([]byte("---\nname: \"sample-skill\"\ndescription: x\n---\n"))
+	if got != "sample-skill" {
+		t.Fatalf("name = %q, want sample-skill", got)
 	}
 }

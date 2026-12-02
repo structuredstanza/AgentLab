@@ -7,10 +7,10 @@ import (
 	"testing"
 )
 
-// TestUpdateTaskMetadataResponsesLocalized checks that the four input-validation rejections
+// TestUpdateTaskMetadataResponses checks that the four input-validation rejections
 // of updateTaskMetadata return their real HTTP status. These paths return before
 // s.m.UpdateTaskMetadata (DB), so a tasks map with one task is enough.
-func TestUpdateTaskMetadataResponsesLocalized(t *testing.T) {
+func TestUpdateTaskMetadataResponses(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{"t1": {ID: "t1"}}}}
 
 	call := func(body string) *httptest.ResponseRecorder {

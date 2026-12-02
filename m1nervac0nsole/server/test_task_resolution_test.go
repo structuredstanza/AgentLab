@@ -9,9 +9,8 @@ import (
 // TestTaskLLMResolution pins the no-DB reasons returned by resolutionFromProfile for a
 // nil profile and for a profile with a blank API key.
 func TestTaskLLMResolution(t *testing.T) {
-	// 2) Pin the two reasons reachable with no DB. resolutionFromProfile returns
-	// before touching providerForProfile for a nil profile and for a profile with
-	// a blank API key, so a zero-value Server exercises the real code path.
+	// resolutionFromProfile returns before touching providerForProfile for a nil profile
+	// and for a profile with a blank API key, so a zero-value Server suffices.
 	s := &Server{}
 
 	missing := s.resolutionFromProfile(nil, "task_chain")
