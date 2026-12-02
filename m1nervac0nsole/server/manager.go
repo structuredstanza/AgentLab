@@ -25,6 +25,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/gateway"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmpool"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/netpolicy"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/traffic"
 	actool "github.com/structuredstanza/norma/tool"
@@ -340,6 +341,9 @@ type Manager struct {
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
 	globalProxy string
+
+	llmPoolMu sync.RWMutex
+	llmPools  map[string]*llmpool.Pool
 }
 
 // Settings keys the UI toggles at runtime.
@@ -754,6 +758,75 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// RegisterLLMPool tracks an active llmpool.Pool under a stable registry key.
+// Passing nil unregisters the key.
+func (m *Manager) RegisterLLMPool(key string, pool *llmpool.Pool) {
+	if m == nil || key == "" {
+		return
+	}
+	m.llmPoolMu.Lock()
+	defer m.llmPoolMu.Unlock()
+	if pool == nil {
+		delete(m.llmPools, key)
+		return
+	}
+	if m.llmPools == nil {
+		m.llmPools = make(map[string]*llmpool.Pool)
+	}
+	m.llmPools[key] = pool
+}
+
+// UnregisterLLMPool removes a tracked llmpool.Pool by key.
+func (m *Manager) UnregisterLLMPool(key string) {
+	if m == nil || key == "" {
+		return
+	}
+	m.llmPoolMu.Lock()
+	delete(m.llmPools, key)
+	m.llmPoolMu.Unlock()
+}
+
+// ClearLLMPoolsByPrefix removes tracked llmpool.Pool entries matching prefix
+// (or all entries when prefix is empty).
+func (m *Manager) ClearLLMPoolsByPrefix(prefix string) {
+	if m == nil {
+		return
+	}
+	m.llmPoolMu.Lock()
+	defer m.llmPoolMu.Unlock()
+	if prefix == "" {
+		m.llmPools = nil
+		return
+	}
+	for k := range m.llmPools {
+		if strings.HasPrefix(k, prefix) {
+			delete(m.llmPools, k)
+		}
+	}
+}
+
+// LLMPoolStatsSnapshot returns a point-in-time map of PoolStats across all
+// tracked active llmpool.Pool instances.
+func (m *Manager) LLMPoolStatsSnapshot() map[string]llmpool.PoolStats {
+	if m == nil {
+		return nil
+	}
+	m.llmPoolMu.RLock()
+	pools := make(map[string]*llmpool.Pool, len(m.llmPools))
+	for k, p := range m.llmPools {
+		if p != nil {
+			pools[k] = p
+		}
+	}
+	m.llmPoolMu.RUnlock()
+
+	out := make(map[string]llmpool.PoolStats, len(pools))
+	for k, p := range pools {
+		out[k] = p.Stats()
+	}
+	return out
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -1118,6 +1191,7 @@ func (m *Manager) Close() error {
 	if m.enrich != nil {
 		m.enrich.Close()
 	}
+	m.ClearLLMPoolsByPrefix("")
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1712,6 +1786,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	}
 	m.mu.Unlock()
 	m.taskStateMu.Unlock()
+	m.ClearLLMPoolsByPrefix("task:" + id + ":")
 	// Hints are consumed only on a successful finish: failed and timeout tasks
 	// can be revived (addGoal → reviveTask) and must resume with the operator's
 	// standing guidance.
@@ -1754,6 +1829,7 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	m.mu.Unlock()
 	m.taskStateMu.Unlock()
 	if pgdb.IsTerminal(status) {
+		m.ClearLLMPoolsByPrefix("task:" + id + ":")
 		if status == "done" {
 			m.consumeActiveHints(id)
 		}
@@ -1938,6 +2014,7 @@ func (m *Manager) forgetTask(id string, numericID int64) {
 		}
 	}
 	m.mu.Unlock()
+	m.ClearLLMPoolsByPrefix("task:" + id + ":")
 }
 
 type stagedTaskPath struct {

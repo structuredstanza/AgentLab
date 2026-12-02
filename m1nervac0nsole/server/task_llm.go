@@ -15,6 +15,7 @@ import (
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/agent"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmpool"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
 	"github.com/structuredstanza/norma/llm"
 	actool "github.com/structuredstanza/norma/tool"
@@ -944,7 +945,55 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	if !ok {
 		return nil, agent.Config{}, false
 	}
-	return s.poolForBinding(*id, prov, cfg), cfg, true
+	return s.boundProvider(*id, prov, cfg), cfg, true
+}
+
+// boundProvider caches the llmpool.Pool built by poolForBinding per
+// (profileID, provCacheGen) so repeated calls share one pool and accumulate
+// accurate PoolStats without leaking across profile/settings reloads.
+func (s *Server) boundProvider(id int64, prov llm.Provider, cfg agent.Config) llm.Provider {
+	if s.m == nil || !s.m.LLMPoolEnabled() || !s.m.LLMPoolBindFallback() {
+		if s.m != nil {
+			s.m.UnregisterLLMPool("binding:" + strconv.FormatInt(id, 10))
+		}
+		return prov
+	}
+	s.provCacheMu.Lock()
+	gen := s.provCacheGen
+	if entry, ok := s.boundPools[id]; ok && entry.gen == gen && entry.pool != nil {
+		s.provCacheMu.Unlock()
+		return entry.pool
+	}
+	s.provCacheMu.Unlock()
+
+	wrapped := s.poolForBinding(id, prov, cfg)
+	pool, isPool := wrapped.(*llmpool.Pool)
+	s.provCacheMu.Lock()
+	if gen != s.provCacheGen {
+		s.provCacheMu.Unlock()
+		return wrapped
+	}
+	if isPool && pool != nil {
+		if s.boundPools == nil {
+			s.boundPools = map[int64]boundPoolEntry{}
+		}
+		if existing, ok := s.boundPools[id]; ok && existing.gen == gen && existing.pool != nil {
+			s.provCacheMu.Unlock()
+			return existing.pool
+		}
+		s.boundPools[id] = boundPoolEntry{pool: pool, gen: gen}
+		s.provCacheMu.Unlock()
+		if s.m != nil {
+			s.m.RegisterLLMPool("binding:"+strconv.FormatInt(id, 10), pool)
+		}
+		return pool
+	}
+	delete(s.boundPools, id)
+	s.provCacheMu.Unlock()
+	if s.m != nil {
+		s.m.UnregisterLLMPool("binding:" + strconv.FormatInt(id, 10))
+	}
+	return wrapped
 }
 
 // globalProvider returns the process-wide provider (persisted active profile or
@@ -991,6 +1040,9 @@ func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
+	if s.m != nil {
+		s.m.ClearLLMPoolsByPrefix("task:")
+	}
 }
 
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
