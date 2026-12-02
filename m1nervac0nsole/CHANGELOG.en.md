@@ -19,7 +19,7 @@ This document records the changes in this edition. The format follows [Keep a Ch
   - Add conservative `dedup_by`, `max_records`, and `max_field_runes` pre-filter defaults across 20 high-volume built-in manifests in `manifest/builtin/*.toml`, and seed `describe_tool` in `agent/toolcatalog.go` (`BuiltinToolSeeds()`) alongside `list_tools` and `run_tool` for `auto`, `worker`, and `planner` (honoring DB overrides in `server/assembly.go` while keeping the `hasListTools` fallback).
   - Expose live `traffic.TrafficStats` (`traffic`) and registered `llmpool.PoolStats` (`llm_pools`, pruned on task termination and profile reload) via authenticated `GET /api/system/runtime-stats` (`server/server.go`, `server/manager.go`, `server/task_llm.go`).
   - Prune redundant/tautological Go and Python tests and consolidate repetitive suites into table-driven tests (`238` Python `unittest` methods across `tests/python/`).
-  - Remove completed translation-work scaffolding (`scripts/check-cjk.py`, CI CJK gate, `.translation-work/`), rename `m1nervac0nsole/server/test_*_localized_test.go` files/tests, and prefix all first-party Go test files with `test_` (`test_*_test.go`).
+  - Remove completed translation-work scaffolding and remaining non-English script gate references, rename `m1nervac0nsole/server/test_*_localized_test.go` files/tests, and prefix all first-party Go test files with `test_` (`test_*_test.go`).
 
 ### Defensive closeout
 
@@ -262,7 +262,7 @@ This document records the changes in this edition. The format follows [Keep a Ch
 - Keep a trigger's watermark ahead of its fire. A failed `TouchTriggerFire` or `SetSchedState` write left the watermark behind, so the next 5-second tick re-fired the same interval trigger or event batch; the write now happens first and a failure skips the tick.
 - Bound the memory and lesson reads on agent construction with a 5-second server-rooted context, so an unresponsive database cannot hold a task's admission open and block pause or delete.
 - Refuse `browser_open` and `browser_navigate` outside a task instead of launching a Chromium under an empty task id that every request then refuses.
-- Truncate an ingested body on a rune boundary, and count goal length in characters, so a multi-byte body is not stored as invalid UTF-8 and a CJK goal is measured as the message says.
+- Truncate an ingested body on a rune boundary, and count goal length in characters, so a multi-byte body is not stored as invalid UTF-8 and a multi-byte goal is measured as the message says.
 
 ### Identifier cutover
 
@@ -471,7 +471,7 @@ This document records the changes in this edition. The format follows [Keep a Ch
 - Translate authored source comments into English, including embedded SQL, script heredocs, and Markdown code fences. Preserve non-comment code and literal legacy protocol data.
 - Translate the cold-node compaction prompt, planner to-do and change blocks, worker traffic and artifact rules, goal framing, judge input boundary, and chat mention labels into English.
 - Preserve legacy and third-party match strings byte-for-byte using ASCII escapes, including saved approval prefixes, mention tokens, migration operands, and provider quota markers.
-- Replace the web-only character check with `scripts/check-cjk.py`, which also checks authored source, including model prompts that never reach the browser.
+- Extend the ASCII/English source gate beyond web output to cover authored source files and model prompts.
 
 ### Fixed
 

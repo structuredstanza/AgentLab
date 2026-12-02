@@ -106,7 +106,7 @@ recommend verifying that package directly with the method above before you open 
 ### Frontend (web)
 
 For web changes, Vitest, the static export (including TypeScript checks), and Biome
-are required merge gates. CI also checks the exported HTML for CJK text.
+are required merge gates.
 
 ```bash
 cd web

@@ -5,7 +5,7 @@
 Goal: give the agents durable, searchable operational memory (knowledge base, KB) and an end-of-batch learning loop (reflection pool) that (a) maximises operational security, (b) minimises noise, (c) records things to look for next, (d) carries learning forward. Postgres is the system of record. Repo: /mnt/Research/AgentLab, app in `artex-global/` (module github.com/Autumn-27/artex). Read /mnt/Research/AgentLab/AGENTS.md first.
 
 ## Hard rules (project policy)
-- ASCII-only source (CJK/fullwidth gate: `python3 -I scripts/check-cjk.py`). Any non-English match string is written as \u escapes.
+- ASCII-only source. Any non-English match string is written as \u escapes.
 - Existing pattern to follow: `db/lessons.go` + `server/lessons.go` + `RSI.md` (evidence gated, data-not-instructions, flatten + length-cap everything rendered into a prompt, "no self-approval": an agent can never mark anything `adopted`; adoption/promotion is an owner (REST) action).
 - HTTP only through writeJSON/writeErr; body limits like the other handlers; routes registered in server.Handler() like /api/lessons.
 - Errors `fmt.Errorf("ctx: %w", err)`; sentinels for conditions callers branch on.
