@@ -21,6 +21,9 @@ unit = "threads"
 [emit]
 parser = "jsonl"
 fields = ["host", "a", "aaaa", "cname", "mx", "ns", "txt"]
+dedup_by = "host"
+max_records = 2000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "subdomain"

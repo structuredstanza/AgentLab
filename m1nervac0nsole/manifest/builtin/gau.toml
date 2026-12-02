@@ -21,6 +21,9 @@ unit = "threads"
 [emit]
 parser = "lines"
 fields = ["url"]
+dedup_by = "url"
+max_records = 2000
+max_field_runes = 1024
 
 [[emit.targets]]
 kind = "url"

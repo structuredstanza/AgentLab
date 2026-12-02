@@ -17,6 +17,9 @@ timeout_seconds = 1800
 [emit]
 parser = "jsonl"
 fields = ["id", "severity", "finding"]
+dedup_by = "id,finding"
+max_records = 500
+max_field_runes = 512
 
 [[emit.facts]]
 kind = "tls"

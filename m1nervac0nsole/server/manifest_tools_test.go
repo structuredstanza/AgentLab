@@ -166,3 +166,26 @@ func TestCappedBufferBoundsMemory(t *testing.T) {
 		t.Fatalf("buf = %q, want 1234567890", got)
 	}
 }
+
+func TestHighVolumeBuiltinManifestsHavePreFilterDefaults(t *testing.T) {
+	ids := []string{
+		"amass", "dalfox", "dnsx", "feroxbuster", "ffuf", "gau", "gobuster",
+		"httpx", "katana", "masscan", "naabu", "nbtscan", "netexec", "nmap",
+		"nuclei", "rustscan", "searchsploit", "subfinder", "testssl", "whatweb",
+	}
+	for _, id := range ids {
+		m := builtinManifests.Get(id)
+		if m == nil {
+			t.Fatalf("builtin manifest %q missing", id)
+		}
+		if strings.TrimSpace(m.Emit.DedupBy) == "" {
+			t.Errorf("%s: emit.dedup_by is empty", id)
+		}
+		if m.Emit.MaxRecords <= 0 {
+			t.Errorf("%s: emit.max_records = %d, want > 0", id, m.Emit.MaxRecords)
+		}
+		if m.Emit.MaxFieldRunes <= 0 {
+			t.Errorf("%s: emit.max_field_runes = %d, want > 0", id, m.Emit.MaxFieldRunes)
+		}
+	}
+}

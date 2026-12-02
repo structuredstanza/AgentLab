@@ -21,6 +21,9 @@ timeout_seconds = 900
 parser = "regex"
 pattern = '^(?P<protocol>\w+)\s+(?P<ip>\d+\.\d+\.\d+\.\d+)\s+(?P<port>\d+)\s+(?P<host>\S+)\s+\[(?P<marker>.+?)\]'
 fields = ["protocol", "ip", "port", "host", "marker"]
+dedup_by = "protocol,ip,port,marker"
+max_records = 1000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "ip"

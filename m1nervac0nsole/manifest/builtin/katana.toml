@@ -22,6 +22,9 @@ unit = "threads"
 [emit]
 parser = "jsonl"
 fields = ["request.endpoint", "request.method", "response.status_code"]
+dedup_by = "request.endpoint"
+max_records = 2000
+max_field_runes = 1024
 
 [[emit.targets]]
 kind = "url"

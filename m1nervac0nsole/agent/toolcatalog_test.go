@@ -37,6 +37,26 @@ func TestBuiltinToolSeeds(t *testing.T) {
 	if ts, ok := byKey["add_task_scope"]; !ok || len(ts.Agents) == 0 {
 		t.Errorf("add_task_scope not seeded / has no agent binding: %v", ts.Agents)
 	}
+	// describe_tool is seeded alongside list_tools and run_tool for auto/worker/planner.
+	dt, ok := byKey["describe_tool"]
+	if !ok {
+		t.Fatal("describe_tool not seeded")
+	}
+	wantRoles := map[string]bool{"auto": false, "worker": false, "planner": false}
+	for _, a := range dt.Agents {
+		if _, wanted := wantRoles[a]; wanted {
+			wantRoles[a] = true
+		}
+	}
+	for role, seen := range wantRoles {
+		if !seen {
+			t.Errorf("describe_tool agents = %v, want to include %s", dt.Agents, role)
+		}
+	}
+	props, _ := dt.Schema["properties"].(map[string]any)
+	if _, hasToolProp := props["tool"]; !hasToolProp {
+		t.Errorf("describe_tool schema missing 'tool' property: %+v", dt.Schema)
+	}
 	// SDK generic tools (incl. sleep, now part of DefaultTools) are deliberately NOT
 	// seeded — every agent owns them; they flow through ToolResolve untouched.
 	for _, k := range []string{"Bash", "Read", "Write", "Edit", "Grep", "sleep"} {

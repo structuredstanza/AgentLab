@@ -97,6 +97,26 @@ func BuiltinToolSeeds() []ToolSeed {
 			Agents: agents,
 		})
 	}
+	if _, ok := m["describe_tool"]; !ok {
+		// Manifest schema inspection runs via server/manifest_tools.go; seed it
+		// here alongside list_tools/run_tool's default roles so the catalog UI
+		// can inspect, edit, meter, and bind it.
+		out = append(out, ToolSeed{
+			Key:  "describe_tool",
+			Desc: "Return full parameters, defaults, enum options, and rate limits for one manifest tool id.",
+			Schema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tool": map[string]any{
+						"type":        "string",
+						"description": "Manifest tool id (for example nmap, nuclei, ffuf)",
+					},
+				},
+				"required": []string{"tool"},
+			},
+			Agents: []string{"auto", "worker", "planner"},
+		})
+	}
 	return out
 }
 

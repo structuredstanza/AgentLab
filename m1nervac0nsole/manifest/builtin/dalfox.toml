@@ -18,6 +18,9 @@ timeout_seconds = 1800
 [emit]
 parser = "jsonl"
 fields = ["type", "severity", "method", "param", "payload", "evidence", "message_str"]
+dedup_by = "type,method,param,payload"
+max_records = 500
+max_field_runes = 1024
 
 [[emit.facts]]
 kind = "vulnerability"

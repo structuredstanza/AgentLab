@@ -17,6 +17,9 @@ timeout_seconds = 1800
 [emit]
 parser = "jsonl"
 fields = ["name", "domain", "addresses", "tag", "sources"]
+dedup_by = "name"
+max_records = 2000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "subdomain"
