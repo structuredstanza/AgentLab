@@ -71,6 +71,16 @@ func TestManifestToolsReachWorkerAndPlanner(t *testing.T) {
 		}
 	}
 
+	dtRow, err := pg.GetTool("describe_tool")
+	if err != nil || dtRow == nil {
+		t.Fatalf("describe_tool not seeded by wireTools: %v", err)
+	}
+	for _, want := range []string{"auto", "worker", "planner"} {
+		if !contains(dtRow.Agents, want) {
+			t.Errorf("describe_tool not bound to %q (got %v)", want, dtRow.Agents)
+		}
+	}
+
 	ts := agent.NewToolSet(nil, "")
 	ctx := context.Background()
 
@@ -82,14 +92,14 @@ func TestManifestToolsReachWorkerAndPlanner(t *testing.T) {
 	}
 
 	worker := names(agent.ToolResolve(ctx, "worker", workerBase))
-	for _, key := range []string{"run_tool", "list_tools"} {
+	for _, key := range []string{"run_tool", "list_tools", "describe_tool"} {
 		if _, ok := worker[key]; !ok {
 			t.Errorf("worker cannot call %s — it would fall back to Bash for every declared tool", key)
 		}
 	}
 
 	planner := names(agent.ToolResolve(ctx, "planner", plannerBase))
-	for _, key := range []string{"run_tool", "list_tools"} {
+	for _, key := range []string{"run_tool", "list_tools", "describe_tool"} {
 		if _, ok := planner[key]; !ok {
 			t.Errorf("planner cannot see %s — an intent cannot name a manifest id", key)
 		}

@@ -20,6 +20,9 @@ unit = "pps"
 
 [emit]
 parser = "json"
+dedup_by = "ip,ports.0.port,ports.0.proto"
+max_records = 2000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "ip"

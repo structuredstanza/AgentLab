@@ -16,6 +16,9 @@ timeout_seconds = 600
 [emit]
 parser = "jsonl"
 fields = ["target", "http_status", "plugins"]
+dedup_by = "target,http_status"
+max_records = 500
+max_field_runes = 512
 
 [[emit.facts]]
 kind = "technology"

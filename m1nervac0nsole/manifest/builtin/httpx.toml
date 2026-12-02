@@ -22,6 +22,9 @@ unit = "threads"
 [emit]
 parser = "jsonl"
 fields = ["url", "input", "status_code", "title", "tech", "webserver", "content_type", "host"]
+dedup_by = "url"
+max_records = 1000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "url"

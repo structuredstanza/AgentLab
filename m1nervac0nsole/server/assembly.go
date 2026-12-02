@@ -541,8 +541,14 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				hasDescribeTool = true
 			}
 		}
-		if hasListTools && !hasDescribeTool {
-			out = append(out, describeManifestTool())
+		if !hasDescribeTool {
+			if row, known := byKey["describe_tool"]; known {
+				if row.Enabled && contains(row.Agents, agentKey) {
+					out = append(out, resolve(describeManifestTool(), row))
+				}
+			} else if hasListTools {
+				out = append(out, describeManifestTool())
+			}
 		}
 		return out
 	}

@@ -18,6 +18,9 @@ timeout_seconds = 900
 parser = "regex"
 pattern = '^(?P<host>[0-9a-fA-F.:]+) -> \[(?P<ports>[0-9,]+)\]$'
 fields = ["host", "ports"]
+dedup_by = "host,ports"
+max_records = 1000
+max_field_runes = 4096
 
 [[emit.targets]]
 kind = "ip"

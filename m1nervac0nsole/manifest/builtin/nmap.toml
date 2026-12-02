@@ -19,6 +19,9 @@ timeout_seconds = 900
 
 [emit]
 parser = "xml"
+dedup_by = "host,port,protocol"
+max_records = 2000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "ip"

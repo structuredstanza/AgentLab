@@ -21,6 +21,9 @@ unit = "pps"
 [emit]
 parser = "jsonl"
 fields = ["host", "ip", "port"]
+dedup_by = "host,ip,port"
+max_records = 2000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "ip"

@@ -17,6 +17,9 @@ timeout_seconds = 600
 parser = "regex"
 pattern = '^(?P<ip>\d+\.\d+\.\d+\.\d+)\s+(?P<name>\S+)\s+<(?P<type>[0-9A-F]{2})>\s+\S+\s+(?P<flags>\S+)'
 fields = ["ip", "name", "type", "flags"]
+dedup_by = "ip,name,type"
+max_records = 1000
+max_field_runes = 512
 
 [[emit.targets]]
 kind = "ip"

@@ -17,6 +17,9 @@ timeout_seconds = 120
 parser = "json"
 records = "$.RESULTS_EXPLOIT"
 fields = ["Title", "EDB-ID", "Date_Published", "Type", "Platform", "Path"]
+dedup_by = "EDB-ID"
+max_records = 200
+max_field_runes = 512
 
 [[emit.facts]]
 kind = "exploit"
