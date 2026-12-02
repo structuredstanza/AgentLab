@@ -955,7 +955,12 @@ class ExportFlagsAndSpillTests(unittest.TestCase):
             proc.wait.return_value = 0
             return proc
 
-        with mock.patch.object(lab, 'ROOT', root), \
+        with mock.patch.multiple(
+            lab,
+            ROOT=root,
+            PROXY_STATE=root / 'proxy-state',
+            STATE_DIR=root / 'state',
+        ), \
                 mock.patch.object(lab, 'guest', return_value=mock.Mock(stdout='llm_records\n')), \
                 mock.patch.object(lab, 'guest_file', return_value=True), \
                 mock.patch.object(lab, 'msb'), \
