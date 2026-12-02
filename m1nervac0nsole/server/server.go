@@ -181,6 +181,8 @@ type Server struct {
 	provCacheMu   sync.Mutex
 	provByProfile map[int64]*provEntry
 	provCacheGen  uint64
+	boundPools    map[int64]boundPoolEntry
+	profChatPools map[int64]uint64
 
 	// llmHealth is the process-wide circuit-breaker state for LLM failover (round-robin).
 	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
@@ -219,6 +221,11 @@ type provEntry struct {
 	cfg  agent.Config
 }
 
+type boundPoolEntry struct {
+	pool *llmpool.Pool
+	gen  uint64
+}
+
 // triggeredRun is one queued P3 trigger fire awaiting its turn for an agent.
 // taskID + mergeable let the drainer coalesce several event triggers (finding/goal)
 // from the SAME task into one conversation before it starts (interval fires don't merge).
@@ -241,7 +248,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
-		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
+		provByProfile:  map[int64]*provEntry{},
+		boundPools:     map[int64]boundPoolEntry{},
+		profChatPools:  map[int64]uint64{},
+		llmHealth:      newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), nativeProxy: newNativeProxy()}
 	agent.ScopePending = func(taskID int64, pattern string, ruleID int64) {
 		t, ok := m.Task(strconv.FormatInt(taskID, 10))
@@ -674,7 +684,8 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 		return nil
 	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
+	chatProv := s.poolForBinding(id, prov, cfg)
+	ca := agent.NewChatAgent(chatProv, cfg.Model, s.m.dir, tx, cfg.CompactionWindow())
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
@@ -690,6 +701,20 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 		ca = ex
 	} else {
 		s.profChatAgents[id] = ca
+		if pool, ok := chatProv.(*llmpool.Pool); ok && pool != nil {
+			if s.profChatPools == nil {
+				s.profChatPools = map[int64]uint64{}
+			}
+			s.profChatPools[id] = generation
+			if s.m != nil {
+				s.m.RegisterLLMPool("profile:"+strconv.FormatInt(id, 10), pool)
+			}
+		} else {
+			delete(s.profChatPools, id)
+			if s.m != nil {
+				s.m.UnregisterLLMPool("profile:" + strconv.FormatInt(id, 10))
+			}
+		}
 	}
 	s.provCacheMu.Unlock()
 	return ca
@@ -703,7 +728,13 @@ func (s *Server) invalidateProfileAgents() {
 	s.profChatAgents = map[int64]*agent.ChatAgent{}
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
+	s.boundPools = map[int64]boundPoolEntry{}
+	s.profChatPools = map[int64]uint64{}
 	s.provCacheMu.Unlock()
+	if s.m != nil {
+		s.m.ClearLLMPoolsByPrefix("profile:")
+		s.m.ClearLLMPoolsByPrefix("binding:")
+	}
 	s.invalidateTaskAgents()
 }
 
@@ -732,6 +763,7 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
+	mux.HandleFunc("GET /api/system/runtime-stats", s.runtimeStats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
 	mux.HandleFunc("GET /api/logs/history", s.getLogsHistory)
 	mux.HandleFunc("GET /api/logs/stream", s.streamLogs)
@@ -1079,6 +1111,108 @@ func (s *Server) Handler() http.Handler {
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "service": "m1nervac0nsole", "version": BuildVersion})
+}
+
+type runtimeTrafficStats struct {
+	Enabled       bool  `json:"enabled"`
+	Recorded      int64 `json:"recorded"`
+	Failed        int64 `json:"failed"`
+	Streamed      int64 `json:"streamed"`
+	WebSockets    int64 `json:"websockets"`
+	SpilledBlobs  int64 `json:"spilled_blobs"`
+	ReserveStops  int64 `json:"reserve_stops"`
+	ActiveStreams int64 `json:"active_streams"`
+	ActiveWS      int64 `json:"active_ws"`
+}
+
+type runtimeLLMPoolStats struct {
+	Name           string `json:"name"`
+	Requests       int64  `json:"requests"`
+	Failovers      int64  `json:"failovers"`
+	Trips          int64  `json:"trips"`
+	HalfOpenProbes int64  `json:"half_open_probes"`
+	Exhausted      int64  `json:"exhausted"`
+}
+
+type runtimeStatsResponse struct {
+	Traffic  runtimeTrafficStats   `json:"traffic"`
+	LLMPools []runtimeLLMPoolStats `json:"llm_pools"`
+}
+
+func (s *Server) pruneStaleServerPools() {
+	var stale []string
+	s.provCacheMu.Lock()
+	gen := s.provCacheGen
+	for id, entry := range s.boundPools {
+		if entry.gen != gen || entry.pool == nil {
+			delete(s.boundPools, id)
+			stale = append(stale, "binding:"+strconv.FormatInt(id, 10))
+		}
+	}
+	for id, pGen := range s.profChatPools {
+		if pGen != gen || s.profChatAgents[id] == nil {
+			delete(s.profChatPools, id)
+			stale = append(stale, "profile:"+strconv.FormatInt(id, 10))
+		}
+	}
+	s.provCacheMu.Unlock()
+	if s.m != nil {
+		for _, key := range stale {
+			s.m.UnregisterLLMPool(key)
+		}
+	}
+}
+
+func (s *Server) runtimeStats(w http.ResponseWriter, r *http.Request) {
+	s.pruneStaleServerPools()
+
+	var tr *traffic.Traffic
+	var trafficEnabled bool
+	var poolMap map[string]llmpool.PoolStats
+	if s.m != nil {
+		tr = s.m.Traffic()
+		trafficEnabled = tr != nil && s.m.TrafficEnabled()
+		poolMap = s.m.LLMPoolStatsSnapshot()
+	}
+	ts := tr.Stats()
+
+	s.cfgMu.Lock()
+	globalProv := s.llmProv
+	s.cfgMu.Unlock()
+	if globalPool, ok := globalProv.(*llmpool.Pool); ok && globalPool != nil {
+		if poolMap == nil {
+			poolMap = map[string]llmpool.PoolStats{}
+		}
+		poolMap["global"] = globalPool.Stats()
+	}
+
+	pools := make([]runtimeLLMPoolStats, 0, len(poolMap))
+	for name, ps := range poolMap {
+		pools = append(pools, runtimeLLMPoolStats{
+			Name:           name,
+			Requests:       ps.Requests,
+			Failovers:      ps.Failovers,
+			Trips:          ps.Trips,
+			HalfOpenProbes: ps.HalfOpenProbes,
+			Exhausted:      ps.Exhausted,
+		})
+	}
+	sort.Slice(pools, func(i, j int) bool { return pools[i].Name < pools[j].Name })
+
+	writeJSON(w, http.StatusOK, runtimeStatsResponse{
+		Traffic: runtimeTrafficStats{
+			Enabled:       trafficEnabled,
+			Recorded:      ts.Recorded,
+			Failed:        ts.Failed,
+			Streamed:      ts.Streamed,
+			WebSockets:    ts.WebSockets,
+			SpilledBlobs:  ts.SpilledBlobs,
+			ReserveStops:  ts.ReserveStops,
+			ActiveStreams: ts.ActiveStreams,
+			ActiveWS:      ts.ActiveWS,
+		},
+		LLMPools: pools,
+	})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
