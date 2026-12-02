@@ -14,6 +14,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/execbox"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
 	"github.com/structuredstanza/norma/agentcore"
 	"github.com/structuredstanza/norma/harness"
 	"github.com/structuredstanza/norma/llm"
@@ -493,6 +494,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// narrowing the tool surface and reducing low-value calls. The remaining default SDK tools (Read/Write/Edit/LS/Bash/Sleep) remain as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = llmrec.WithIntentID(ctx, intent.ID)
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 	ctx = intercept.WithToolAliases(ctx, def.ToolAliases)

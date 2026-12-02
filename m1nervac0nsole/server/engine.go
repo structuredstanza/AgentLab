@@ -16,6 +16,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/agent"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
 	"github.com/structuredstanza/norma/harness"
 	"github.com/structuredstanza/norma/llm"
 )
@@ -1377,6 +1378,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
+	workCtx = llmrec.WithIntentID(workCtx, iid)
 	// nudges are intentionally built outside the model_error rerun loop: the cap on idle-spin continuation is the total for "this intent";
 	// a rerun round should not reset the budget to zero and start over.
 	hooks := steerHooks{
@@ -1645,9 +1647,10 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	uid := intentID
 	e.emitActivity(t, db.Activity{NodeID: &uid, Worker: "user", Kind: "user", Summary: message, Detail: message})
 	release = false // ownership of the admission passes to the goroutine
+	intentCtx := llmrec.WithIntentID(ctx, intentID)
 	go func() {
 		defer e.decInflight(t.ID)
-		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
+		e.runIntent(intentCtx, t, "chat", worker, node, requestID, agentMessage)
 	}()
 	return nil
 }

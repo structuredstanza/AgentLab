@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
@@ -130,6 +131,13 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+type sessionTurnState struct {
+	turnIndex    int
+	lastRecordID int64
+}
+
+var errStreamAborted = errors.New("stream consumer aborted")
+
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
 	inner llm.Provider
@@ -143,6 +151,10 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool // reports whether recording is currently on; nil = always record
 	spillDir        string
+
+	turnMu   sync.Mutex
+	turns    map[string]sessionTurnState
+	insertFn func(*db.LLMRecord) error // nil in production (uses pg.InsertLLMRecord)
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -273,7 +285,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			finished = true
 			if err == nil && !streamDone {
-				err = errors.New("stream consumer aborted")
+				err = errStreamAborted
 			}
 			status := callStatus(ctx, stopReason, err)
 			// Lightweight metering row — always written.
@@ -438,12 +450,38 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 	}
 }
 
+func hasToolUse(msg llm.Message) bool {
+	for _, block := range msg.Content {
+		if block.Type == llm.BlockToolUse {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveVerifierOutcome(ctx context.Context, response llm.Message, stopReason, status string, streamErr error) string {
+	switch {
+	case (ctx != nil && ctx.Err() != nil) || errors.Is(streamErr, errStreamAborted) || errors.Is(streamErr, context.Canceled):
+		return "aborted"
+	case streamErr != nil || status != "ok":
+		return "error"
+	case hasToolUse(response) || stopReason == "tool_use":
+		return "tool_call"
+	default:
+		return "text"
+	}
+}
+
 // record persists one LLM call to PostgreSQL before the provider stream returns.
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
 func (r *Recorder) record(ctx context.Context, session, taskID, worker, reqBody string, capt *Capture, start time.Time, response llm.Message, text, thinking string, usage llm.Usage, stopReason string, streamErr error, status string) {
-	if r.pg == nil {
-		return
+	insert := r.insertFn
+	if insert == nil {
+		if r.pg == nil {
+			return
+		}
+		insert = r.pg.InsertLLMRecord
 	}
 	latency := int(time.Since(start).Milliseconds())
 	errMsg := ""
@@ -461,6 +499,32 @@ func (r *Recorder) record(ctx context.Context, session, taskID, worker, reqBody 
 	}
 	if intentID <= 0 {
 		intentID = parseSessionIntent(session)
+	}
+
+	turnIndex := meta.TurnIndex
+	parentRecordID := meta.ParentRecordID
+	if session != "" {
+		r.turnMu.Lock()
+		if r.turns == nil {
+			r.turns = make(map[string]sessionTurnState)
+		}
+		st := r.turns[session]
+		if turnIndex <= 0 {
+			st.turnIndex++
+			turnIndex = st.turnIndex
+		} else if turnIndex > st.turnIndex {
+			st.turnIndex = turnIndex
+		}
+		if parentRecordID <= 0 {
+			parentRecordID = st.lastRecordID
+		}
+		r.turns[session] = st
+		r.turnMu.Unlock()
+	}
+
+	verifierOutcome := strings.TrimSpace(meta.VerifierOutcome)
+	if verifierOutcome == "" {
+		verifierOutcome = deriveVerifierOutcome(ctx, response, stopReason, status, streamErr)
 	}
 
 	rec := &db.LLMRecord{
@@ -484,13 +548,21 @@ func (r *Recorder) record(ctx context.Context, session, taskID, worker, reqBody 
 		RawRequest:      capt.RawRequest(),
 		RawResponse:     capt.RawResponse(),
 		IntentID:        intentID,
-		TurnIndex:       meta.TurnIndex,
-		ParentRecordID:  meta.ParentRecordID,
-		VerifierOutcome: strings.TrimSpace(meta.VerifierOutcome),
+		TurnIndex:       turnIndex,
+		ParentRecordID:  parentRecordID,
+		VerifierOutcome: verifierOutcome,
 	}
 
-	if err := r.pg.InsertLLMRecord(rec); err != nil {
+	if err := insert(rec); err != nil {
 		log.Printf("[llmrec] insert: %v", err)
+		return
+	}
+	if rec.ID > 0 && session != "" {
+		r.turnMu.Lock()
+		st := r.turns[session]
+		st.lastRecordID = rec.ID
+		r.turns[session] = st
+		r.turnMu.Unlock()
 	}
 }
 

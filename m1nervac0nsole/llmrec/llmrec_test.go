@@ -3,15 +3,16 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/norma/llm"
 	"github.com/structuredstanza/norma/transcript"
-	"github.com/google/uuid"
 )
 
 type completeProvider struct{}
@@ -178,5 +179,217 @@ func TestStreamToolCallsAndWakeTupleHelpers(t *testing.T) {
 	calls, ok := decoded["tool_calls"].([]any)
 	if !ok || len(calls) != 1 {
 		t.Fatalf("tool_calls missing from response_body: %s", raw)
+	}
+}
+
+type scriptedStreamProvider struct {
+	streamFn   func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error]
+	completeFn func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error)
+}
+
+func (p scriptedStreamProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	if p.streamFn != nil {
+		return p.streamFn(ctx, req)
+	}
+	return func(func(llm.StreamEvent, error) bool) {}
+}
+
+func (p scriptedStreamProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if p.completeFn != nil {
+		return p.completeFn(ctx, req)
+	}
+	return completeProvider{}.Complete(ctx, req)
+}
+
+func TestRecorderChainsSessionTurnsAndDerivesVerifierOutcome(t *testing.T) {
+	mode := "tool"
+	prov := scriptedStreamProvider{
+		streamFn: func(_ context.Context, _ llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			return func(yield func(llm.StreamEvent, error) bool) {
+				switch mode {
+				case "tool":
+					if !yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "tu_1", ToolName: "bash"}, nil) {
+						return
+					}
+					if !yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"cmd":"id"}`}, nil) {
+						return
+					}
+					if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+				case "error":
+					yield(llm.StreamEvent{}, errors.New("upstream 502"))
+				case "abort":
+					if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial"}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+				case "text":
+					if !yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "done"}, nil) {
+						return
+					}
+					if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil) {
+						return
+					}
+					yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+				}
+			}
+		},
+	}
+
+	var records []*db.LLMRecord
+	var nextID int64 = 100
+	rec := Wrap(prov, nil, "m", "prof", "", "", nil)
+	rec.insertFn = func(r *db.LLMRecord) error {
+		nextID++
+		r.ID = nextID
+		cp := *r
+		records = append(records, &cp)
+		return nil
+	}
+
+	// Turn 1: Stream tool call on session A with explicit WithIntentID(55).
+	ctxA := WithIntentID(transcript.WithSessionID(context.Background(), "exp3-worker-i12"), 55)
+	for _, err := range rec.Stream(ctxA, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("turn 1 stream: %v", err)
+		}
+	}
+
+	// Turn 2: Complete plain text on session A, chains parent_record_id = 101.
+	if _, _, _, err := rec.Complete(ctxA, llm.CompletionRequest{}); err != nil {
+		t.Fatalf("turn 2 complete: %v", err)
+	}
+
+	// Turn 3: Stream provider error on session A, chains parent_record_id = 102.
+	mode = "error"
+	for _, err := range rec.Stream(ctxA, llm.CompletionRequest{}) {
+		if err == nil {
+			t.Fatal("expected stream error on turn 3")
+		}
+	}
+
+	// Turn 4: Consumer aborts stream early without cancelling ctx.
+	mode = "abort"
+	for ev, err := range rec.Stream(ctxA, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("turn 4 stream: %v", err)
+		}
+		if ev.Type == llm.SETextDelta {
+			break
+		}
+	}
+
+	// Turn 5: Explicit TurnMetadata overrides turn_index, parent_record_id, verifier_outcome.
+	mode = "text"
+	ctxOverride := WithTurnMetadata(ctxA, TurnMetadata{
+		IntentID:        88,
+		TurnIndex:       9,
+		ParentRecordID:  42,
+		VerifierOutcome: "yield_fact",
+	})
+	for _, err := range rec.Stream(ctxOverride, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("turn 5 stream: %v", err)
+		}
+	}
+
+	// Turn 6 on session B (separate session, falls back to parseSessionIntent = 19).
+	ctxB := transcript.WithSessionID(context.Background(), "exp3-worker-i19")
+	for _, err := range rec.Stream(ctxB, llm.CompletionRequest{}) {
+		if err != nil {
+			t.Fatalf("session B stream: %v", err)
+		}
+	}
+
+	if len(records) != 6 {
+		t.Fatalf("recorded %d rows, want 6", len(records))
+	}
+	want := []struct {
+		intentID int64
+		turn     int
+		parent   int64
+		outcome  string
+	}{
+		{intentID: 55, turn: 1, parent: 0, outcome: "tool_call"},
+		{intentID: 55, turn: 2, parent: 101, outcome: "text"},
+		{intentID: 55, turn: 3, parent: 102, outcome: "error"},
+		{intentID: 55, turn: 4, parent: 103, outcome: "aborted"},
+		{intentID: 88, turn: 9, parent: 42, outcome: "yield_fact"},
+		{intentID: 19, turn: 1, parent: 0, outcome: "text"},
+	}
+	for i, w := range want {
+		got := records[i]
+		if got.IntentID != w.intentID || got.TurnIndex != w.turn || got.ParentRecordID != w.parent || got.VerifierOutcome != w.outcome {
+			t.Errorf("record[%d]=(intent=%d turn=%d parent=%d outcome=%q), want (intent=%d turn=%d parent=%d outcome=%q)",
+				i, got.IntentID, got.TurnIndex, got.ParentRecordID, got.VerifierOutcome,
+				w.intentID, w.turn, w.parent, w.outcome)
+		}
+	}
+}
+
+func TestRecorderDBChainingAndInsertID(t *testing.T) {
+	dsn := os.Getenv("M1NERVAC0NSOLE_PG_DSN")
+	if dsn == "" {
+		t.Skip("requires isolated M1NERVAC0NSOLE_PG_DSN")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	if err := pg.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+
+	session := "exp0-worker-i9001-" + uuid.NewString()
+	defer func() {
+		_, _ = pg.Exec(`DELETE FROM llm_records WHERE session_id=$1`, session)
+	}()
+
+	rec := Wrap(completeProvider{}, pg, "fixture", "wake-chain-test", "", "", nil)
+	ctx := WithIntentID(transcript.WithSessionID(t.Context(), session), 9001)
+	if _, _, _, err := rec.Complete(ctx, llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := rec.Complete(ctx, llm.CompletionRequest{}); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := pg.Query(`SELECT id, COALESCE(intent_id,0), COALESCE(turn_index,0), COALESCE(parent_record_id,0), COALESCE(verifier_outcome,'')
+FROM llm_records WHERE session_id=$1 ORDER BY id ASC`, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+
+	type row struct {
+		id, intent, parent int64
+		turn               int
+		outcome            string
+	}
+	var got []row
+	for rows.Next() {
+		var r row
+		if err := rows.Scan(&r.id, &r.intent, &r.turn, &r.parent, &r.outcome); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("got %d rows, want 2", len(got))
+	}
+	if got[0].id <= 0 || got[0].intent != 9001 || got[0].turn != 1 || got[0].parent != 0 || got[0].outcome != "text" {
+		t.Fatalf("first row = %+v", got[0])
+	}
+	if got[1].intent != 9001 || got[1].turn != 2 || got[1].parent != got[0].id || got[1].outcome != "text" {
+		t.Fatalf("second row = %+v (first id=%d)", got[1], got[0].id)
 	}
 }

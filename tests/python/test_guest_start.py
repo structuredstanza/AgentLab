@@ -424,6 +424,36 @@ class AppEnvTests(unittest.TestCase):
         self.assertNotIn('SSLKEYLOGFILE', supervisor.app_env('postgresql://fixture', 'pw'),
                          'a keylog must never be written outside a capture session')
 
+    def test_llm_spill_dir_defaults_and_honors_env_override(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('M1NERVAC0NSOLE_LLM_SPILL_DIR', None)
+            env = supervisor.app_env('postgresql://fixture', 'pw')
+            self.assertEqual(env.get('M1NERVAC0NSOLE_LLM_SPILL_DIR'), '/state/llm-spills')
+        with mock.patch.dict(os.environ, {'M1NERVAC0NSOLE_LLM_SPILL_DIR': '/state/custom-spills'}):
+            env = supervisor.app_env('postgresql://fixture', 'pw')
+            self.assertEqual(env.get('M1NERVAC0NSOLE_LLM_SPILL_DIR'), '/state/custom-spills')
+
+    def test_prepare_dirs_creates_private_llm_spill_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spill = root / 'llm-spills'
+            with mock.patch.multiple(
+                supervisor,
+                STATE=str(root),
+                RUNTIME=str(root / 'runtime'),
+                PG_LOGDIR=str(root / 'runtime/logs/postgres'),
+                M1NERVAC0NSOLE_DATA=str(root / 'm1nervac0nsole'),
+                CAPTURES=str(root / 'captures'),
+                LLM_SPILL_DIR=str(spill),
+                PG_SOCKDIR=str(root / 'pgsock'),
+                PGDATA=str(root / 'pgdata'),
+            ), mock.patch.object(supervisor.pwd, 'getpwnam', return_value=mock.Mock(pw_uid=os.getuid(), pw_gid=os.getgid())), \
+                 mock.patch.object(supervisor.os, 'chown'):
+                (root / 'runtime/logs').mkdir(parents=True)
+                supervisor.prepare_dirs()
+            self.assertTrue(spill.is_dir())
+            self.assertEqual(spill.stat().st_mode & 0o777, 0o700)
+
 class RingSizingTests(unittest.TestCase):
     """The pcap ring must never be able to fill the volume it writes to.
 
