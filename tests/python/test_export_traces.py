@@ -342,46 +342,46 @@ class ToolSchemaAndHistory(ExportTest):
 
 
 class Rejections(ExportTest):
-    def test_failed_status_rejected_with_original_record(self):
-        rec = _record("e1", "", status="error", error="boom")
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual(counts["rejected"], 1)
-        self.assertEqual(rejects[0]["reason"], "status_error")
-        self.assertEqual(rejects[0]["record"], rec)
-
-    def test_missing_raw_response_rejected(self):
-        rec = _record("m1", "", text="x")
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual(rejects[0]["reason"], "missing_raw_response")
-        self.assertEqual(rejects[0]["record"], rec)
-
-    def test_response_mismatch_rejected(self):
-        raw = json.dumps({"content": [{"type": "text", "text": "Real"}], "stop_reason": "end_turn"})
-        rec = _record("x1", raw, text="Different")
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual(rejects[0]["reason"], "response_mismatch")
-        self.assertEqual(rejects[0]["record"], rec)
-
-    def test_truncated_max_tokens_rejected(self):
-        raw = json.dumps({"content": [{"type": "text", "text": "cut"}], "stop_reason": "max_tokens"})
-        rec = _record("t1", raw, text="cut", stop="max_tokens")
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual(rejects[0]["reason"], "truncated_max_tokens")
-        self.assertEqual(rejects[0]["record"], rec)
-
-    def test_malformed_tool_arguments_rejected(self):
-        frames = [
-            {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "bash", "arguments": '{"cmd":'}}]}}]},
-            {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+    def test_rejection_reasons(self):
+        cases = [
+            ("status_error", _record("e1", "", status="error", error="boom")),
+            ("missing_raw_response", _record("m1", "", text="x")),
+            (
+                "response_mismatch",
+                _record(
+                    "x1",
+                    json.dumps({"content": [{"type": "text", "text": "Real"}], "stop_reason": "end_turn"}),
+                    text="Different",
+                ),
+            ),
+            (
+                "truncated_max_tokens",
+                _record(
+                    "t1",
+                    json.dumps({"content": [{"type": "text", "text": "cut"}], "stop_reason": "max_tokens"}),
+                    text="cut",
+                    stop="max_tokens",
+                ),
+            ),
+            (
+                "malformed_tool_arguments",
+                _record(
+                    "p1",
+                    _sse_data([
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "bash", "arguments": '{"cmd":'}}]}}]},
+                        {"choices": [{"delta": {}, "finish_reason": "tool_calls"}]},
+                    ]),
+                    stop="tool_use",
+                ),
+            ),
         ]
-        rec = _record("p1", _sse_data(frames), stop="tool_use")
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual(rejects[0]["reason"], "malformed_tool_arguments")
+        for reason, rec in cases:
+            with self.subTest(reason=reason):
+                counts, train, rejects = self._export([rec])
+                self.assertEqual(train, [])
+                self.assertEqual(counts["rejected"], 1)
+                self.assertEqual(rejects[0]["reason"], reason)
+                self.assertEqual(rejects[0]["record"], rec)
 
     def test_unparseable_line_rejected_verbatim(self):
         counts, train, rejects = self._export(["{not json"])
@@ -1527,30 +1527,33 @@ class NativeTraces(ExportTest):
         counts, train, rejects = self._export([rec])
         self.assertEqual(train, [])
         self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n19", "native_envelope_invalid")])
-    def test_missing_receipt_rejects(self):
-        state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-        counts, train, rejects = self._export([self._native("n4", "claude", state, receipt=None, text="Hi")])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n4", "native_receipt_missing")])
 
-    def test_state_mismatch_rejects(self):
+    def test_native_single_record_rejections(self):
         state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
         other = {"role": "assistant", "content": [{"type": "text", "text": "Other"}]}
-        counts, train, rejects = self._export([self._native("n5", "claude", state, done_state=other, text="Hi")])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n5", "native_state_mismatch")])
-
-    def test_error_stop_rejects(self):
-        state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-        counts, train, rejects = self._export([self._native("n6", "claude", state, stop="error", text="Hi")])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n6", "native_error")])
-
-    def test_missing_done_line_rejects(self):
-        state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-        counts, train, rejects = self._export([self._native("n7", "claude", state, text="Hi", done=False)])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n7", "native_stream_incomplete")])
+        cases = [
+            ("n4", "native_receipt_missing", self._native("n4", "claude", state, receipt=None, text="Hi")),
+            ("n5", "native_state_mismatch", self._native("n5", "claude", state, done_state=other, text="Hi")),
+            ("n6", "native_error", self._native("n6", "claude", state, stop="error", text="Hi")),
+            ("n7", "native_stream_incomplete", self._native("n7", "claude", state, text="Hi", done=False)),
+            (
+                "n9",
+                "native_error",
+                self._native(
+                    "n9",
+                    "claude",
+                    state,
+                    text="Hi",
+                    terminal={"type": "error", "code": "Upstream Down", "message": "x"},
+                ),
+            ),
+            ("n14", "native_stop_unknown", self._native("n14", "claude", state, stop="bogus", text="Hi")),
+        ]
+        for rec_id, reason, rec in cases:
+            with self.subTest(id=rec_id, reason=reason):
+                _, train, rejects = self._export([rec])
+                self.assertEqual(train, [])
+                self.assertEqual([(r["id"], r["reason"]) for r in rejects], [(rec_id, reason)])
 
     def test_refusal_stop_rejects_as_refused_and_stays_archived(self):
         state = {"role": "assistant", "content": [{"type": "thinking", "thinking": "Weighing the request", "signature": "SIG_NATIVE_REFUSED"}, {"type": "text", "text": "No"}]}
@@ -1644,13 +1647,6 @@ class NativeTraces(ExportTest):
         self.assertNotIn("reasoning_tokens", train[0]["metadata"]["usage"])
         self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("u6", "native_usage_invalid")])
 
-    def test_error_line_rejects_as_native_error(self):
-        state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-        rec = self._native("n9", "claude", state, text="Hi", terminal={"type": "error", "code": "Upstream Down", "message": "x"})
-        counts, train, rejects = self._export([rec])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n9", "native_error")])
-
     def test_unknown_line_and_second_terminal_reject(self):
         state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
         extra_done = json.dumps({"type": "done", "response": {}, "state": state, "receipt": "RCPT_OPAQUE", "usage": USAGE, "stop": "end"})
@@ -1671,12 +1667,6 @@ class NativeTraces(ExportTest):
         counts, train, rejects = self._export(recs)
         self.assertEqual(train, [])
         self.assertEqual(sorted((r["id"], r["reason"]) for r in rejects), [("n12", "native_envelope_invalid"), ("n13", "native_receipt_mismatch")])
-
-    def test_unknown_stop_rejects(self):
-        state = {"role": "assistant", "content": [{"type": "text", "text": "Hi"}]}
-        counts, train, rejects = self._export([self._native("n14", "claude", state, stop="bogus", text="Hi")])
-        self.assertEqual(train, [])
-        self.assertEqual([(r["id"], r["reason"]) for r in rejects], [("n14", "native_stop_unknown")])
 
     def test_antigravity_multiple_missing_ids_match_go_and_keep_signed_parts(self):
         state = {"candidates": [

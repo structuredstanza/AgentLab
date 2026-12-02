@@ -306,12 +306,21 @@ func TestAllTrippedStillProbesHead(t *testing.T) {
 }
 
 func TestExhaustedChainReportsClearly(t *testing.T) {
-	a, b := failProv("a", 402), failProv("b", 402)
-	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, NewRegistry(nil, nil))
+	newExhausted := func() *Pool {
+		return New([]*Member{
+			member(1, "a", 10, failProv("a", 402)),
+			member(2, "b", 5, failProv("b", 402)),
+		}, NewRegistry(nil, nil))
+	}
 
-	_, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	_, err := drain(newExhausted().Stream(context.Background(), llm.CompletionRequest{}))
 	if !errors.Is(err, ErrExhausted) {
-		t.Fatalf("err = %v, want it to wrap ErrExhausted", err)
+		t.Fatalf("Stream err = %v, want it to wrap ErrExhausted", err)
+	}
+
+	_, _, _, cerr := newExhausted().Complete(context.Background(), llm.CompletionRequest{})
+	if !errors.Is(cerr, ErrExhausted) {
+		t.Fatalf("Complete err = %v, want it to wrap ErrExhausted", cerr)
 	}
 }
 

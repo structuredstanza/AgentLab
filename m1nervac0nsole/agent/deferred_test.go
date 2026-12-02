@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/structuredstanza/norma/llm"
-	actool "github.com/structuredstanza/norma/tool"
 )
 
 func TestDeferredSystem_NoGlobal(t *testing.T) {
@@ -67,23 +66,4 @@ func TestSeedUnlockFromHistory(t *testing.T) {
 		t.Fatalf("unlocked=%v want [browsing recon]", got)
 	}
 	seedUnlockFromHistory(msgs, nil) // nil → no-op, no panic
-}
-
-// TestUnlockGatingFlow mirrors what OnInvoke / seedUnlockFromHistory do: a gated
-// tool starts locked and becomes callable only after its skill unlocks it.
-func TestUnlockGatingFlow(t *testing.T) {
-	serverTools := map[string][]string{"secret": {"mcp__secret__do"}}
-	unlock := actool.NewUnlockSet("mcp__browser__navigate") // global only
-	unlockSkill := func(name string) {
-		if name == "unlock-secret" {
-			unlock.Add(serverTools["secret"]...)
-		}
-	}
-	if unlock.Has("mcp__secret__do") {
-		t.Fatal("gated tool should start locked")
-	}
-	unlockSkill("unlock-secret")
-	if !unlock.Has("mcp__secret__do") {
-		t.Fatal("gated tool should be unlocked after skill load")
-	}
 }

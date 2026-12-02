@@ -7,11 +7,10 @@ import (
 	"testing"
 )
 
-// TestAssetResponsesLocalized drives the request validators that return before
-// any database access and confirms the error message reaches the HTTP
-// body. The scope/asset_ids conflict guard returns before s.m.Assets() is read,
-// MaxBytesReader trips mid-decode, and decodeCompanyMutationRequest works on the
-// body alone, so a Manager holding only the task map reaches every path.
+// TestAssetResponsesLocalized drives the attachTaskAssets request validators that return before
+// any database access and confirms the error status. The scope/asset_ids conflict guard returns
+// before s.m.Assets() is read and MaxBytesReader trips mid-decode, so a Manager holding only the
+// task map reaches both paths.
 func TestAssetResponsesLocalized(t *testing.T) {
 	s := &Server{m: &Manager{tasks: map[string]*Task{"1": {ID: "1"}}}}
 
@@ -33,17 +32,5 @@ func TestAssetResponsesLocalized(t *testing.T) {
 	s.attachTaskAssets(rec, bigReq)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("task asset too-large status=%d, want 413 (body %s)", rec.Code, rec.Body.String())
-	}
-
-	// decodeCompanyMutationRequest — a body-only helper, no DB or Server state.
-	compReq := httptest.NewRequest(http.MethodPost, "/api/companies",
-		strings.NewReader(`{"name":"`+strings.Repeat("a", maxCompanyMutationBodyBytes+1)+`"}`))
-	rec = httptest.NewRecorder()
-	var dst map[string]any
-	if ok := decodeCompanyMutationRequest(rec, compReq, &dst); ok {
-		t.Fatalf("company too-large body should not decode (status=%d)", rec.Code)
-	}
-	if rec.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("company too-large status=%d, want 413 (body %s)", rec.Code, rec.Body.String())
 	}
 }

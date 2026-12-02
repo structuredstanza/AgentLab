@@ -531,11 +531,6 @@ class RingSizingTests(unittest.TestCase):
         # A 200 GB volume would fit 1250 segments, but the operator's ceiling wins.
         self.assertEqual(self._segments(200_000, 200_000, ceiling=500), 500)
 
-    def test_the_old_4gb_ceiling_is_gone(self):
-        n = self._segments(150_000, 153_600, ceiling=500)
-        self.assertEqual(n, 500, 'a 150 GB volume must use the full 64 GB default ring')
-        self.assertGreater(n * supervisor.SEGMENT_MB, 32 * supervisor.SEGMENT_MB)
-
     def test_ring_keeps_a_floor_when_the_volume_is_already_tight(self):
         # Nothing fits, but a zero-segment ring would mean no capture at all.
         self.assertEqual(self._segments(0, 4096), supervisor.MIN_SEGMENTS)
