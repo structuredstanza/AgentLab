@@ -229,28 +229,6 @@ func TestEmailSendClassifiesSMTPReplies(t *testing.T) {
 	}
 }
 
-func TestEmailValidateReportsMissingFields(t *testing.T) {
-	// The email channel has the most configuration fields, and missing any one of them would only surface at delivery time; confirm each one here
-	// Validation can catch it early. The assertion checks that the error message mentions what is missing.
-	cases := []struct {
-		name string
-		cfg  map[string]any
-	}{
-		{"missing host", map[string]any{"port": float64(25), "from": "a@b.c", "to": []any{"d@e.f"}}},
-		{"missing port", map[string]any{"host": "smtp.example.com"}},
-		{"port out of range", map[string]any{"host": "h", "port": float64(70000), "from": "a@b.c", "to": []any{"d@e.f"}}},
-		{"missing from", map[string]any{"host": "h", "port": float64(25), "to": []any{"d@e.f"}}},
-		{"missing to", map[string]any{"host": "h", "port": float64(25), "from": "a@b.c"}},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := (emailChannel{}).Validate(tc.cfg); err == nil {
-				t.Fatalf("validation should fail: %v", tc.cfg)
-			}
-		})
-	}
-}
-
 // TestEmailConfigTolerance covers tolerance in config reading: in JSONB, numeric values are float64,
 // but users may enter the port as a string in the UI; arrays may also be a single string.
 func TestEmailConfigTolerance(t *testing.T) {

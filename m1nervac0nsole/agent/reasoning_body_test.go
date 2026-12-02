@@ -49,167 +49,188 @@ func decodeJSONObject(t *testing.T, s string) map[string]any {
 	return m
 }
 
-func TestExposeReasoningAnthropicSummarizesThinking(t *testing.T) {
-	cases := []struct {
-		name, body, display string
-	}{
-		{"adaptive", `{"thinking":{"type":"adaptive"}}`, "summarized"},
-		{"enabled with budget", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048}}`, "summarized"},
-		{"caller display kept", `{"thinking":{"type":"adaptive","display":"omitted"}}`, "omitted"},
-		{"budget at minimum", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1024}}`, "summarized"},
-		{"budget below max", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":4095}}`, "summarized"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatAnthropic, tc.body))
-			th, _ := got["thinking"].(map[string]any)
-			if th["display"] != tc.display {
-				t.Fatalf("display=%v want %q", th["display"], tc.display)
+func TestExposeReasoningAnthropic(t *testing.T) {
+	t.Run("summarizes thinking", func(t *testing.T) {
+		for _, tc := range []struct{ name, body, display string }{
+			{"adaptive", `{"thinking":{"type":"adaptive"}}`, "summarized"},
+			{"enabled with budget", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":2048}}`, "summarized"},
+			{"caller display kept", `{"thinking":{"type":"adaptive","display":"omitted"}}`, "omitted"},
+			{"budget at minimum", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1024}}`, "summarized"},
+			{"budget below max", `{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":4095}}`, "summarized"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatAnthropic, tc.body))
+				th, _ := got["thinking"].(map[string]any)
+				if th["display"] != tc.display {
+					t.Fatalf("display=%v want %q", th["display"], tc.display)
+				}
+			})
+		}
+	})
+
+	t.Run("repairs missing budget", func(t *testing.T) {
+		for _, tc := range []struct{ name, body, display string }{
+			{"plain enabled", `{"max_tokens":4096,"thinking":{"type":"enabled"}}`, "summarized"},
+			{"caller display kept", `{"max_tokens":4096,"thinking":{"type":"enabled","display":"omitted"}}`, "omitted"},
+			{"room for one token", `{"max_tokens":1025,"thinking":{"type":"enabled"}}`, "summarized"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatAnthropic, tc.body))
+				th, _ := got["thinking"].(map[string]any)
+				if th["budget_tokens"] != float64(1024) {
+					t.Fatalf("budget_tokens=%v want 1024", th["budget_tokens"])
+				}
+				if th["display"] != tc.display {
+					t.Fatalf("display=%v want %q", th["display"], tc.display)
+				}
+				if want := decodeJSONObject(t, tc.body)["max_tokens"]; got["max_tokens"] != want {
+					t.Fatalf("max_tokens=%v want %v", got["max_tokens"], want)
+				}
+			})
+		}
+	})
+
+	t.Run("leaves unrepairable and non-thinking bodies byte-identical", func(t *testing.T) {
+		for _, body := range []string{
+			`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":512}}`,
+			`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1023}}`,
+			`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":4096}}`,
+			`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":null}}`,
+			`{"max_tokens":1024,"thinking":{"type":"enabled"}}`,
+			`{"max_tokens":512,"thinking":{"type":"enabled"}}`,
+			`{"max_tokens":null,"thinking":{"type":"enabled"}}`,
+			`{"thinking":{"type":"enabled"}}`,
+			`{"thinking":{"type":"disabled"}}`,
+			`{"max_tokens":8,"messages":[]}`,
+			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"}]}]}`,
+		} {
+			if got := runExposeReasoning(t, llm.FormatAnthropic, body); got != body {
+				t.Fatalf("body changed: %s", got)
 			}
+		}
+	})
+}
+
+func TestExposeReasoningResponsesAndChat(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		format  llm.Format
+		body    string
+		wantErr bool
+		check   func(t *testing.T, raw string)
+	}{
+		{
+			name:   "requests summary and encrypted state",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"model":"m","reasoning":{"effort":"medium"}}`,
+			check: func(t *testing.T, raw string) {
+				got := decodeJSONObject(t, raw)
+				r, _ := got["reasoning"].(map[string]any)
+				if r["summary"] != "auto" || r["effort"] != "medium" {
+					t.Fatalf("reasoning=%v", r)
+				}
+				if inc, _ := got["include"].([]any); len(inc) != 1 || inc[0] != responsesEncryptedInclude {
+					t.Fatalf("include=%v", got["include"])
+				}
+			},
+		},
+		{
+			name:   "keeps caller summary and appends include once",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"reasoning":{"effort":"high","summary":"detailed"},"include":["web_search_call.results"]}`,
+			check: func(t *testing.T, raw string) {
+				got := decodeJSONObject(t, raw)
+				r, _ := got["reasoning"].(map[string]any)
+				if r["summary"] != "detailed" {
+					t.Fatalf("summary=%v want detailed", r["summary"])
+				}
+				inc, _ := got["include"].([]any)
+				if len(inc) != 2 || inc[0] != "web_search_call.results" || inc[1] != responsesEncryptedInclude {
+					t.Fatalf("include=%v", inc)
+				}
+			},
+		},
+		{
+			name:   "deduplicates encrypted include",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"]}`,
+			check: func(t *testing.T, raw string) {
+				got := decodeJSONObject(t, raw)
+				if inc, _ := got["include"].([]any); len(inc) != 1 {
+					t.Fatalf("include=%v want encrypted state listed once", inc)
+				}
+			},
+		},
+		{
+			name:   "preserves explicit null summary",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"reasoning":{"effort":"high","summary":null}}`,
+			check: func(t *testing.T, raw string) {
+				got := decodeJSONObject(t, raw)
+				if r, _ := got["reasoning"].(map[string]any); r["summary"] != nil {
+					t.Fatalf("summary=%v want explicit null kept", r["summary"])
+				}
+			},
+		},
+		{
+			name:   "skips summary for effort none",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"reasoning":{"effort":"none"}}`,
+			check: func(t *testing.T, raw string) {
+				got := decodeJSONObject(t, raw)
+				r, _ := got["reasoning"].(map[string]any)
+				if _, set := r["summary"]; set {
+					t.Fatalf("summary=%v want none for effort none", r["summary"])
+				}
+				if inc, _ := got["include"].([]any); len(inc) != 1 {
+					t.Fatalf("include=%v", got["include"])
+				}
+			},
+		},
+		{
+			name:   "rejects non-array include",
+			format: llm.FormatOpenAIResponses,
+			body:   `{"reasoning":{"effort":"low"},"include":"x"}`,
+			wantErr: true,
+		},
+		{
+			name:   "chat format untouched",
+			format: llm.FormatOpenAI,
+			body:   `{"model":"m","thinking":{"type":"enabled"},"reasoning":{"effort":"medium"}}`,
+			check: func(t *testing.T, raw string) {
+				const want = `{"model":"m","thinking":{"type":"enabled"},"reasoning":{"effort":"medium"}}`
+				if raw != want {
+					t.Fatalf("chat body changed: %s", raw)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.wantErr {
+				if _, err := exposeBody(t, tc.format, tc.body); err == nil {
+					t.Fatal("want error")
+				}
+				return
+			}
+			tc.check(t, runExposeReasoning(t, tc.format, tc.body))
 		})
 	}
-}
 
-func TestExposeReasoningAnthropicRepairsMissingBudget(t *testing.T) {
-	cases := []struct {
-		name, body, display string
-	}{
-		{"plain enabled", `{"max_tokens":4096,"thinking":{"type":"enabled"}}`, "summarized"},
-		{"caller display kept", `{"max_tokens":4096,"thinking":{"type":"enabled","display":"omitted"}}`, "omitted"},
-		{"room for one token", `{"max_tokens":1025,"thinking":{"type":"enabled"}}`, "summarized"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatAnthropic, tc.body))
-			th, _ := got["thinking"].(map[string]any)
-			if th["budget_tokens"] != float64(1024) {
-				t.Fatalf("budget_tokens=%v want 1024", th["budget_tokens"])
+	t.Run("adds include without forcing reasoning object", func(t *testing.T) {
+		for _, body := range []string{
+			`{"model":"m","input":"hi"}`,
+			`{"model":"m","input":"hi","reasoning":null}`,
+			`{"input":[{"type":"reasoning","id":"r1","encrypted_content":"x"}]}`,
+		} {
+			got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses, body))
+			if inc, _ := got["include"].([]any); len(inc) != 1 || inc[0] != responsesEncryptedInclude {
+				t.Fatalf("include=%v for %s", got["include"], body)
 			}
-			if th["display"] != tc.display {
-				t.Fatalf("display=%v want %q", th["display"], tc.display)
+			if got["reasoning"] != nil {
+				t.Fatalf("reasoning forced for %s: %v", body, got["reasoning"])
 			}
-			if want := decodeJSONObject(t, tc.body)["max_tokens"]; got["max_tokens"] != want {
-				t.Fatalf("max_tokens=%v want %v", got["max_tokens"], want)
-			}
-		})
-	}
-}
-
-func TestExposeReasoningAnthropicLeavesUnrepairableEnabledBodies(t *testing.T) {
-	for _, body := range []string{
-		`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":512}}`,
-		`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":1023}}`,
-		`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":4096}}`,
-		`{"max_tokens":4096,"thinking":{"type":"enabled","budget_tokens":null}}`,
-		`{"max_tokens":1024,"thinking":{"type":"enabled"}}`,
-		`{"max_tokens":512,"thinking":{"type":"enabled"}}`,
-		`{"max_tokens":null,"thinking":{"type":"enabled"}}`,
-		`{"thinking":{"type":"enabled"}}`,
-	} {
-		if got := runExposeReasoning(t, llm.FormatAnthropic, body); got != body {
-			t.Fatalf("body changed: %s", got)
 		}
-	}
-}
-
-func TestExposeReasoningAnthropicLeavesOtherBodiesByteIdentical(t *testing.T) {
-	for _, body := range []string{
-		`{"thinking":{"type":"disabled"}}`,
-		`{"max_tokens":8,"messages":[]}`,
-		`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"t","signature":"s"}]}]}`,
-	} {
-		if got := runExposeReasoning(t, llm.FormatAnthropic, body); got != body {
-			t.Fatalf("body changed: %s", got)
-		}
-	}
-}
-
-func TestExposeReasoningResponsesRequestsSummaryAndEncryptedState(t *testing.T) {
-	got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses,
-		`{"model":"m","reasoning":{"effort":"medium"}}`))
-	r, _ := got["reasoning"].(map[string]any)
-	if r["summary"] != "auto" || r["effort"] != "medium" {
-		t.Fatalf("reasoning=%v", r)
-	}
-	if inc, _ := got["include"].([]any); len(inc) != 1 || inc[0] != responsesEncryptedInclude {
-		t.Fatalf("include=%v", got["include"])
-	}
-}
-
-func TestExposeReasoningResponsesKeepsCallerValuesAndAppendsOnce(t *testing.T) {
-	got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses,
-		`{"reasoning":{"effort":"high","summary":"detailed"},"include":["web_search_call.results"]}`))
-	r, _ := got["reasoning"].(map[string]any)
-	if r["summary"] != "detailed" {
-		t.Fatalf("summary=%v want detailed", r["summary"])
-	}
-	inc, _ := got["include"].([]any)
-	if len(inc) != 2 || inc[0] != "web_search_call.results" || inc[1] != responsesEncryptedInclude {
-		t.Fatalf("include=%v", inc)
-	}
-
-	got = decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses,
-		`{"reasoning":{"effort":"high"},"include":["reasoning.encrypted_content"]}`))
-	if inc, _ := got["include"].([]any); len(inc) != 1 {
-		t.Fatalf("include=%v want encrypted state listed once", inc)
-	}
-	got = decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses,
-		`{"reasoning":{"effort":"high","summary":null}}`))
-	if r, _ := got["reasoning"].(map[string]any); r["summary"] != nil {
-		t.Fatalf("summary=%v want explicit null kept", r["summary"])
-	}
-}
-
-func TestExposeReasoningResponsesRequestsEncryptedStateWithoutSummaryOnDisabled(t *testing.T) {
-	const body = `{"model":"m","input":"hi"}`
-	got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses, body))
-	if inc, _ := got["include"].([]any); len(inc) != 1 || inc[0] != responsesEncryptedInclude {
-		t.Fatalf("include=%v", got["include"])
-	}
-	if got["reasoning"] != nil {
-		t.Fatalf("reasoning forced: %v", got["reasoning"])
-	}
-}
-
-func TestExposeReasoningResponsesRejectsNonArrayInclude(t *testing.T) {
-	if _, err := exposeBody(t, llm.FormatOpenAIResponses,
-		`{"reasoning":{"effort":"low"},"include":"x"}`); err == nil {
-		t.Fatal("want error for non-array include")
-	}
-}
-
-func TestExposeReasoningChatIsUntouched(t *testing.T) {
-	const body = `{"model":"m","thinking":{"type":"enabled"},"reasoning":{"effort":"medium"}}`
-	if got := runExposeReasoning(t, llm.FormatOpenAI, body); got != body {
-		t.Fatalf("chat body changed: %s", got)
-	}
-}
-
-func TestExposeReasoningResponsesAddsIncludeWithoutReasoningObject(t *testing.T) {
-	for _, body := range []string{
-		`{"model":"m","input":"hi"}`,
-		`{"model":"m","input":"hi","reasoning":null}`,
-		`{"input":[{"type":"reasoning","id":"r1","encrypted_content":"x"}]}`,
-	} {
-		got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses, body))
-		if inc, _ := got["include"].([]any); len(inc) != 1 || inc[0] != responsesEncryptedInclude {
-			t.Fatalf("include=%v for %s", got["include"], body)
-		}
-		if got["reasoning"] != nil {
-			t.Fatalf("reasoning forced for %s: %v", body, got["reasoning"])
-		}
-	}
-}
-
-func TestExposeReasoningResponsesSkipsSummaryForEffortNone(t *testing.T) {
-	got := decodeJSONObject(t, runExposeReasoning(t, llm.FormatOpenAIResponses, `{"reasoning":{"effort":"none"}}`))
-	r, _ := got["reasoning"].(map[string]any)
-	if _, set := r["summary"]; set {
-		t.Fatalf("summary=%v want none for effort none", r["summary"])
-	}
-	if inc, _ := got["include"].([]any); len(inc) != 1 {
-		t.Fatalf("include=%v", got["include"])
-	}
+	})
 }
 
 // The raw capture must hold the rewritten bytes that were actually sent.

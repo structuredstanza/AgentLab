@@ -278,6 +278,7 @@ func TestChannelValidateReportsMissingFields(t *testing.T) {
 		{KindTelegram, map[string]any{"bot_token": "t"}, "Chat ID"},
 		{KindEmail, map[string]any{}, "SMTP"},
 		{KindEmail, map[string]any{"host": "h"}, "port"},
+		{KindEmail, map[string]any{"host": "h", "port": float64(70000), "from": "a@b.c", "to": []any{"d@e.f"}}, "port"},
 		{KindEmail, map[string]any{"host": "h", "port": 587, "from": "f"}, "recipient"},
 	}
 	for _, tc := range cases {

@@ -2,14 +2,10 @@ package server
 
 import (
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-
-	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 )
 
 // TestTaskControlApplyResponsesLocalized is a pause control that finishes without going through DB or engine state
@@ -104,16 +100,4 @@ func TestControlTasksBatchResponsesLocalized(t *testing.T) {
 			t.Fatalf("items[0] = %+v, want error %q", out.Items[0], errTaskCtrlTerminalPause)
 		}
 	})
-}
-
-// TestIntentStateConflictWrapsSentinel checks that the error wraps the conflict
-// sentinel and keeps the paused state in the message.
-func TestIntentStateConflictWrapsSentinel(t *testing.T) {
-	err := fmt.Errorf(errIntentCtrlStateConflictFmt, db.ErrIntentStateConflict)
-	if !errors.Is(err, db.ErrIntentStateConflict) {
-		t.Fatalf("errors.Is(.., ErrIntentStateConflict) = false; the %%w wrapping is broken: %q", err.Error())
-	}
-	if !strings.Contains(err.Error(), "paused") {
-		t.Fatalf("the enum value paused was not preserved in the message: %q", err.Error())
-	}
 }

@@ -34,22 +34,18 @@ func TestDecodeConversationRequestTooLargeLocalized(t *testing.T) {
 	}
 }
 
-// TestConversationDefaultTitlesLocalized checks that the two default titles differ, since the auto-title branch keys on convDefaultTitle.
-func TestConversationDefaultTitlesLocalized(t *testing.T) {
-	if convDefaultTitle == convAttachmentTitle {
-		t.Fatal("the default title and the attachment default title must not be the same")
-	}
-}
-
 // TestIsDefaultConversationTitle pins the judgment of the automatic title branch. The generated default
-// (convDefaultTitle) and empty titles are eligible for automatic titling and are not user-chosen titles. Generated
-// This guards against a regression where the default value and the sentinel are the same constant, so the two drift apart and the automatic title never gets applied.
+// (convDefaultTitle) and empty titles are eligible for automatic titling and are not user-chosen titles or
+// the attachment-message default title.
 func TestIsDefaultConversationTitle(t *testing.T) {
 	if !isDefaultConversationTitle("") {
 		t.Fatal("an empty title must be eligible for auto-titling")
 	}
 	if !isDefaultConversationTitle(convDefaultTitle) {
 		t.Fatalf("the generated default %q must be eligible for auto-titling", convDefaultTitle)
+	}
+	if isDefaultConversationTitle(convAttachmentTitle) {
+		t.Fatalf("the attachment default %q must not be treated as a default title", convAttachmentTitle)
 	}
 	if isDefaultConversationTitle("user-chosen title") {
 		t.Fatal("a user-chosen title must not be eligible for auto-titling")

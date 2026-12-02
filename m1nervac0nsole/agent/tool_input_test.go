@@ -44,99 +44,80 @@ func TestToolInputLeavesValidInputAlone(t *testing.T) {
 	}
 }
 
-// Unparseable bytes cannot be salvaged, so the empty object is sent: a no-argument
+// Empty or unparseable bytes cannot be salvaged, so the empty object is sent: a no-argument
 // call is recoverable, an unparseable one wedges the task.
 func TestToolInputFallsBackToAnObject(t *testing.T) {
-	for _, raw := range []string{``, `null`, `{broken`, `{"a":`} {
-		if got := toolInput(json.RawMessage(raw)); string(got) != "{}" {
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(``), json.RawMessage(`null`), json.RawMessage(`{broken`), json.RawMessage(`{"a":`)} {
+		if got := toolInput(raw); string(got) != "{}" {
 			t.Errorf("toolInput(%q) = %q, want {}", raw, got)
 		}
 	}
 }
 
-// An empty input is the normal shape for a no-argument tool.
-func TestToolInputEmptyBecomesAnObject(t *testing.T) {
-	if got := toolInput(nil); string(got) != "{}" {
-		t.Errorf("toolInput(nil) = %q", got)
-	}
-}
-
-// The repair has to happen on the way out too: a history entry stored before this
-// guard existed must still produce a request the upstream accepts.
-func TestLocalEncodeInputRepairsAStoredToolCall(t *testing.T) {
-	p := &nativeProvider{provider: "custom", model: "m"}
-	req := llm.CompletionRequest{
-		Messages: []llm.Message{
-			{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "go"}}},
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
-				Type: llm.BlockToolUse, ID: "c1", Name: "list_assets",
-				Input: json.RawMessage(`{"a":1}{"b":2}`),
-			}}},
+// The repair has to happen on the way out too: a stored malformed or empty-arg tool call
+// must still produce a request the upstream accepts.
+func TestLocalEncodeInputRepairsToolCalls(t *testing.T) {
+	cases := []struct {
+		name      string
+		messages  []llm.Message
+		wantExact string
+	}{
+		{
+			name: "concatenated objects",
+			messages: []llm.Message{
+				{Role: llm.RoleUser, Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "go"}}},
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+					Type: llm.BlockToolUse, ID: "c1", Name: "list_assets",
+					Input: json.RawMessage(`{"a":1}{"b":2}`),
+				}}},
+			},
+		},
+		{
+			name: "empty arguments",
+			messages: []llm.Message{
+				{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
+					Type: llm.BlockToolUse, ID: "c1", Name: "noargs",
+				}}},
+			},
+			wantExact: "{}",
 		},
 	}
-	raw, err := p.encodeInput(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body struct {
-		Messages []struct {
-			ToolCalls []struct {
-				Function struct {
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, m := range body.Messages {
-		for _, c := range m.ToolCalls {
-			found = true
-			if !json.Valid([]byte(c.Function.Arguments)) {
-				t.Errorf("invalid arguments reached the wire: %q", c.Function.Arguments)
-			}
-		}
-	}
-	if !found {
-		t.Fatal("tool call missing from the encoded body")
-	}
-}
 
-// A no-argument call must carry an object, not an empty string: the local server's
-// chat template fails parsing it before the model runs.
-func TestLocalEncodeInputGivesEmptyArgumentsAnObject(t *testing.T) {
 	p := &nativeProvider{provider: "custom", model: "m"}
-	req := llm.CompletionRequest{
-		Messages: []llm.Message{
-			{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{
-				Type: llm.BlockToolUse, ID: "c1", Name: "noargs",
-			}}},
-		},
-	}
-	raw, err := p.encodeInput(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var body struct {
-		Messages []struct {
-			ToolCalls []struct {
-				Function struct {
-					Arguments string `json:"arguments"`
-				} `json:"function"`
-			} `json:"tool_calls"`
-		} `json:"messages"`
-	}
-	if err := json.Unmarshal(raw, &body); err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range body.Messages {
-		for _, c := range m.ToolCalls {
-			if c.Function.Arguments != "{}" {
-				t.Errorf("arguments = %q, want {}", c.Function.Arguments)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := p.encodeInput(llm.CompletionRequest{Messages: tc.messages})
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			var body struct {
+				Messages []struct {
+					ToolCalls []struct {
+						Function struct {
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"messages"`
+			}
+			if err := json.Unmarshal(raw, &body); err != nil {
+				t.Fatal(err)
+			}
+			found := false
+			for _, m := range body.Messages {
+				for _, c := range m.ToolCalls {
+					found = true
+					if !json.Valid([]byte(c.Function.Arguments)) {
+						t.Errorf("invalid arguments reached the wire: %q", c.Function.Arguments)
+					}
+					if tc.wantExact != "" && c.Function.Arguments != tc.wantExact {
+						t.Errorf("arguments = %q, want %s", c.Function.Arguments, tc.wantExact)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("tool call missing from the encoded body")
+			}
+		})
 	}
 }
 
