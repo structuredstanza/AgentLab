@@ -31,7 +31,7 @@ DB integration tests in `agent`, `config`, `db`, `enrich`, `evidence`, `guard`, 
 
 ### Deliberately not moved
 
-`useragent/useragent_test.go` resets the package's private `value`, `loaded`, and `mu` state
+`useragent/test_useragent_test.go` resets the package's private `value`, `loaded`, and `mu` state
 between cases. `Set("")` cannot substitute because it is a no-op, and the symbols are
 unexported, so an external test package cannot reach them. Keeping it beside the code is
 the honest option; rewriting it would mean subprocess isolation for the same assertion.

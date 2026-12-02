@@ -90,7 +90,7 @@ python3 deployment/verify_learning.py --training-dir <out> [--require-pairs --re
 ## Code Conventions & Common Patterns
 
 **Go**
-- Files `snake_case.go`; tests colocated as `*_test.go` with a per-package `testmain_test.go`. Exported identifiers carry doc comments that explain *why* and often cite design-doc sections.
+- Files `snake_case.go`; first-party Go tests are prefixed with `test_` (`test_*_test.go`) with a per-package `test_testmain_test.go`. Exported identifiers carry doc comments that explain *why* and often cite design-doc sections.
 - Errors: `fmt.Errorf("context: %w", err)`, package sentinels (`db.ErrIntentStateConflict`, `llmpool.ErrExhausted`), SQLSTATE inspection via `errors.As(err, &pgErr)`. HTTP responses only through `writeJSON` / `writeErr` (`server/server.go:4319`).
 - Cancellation: `context.Context` first everywhere; long runs use `context.WithCancelCause` plus a named `agent.AbortCause`; read it back with `agent.AbortReason(ctx)`.
 - Concurrency: goroutine-per-role with `WaitGroup`/routine registry; `sync.RWMutex` over lifecycle state, `sync.Map`/`atomic` for hot counters; channel + timer debounce (800 ms planner wake) and `Task.workWake` broadcast (`waitWakeOrTimer`) instead of polling.

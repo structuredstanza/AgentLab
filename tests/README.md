@@ -33,7 +33,7 @@ When `M1NERVAC0NSOLE_PG_DSN` is unset, `tests/run.sh` prints a warning because m
 
 ## Why most Go tests are not in this directory
 
-Go requires white-box test files (`package db`, `package server`, ...) to reside in the same directory as the package they test so they can call unexported helpers directly. Black-box tests (`package foo_test`) that exercise only exported APIs live in [`m1nervac0nsole/tests/go/`](../m1nervac0nsole/tests/README.md).
+Go requires white-box test files (`package db`, `package server`, ...) to reside in the same directory as the package they test so they can call unexported helpers directly. First-party Go test files use the `test_*_test.go` naming prefix so they group together in directory listings; black-box tests (`package foo_test`) that exercise only exported APIs live in [`m1nervac0nsole/tests/go/`](../m1nervac0nsole/tests/README.md).
 
 ## Index
 
