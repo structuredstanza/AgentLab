@@ -22,6 +22,7 @@ import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parent
+DEPLOYMENT = ROOT / 'deployment'
 MSB = ROOT / '.venv/bin/msb'
 NAME = 'm1nervac0nsole-agentlab-egress-20261104t0030z'
 URL = 'http://127.0.0.1:8787'
@@ -792,7 +793,36 @@ def prunable_segments(entries):
             if Path(segment['source']).name not in ACTIVE_STREAMS]
 
 
-def export():
+def _deployment_script(name):
+    candidate = ROOT / 'deployment' / name
+    return candidate if candidate.exists() else DEPLOYMENT / name
+
+
+def verify_exported_learning(training_dir, raw_dir, *, require_pairs=False, require_replay=False):
+    """Run deployment/verify_learning.py against exported training and raw directories."""
+    cmd = [
+        sys.executable,
+        str(_deployment_script('verify_learning.py')),
+        '--training-dir', str(training_dir),
+        '--raw-dir', str(raw_dir),
+    ]
+    if require_pairs:
+        cmd.append('--require-pairs')
+    if require_replay:
+        cmd.append('--require-replay')
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        report = json.loads(proc.stdout) if proc.stdout.strip() else {}
+    except ValueError:
+        report = {'raw_stdout': proc.stdout.strip()}
+    if proc.returncode != 0:
+        detail = report.get('detail') if isinstance(report, dict) else None
+        detail = detail or proc.stderr.strip() or proc.stdout.strip() or f'exit {proc.returncode}'
+        raise RuntimeError(f'Learning verification failed (exit {proc.returncode}): {detail}')
+    return report
+
+
+def export(*, pairs=False, max_per_task=0, max_per_prompt=0, anchor_ratio=0.0, verify_learning=False):
     """Write one complete export, or leave no directory behind at all.
 
     A half-written export is not evidence of anything and a later `prune` must
@@ -806,14 +836,21 @@ def export():
     except FileExistsError:
         raise RuntimeError(f'Export already exists: {output}') from None
     try:
-        summary = write_export(output)
+        summary = write_export(
+            output,
+            pairs=pairs,
+            max_per_task=max_per_task,
+            max_per_prompt=max_per_prompt,
+            anchor_ratio=anchor_ratio,
+            verify_learning=verify_learning,
+        )
     except BaseException:
         shutil.rmtree(output, ignore_errors=True)
         raise
     print(json.dumps(summary, indent=2))
 
 
-def write_export(output):
+def write_export(output, *, pairs=False, max_per_task=0, max_per_prompt=0, anchor_ratio=0.0, verify_learning=False):
     """Write every artifact and the manifest below output; return the summary."""
     raw = output / 'raw'
     raw.mkdir(mode=0o700)
@@ -916,9 +953,28 @@ def write_export(output):
     # written, and `prune` re-checks each hash before it deletes anything.
     manifest['prunable'] = prunable_segments((host_events, provider_proxy_traffic))
     shutil.copyfile(ROOT / 'deployment/sandbox.yaml', raw / 'sandbox.yaml')
-    sys.path.insert(0, str(ROOT / 'deployment'))
+    deploy_dir = _deployment_script('export_traces.py').parent
+    if str(deploy_dir) not in sys.path:
+        sys.path.insert(0, str(deploy_dir))
     import export_traces
-    manifest['training'] = export_traces.export(raw, output / 'training')
+    export_kwargs = {
+        'pairs': pairs,
+        'max_per_task': max_per_task,
+        'max_per_prompt': max_per_prompt,
+        'anchor_ratio': anchor_ratio,
+    }
+    spill_dir = raw / 'llm-spills'
+    if spill_dir.is_dir():
+        export_kwargs['spill_dir'] = str(spill_dir)
+    manifest['training'] = export_traces.export(raw, output / 'training', **export_kwargs)
+    if verify_learning:
+        replay_active = bool(pairs or max_per_task > 0 or max_per_prompt > 0 or anchor_ratio > 0)
+        manifest['learning_verification'] = verify_exported_learning(
+            output / 'training',
+            raw,
+            require_pairs=pairs,
+            require_replay=replay_active,
+        )
     manifest['table_rows'] = counts
     manifest['completed_at'] = now()
     hashes = {}
@@ -928,7 +984,10 @@ def write_export(output):
                 hashes[str(path.relative_to(output))] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest['sha256'] = hashes
     (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
-    return {'export': str(output), 'table_rows': counts, 'training': manifest['training']}
+    summary = {'export': str(output), 'table_rows': counts, 'training': manifest['training']}
+    if verify_learning:
+        summary['learning_verification'] = manifest['learning_verification']
+    return summary
 
 
 def verify_export(output):
@@ -995,11 +1054,22 @@ def prune(export_id, dry_run=False):
     return targets
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
-    for name in ('stop', 'status', 'export'):
+    for name in ('stop', 'status'):
         sub.add_parser(name)
+    exp = sub.add_parser('export', help='Export guest database, captures, and training traces')
+    exp.add_argument('--pairs', action='store_true',
+                     help='curate DPO/ORPO contrastive pairs into training/pairs.jsonl')
+    exp.add_argument('--max-per-task', type=int, default=0,
+                     help='cap exported live samples per task_id (0 = unlimited)')
+    exp.add_argument('--max-per-prompt', type=int, default=0,
+                     help='cap exported live samples per normalized prompt digest (0 = unlimited)')
+    exp.add_argument('--anchor-ratio', type=float, default=0.0,
+                     help='target fraction of replay anchor samples (0..1)')
+    exp.add_argument('--verify-learning', action='store_true',
+                     help='run deployment/verify_learning.py against the exported training and raw directories')
     sub.add_parser('build', help='Rebuild the guest binary, skills and scripts that /dist carries')
     image = sub.add_parser('image-build',
                            help='Build the image tag sandbox.yaml names as <tag>-candidate; no VM change')
@@ -1020,7 +1090,7 @@ def main():
     cut.add_argument('export_id', help='export directory name under exports/')
     cut.add_argument('--dry-run', action='store_true',
                      help='list what would be deleted and change nothing')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.action == 'start':
         start(args.vpn, args.state_quota_gb)
     elif args.action == 'build':
@@ -1045,7 +1115,13 @@ def main():
     elif args.action == 'exec':
         return execute(args.command)
     elif args.action == 'export':
-        export()
+        export(
+            pairs=args.pairs,
+            max_per_task=args.max_per_task,
+            max_per_prompt=args.max_per_prompt,
+            anchor_ratio=args.anchor_ratio,
+            verify_learning=args.verify_learning,
+        )
     elif args.action == 'prune':
         prune(args.export_id, args.dry_run)
     return 0

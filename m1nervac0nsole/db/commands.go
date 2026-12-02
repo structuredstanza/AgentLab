@@ -222,17 +222,17 @@ func (d *DB) EnsureLLMRecordsTable() error {
 	return tx.Commit()
 }
 
-// InsertLLMRecord stores one LLM call record.
+// InsertLLMRecord stores one LLM call record and populates r.ID.
 func (d *DB) InsertLLMRecord(r *LLMRecord) error {
-	_, err := d.Exec(`
+	return d.QueryRow(`
 INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response, intent_id, turn_index, parent_record_id, verifier_outcome)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+RETURNING id`,
 		r.Model, nullIfEmpty(r.ProfileName), r.SessionID, nullIfEmpty(r.TaskID), nullIfEmpty(r.Worker),
 		r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
 		r.Status, nullIfEmpty(r.Error), nullIfEmpty(r.RequestBody), nullIfEmpty(r.ResponseBody),
 		nullIfEmpty(r.RawRequest), nullIfEmpty(r.RawResponse),
-		nullIfZero64(r.IntentID), nullIfZeroInt(r.TurnIndex), nullIfZero64(r.ParentRecordID), nullIfEmpty(r.VerifierOutcome))
-	return err
+		nullIfZero64(r.IntentID), nullIfZeroInt(r.TurnIndex), nullIfZero64(r.ParentRecordID), nullIfEmpty(r.VerifierOutcome)).Scan(&r.ID)
 }
 
 // ListLLMRecords returns paginated LLM records with optional filters.

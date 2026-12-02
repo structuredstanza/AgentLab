@@ -51,6 +51,7 @@ host    all   all   127.0.0.1/32  scram-sha-256
 """
 M1NERVAC0NSOLE_DATA = f"{STATE}/m1nervac0nsole"
 CAPTURES = f"{STATE}/captures"
+LLM_SPILL_DIR = f"{STATE}/llm-spills"
 ADMIN_SECRET = "/run/secrets/agentlab-admin"
 DIST = "/dist"
 # ./lab build stages the host build here (read-only mount). The image's baked
@@ -310,15 +311,21 @@ def acquire_lock():
     return fd  # kept open by the caller for the process lifetime
 
 
+def llm_spill_dir():
+    return os.environ.get("M1NERVAC0NSOLE_LLM_SPILL_DIR", "").strip() or LLM_SPILL_DIR
+
+
 def prepare_dirs():
     pw = pwd.getpwnam("postgres")
-    for d in (RUNTIME, f"{RUNTIME}/secrets", PG_LOGDIR, M1NERVAC0NSOLE_DATA, CAPTURES, PG_SOCKDIR, PGDATA):
+    spill_dir = llm_spill_dir()
+    for d in (RUNTIME, f"{RUNTIME}/secrets", PG_LOGDIR, M1NERVAC0NSOLE_DATA, CAPTURES, spill_dir, PG_SOCKDIR, PGDATA):
         os.makedirs(d, exist_ok=True)
     for parent in (STATE, RUNTIME, f"{RUNTIME}/logs"):
         os.chmod(parent, 0o711)  # PostgreSQL needs traversal; host AgentLab remains private.
     os.chmod(PG_LOGDIR, 0o700)
     os.chmod(f"{RUNTIME}/secrets", 0o700)
     os.chmod(CAPTURES, 0o700)
+    os.chmod(spill_dir, 0o700)
     for d in (PG_LOGDIR, PG_SOCKDIR, PGDATA):
         os.chown(d, pw.pw_uid, pw.pw_gid)
     os.chmod(PG_SOCKDIR, 0o775)
@@ -505,6 +512,7 @@ def app_env(dsn, admin_pw, keylog=None):
         # stops spooling at the same floor the packet ring keeps free.
         "M1NERVAC0NSOLE_CAPTURE_RESERVE_MB": str(CAPTURE_RESERVE_MB),
         "M1NERVAC0NSOLE_CAPTURE_RESERVE_PCT": str(CAPTURE_RESERVE_PCT),
+        "M1NERVAC0NSOLE_LLM_SPILL_DIR": llm_spill_dir(),
     }
     env.update({
         "M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS": str(MAX_SCANS),

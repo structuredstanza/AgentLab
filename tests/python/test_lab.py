@@ -811,6 +811,40 @@ class GuestExportRootsTests(unittest.TestCase):
         self.assertIn('logs/postgres.log', names)
         self.assertEqual([name for name in names if 'egress/' in name or name.endswith('.key')], [])
 
+    def test_export_copies_llm_spills_only_when_non_empty(self):
+        path = Path(__file__).resolve().parents[2] / 'deployment/guest-export.py'
+        loader = importlib.machinery.SourceFileLoader('guest_export_spills', str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        self.assertIn((module.STATE / 'llm-spills', 'llm-spills'), module.OPTIONAL_ROOTS)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            for directory in ('m1nervac0nsole', 'captures', 'llm-spills'):
+                (state / directory).mkdir(parents=True)
+            module.ROOTS = [(state / 'm1nervac0nsole', 'application'),
+                            (state / 'captures', 'captures')]
+            module.OPTIONAL_ROOTS = [(state / 'llm-spills', 'llm-spills')]
+            module.EXTRA_FILES = []
+
+            empty_stream = io.BytesIO()
+            with mock.patch.object(module.sys, 'stdout', mock.Mock(buffer=empty_stream)):
+                module.main()
+            empty_names = tarfile.open(fileobj=io.BytesIO(empty_stream.getvalue())).getnames()
+            self.assertEqual([n for n in empty_names if n.startswith('llm-spills')], [])
+
+            (state / 'llm-spills' / 'abcd1234.raw').write_bytes(b'data: spilled\n')
+            full_stream = io.BytesIO()
+            with mock.patch.object(module.sys, 'stdout', mock.Mock(buffer=full_stream)):
+                module.main()
+            with tarfile.open(fileobj=io.BytesIO(full_stream.getvalue())) as tar:
+                names = tar.getnames()
+                self.assertIn('llm-spills/abcd1234.raw', names)
+                member = tar.getmember('llm-spills/abcd1234.raw')
+                self.assertEqual(member.mode & 0o777, 0o600)
+                self.assertEqual(tar.extractfile(member).read(), b'data: spilled\n')
+
 
 class StartAndExecuteHardeningTests(unittest.TestCase):
     def test_start_fails_fast_when_guest_supervisor_exits(self):
@@ -864,6 +898,140 @@ class StartAndExecuteHardeningTests(unittest.TestCase):
             lines = [json.loads(line) for line in (root / lab.HOST_EVENTS).read_text().splitlines()]
             self.assertEqual([line['kind'] for line in lines], ['command_start', 'command_exit'])
             self.assertEqual(lines[1]['exit_code'], -15)
+
+
+class ExportFlagsAndSpillTests(unittest.TestCase):
+    def _run_write_export(self, root, *, with_spills=False, **export_kwargs):
+        output = root / 'exports' / '20261202T000000Z'
+        output.mkdir(parents=True)
+        (root / 'deployment').mkdir(exist_ok=True)
+        (root / 'deployment/provenance.json').write_text('{"reasoning_profiles":{}}')
+        (root / 'deployment/sandbox.yaml').write_text('image: test\n')
+
+        record = {
+            'id': 1,
+            'model': 'gpt-test',
+            'profile_name': 'default',
+            'session_id': 'exp1-worker-i1',
+            'task_id': '1',
+            'worker': 'worker',
+            'status': 'ok',
+            'intent_id': 1,
+            'turn_index': 1,
+            'verifier_outcome': 'text',
+            'request_body': json.dumps({
+                'system': ['sys'],
+                'messages': [{'role': 'user', 'content': [{'type': 'text', 'text': 'hi'}]}],
+            }),
+            'response_body': json.dumps({
+                'text': 'hello',
+                'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 3, 'output_tokens': 2, 'cache_read_tokens': 0, 'cache_write_tokens': 0},
+            }),
+            'raw_request': json.dumps({'model': 'gpt-test', 'messages': [{'role': 'user', 'content': 'hi'}]}),
+            'raw_response': json.dumps({
+                'choices': [{'message': {'role': 'assistant', 'content': 'hello'}, 'finish_reason': 'stop'}]
+            }),
+        }
+
+        real_popen = subprocess.Popen
+
+        def fake_popen(cmd, **kwargs):
+            if len(cmd) >= 2 and str(cmd[1]).endswith('verify_learning.py'):
+                return real_popen(cmd, **kwargs)
+            proc = mock.Mock()
+            if '-c' in cmd:
+                payload = json.dumps({'table': 'llm_records', 'row': record}) + '\n'
+                proc.stdout = io.StringIO(payload)
+            else:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode='w') as tar:
+                    if with_spills:
+                        data = b'data: ok\n'
+                        info = tarfile.TarInfo('llm-spills/abc.raw')
+                        info.size = len(data)
+                        tar.addfile(info, io.BytesIO(data))
+                proc.stdout = io.BytesIO(buf.getvalue())
+            proc.wait.return_value = 0
+            return proc
+
+        with mock.patch.object(lab, 'ROOT', root), \
+                mock.patch.object(lab, 'guest', return_value=mock.Mock(stdout='llm_records\n')), \
+                mock.patch.object(lab, 'guest_file', return_value=True), \
+                mock.patch.object(lab, 'msb'), \
+                mock.patch.object(lab.subprocess, 'Popen', side_effect=fake_popen):
+            return output, lab.write_export(output, **export_kwargs)
+
+    def test_cli_parses_export_curation_and_verify_flags(self):
+        with mock.patch.object(lab, 'export') as exp:
+            rc = lab.main([
+                'export',
+                '--pairs',
+                '--max-per-task', '5',
+                '--max-per-prompt', '2',
+                '--anchor-ratio', '0.25',
+                '--verify-learning',
+            ])
+        self.assertEqual(rc, 0)
+        exp.assert_called_once_with(
+            pairs=True,
+            max_per_task=5,
+            max_per_prompt=2,
+            anchor_ratio=0.25,
+            verify_learning=True,
+        )
+
+    def test_write_export_autopasses_spill_dir_only_when_present_and_runs_verify_learning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_export_traces = lab.DEPLOYMENT / 'export_traces.py'
+            loader = importlib.machinery.SourceFileLoader('real_export_traces', str(real_export_traces))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            et_mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(et_mod)
+
+            seen_kwargs = []
+
+            def spy_export(*args, **kwargs):
+                seen_kwargs.append(kwargs)
+                return et_mod.export(*args, **kwargs)
+
+            with mock.patch.dict(lab.sys.modules, {'export_traces': mock.Mock(export=spy_export)}):
+                out_no_spill, summary1 = self._run_write_export(root / 'case1', with_spills=False)
+            self.assertNotIn('spill_dir', seen_kwargs[0])
+            self.assertNotIn('learning_verification', summary1)
+            self.assertTrue((out_no_spill / 'training/train.jsonl').is_file())
+
+            seen_kwargs.clear()
+            with mock.patch.dict(lab.sys.modules, {'export_traces': mock.Mock(export=spy_export)}):
+                out_with_spill, summary2 = self._run_write_export(
+                    root / 'case2',
+                    with_spills=True,
+                    pairs=True,
+                    max_per_task=4,
+                    max_per_prompt=2,
+                    anchor_ratio=0.1,
+                    verify_learning=True,
+                )
+            self.assertEqual(seen_kwargs[0].get('spill_dir'), str(out_with_spill / 'raw/llm-spills'))
+            self.assertTrue(seen_kwargs[0]['pairs'])
+            self.assertEqual(seen_kwargs[0]['max_per_task'], 4)
+            self.assertEqual(seen_kwargs[0]['max_per_prompt'], 2)
+            self.assertEqual(seen_kwargs[0]['anchor_ratio'], 0.1)
+            self.assertEqual(summary2['learning_verification']['result'], 'verified')
+            manifest = json.loads((out_with_spill / 'manifest.json').read_text())
+            self.assertEqual(manifest['learning_verification']['result'], 'verified')
+
+    def test_failed_verify_learning_aborts_export_and_cleans_up(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fail_proc = mock.Mock(returncode=1, stdout=json.dumps({'result': 'failed', 'detail': 'bad pair'}), stderr='')
+            with mock.patch.object(lab, 'ROOT', root), \
+                    mock.patch.object(lab, 'write_export', side_effect=lambda out, **kw: lab.verify_exported_learning(out / 'training', out / 'raw')), \
+                    mock.patch.object(lab.subprocess, 'run', return_value=fail_proc):
+                with self.assertRaisesRegex(RuntimeError, 'Learning verification failed'):
+                    lab.export(verify_learning=True)
+            self.assertEqual(list((root / 'exports').iterdir()), [])
 
 
 if __name__ == '__main__':
