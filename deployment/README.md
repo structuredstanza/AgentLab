@@ -36,7 +36,7 @@ The host never runs application code inside the VM directly from the source tree
 | `./lab image-build` | `--replace` | Builds `m1nervac0nsole` (`linux/amd64`) and `<tag>-candidate` from [`Dockerfile`](Dockerfile), validates all entries in [`image-capabilities.txt`](image-capabilities.txt), and prints a JSON summary (including the `msb load` command). With `--replace`, tags the previous `<tag>` as `<tag>-prev-<id12>` and moves `<tag>` to `<tag>-candidate`. |
 | `./lab resize-state` | `<gb> [--yes]` | Recreates the stopped sandbox with a new `/state` quota in GiB (`0` = no quota). Keeps `state/` intact; requires `--yes` because files on the VM root disk outside `/state` are lost. |
 | `./lab exec` | `-- <command...>` | Runs `<command>` inside the guest (`msb exec --no-stdin`), mirrors `stdout`/`stderr`, and logs `command_start`, base64 `stdout`/`stderr` chunks, and `command_exit` to `host-events.jsonl` (rotated at 64 MiB). |
-| `./lab export` | -- | Snapshots PostgreSQL, guest files, host logs, and host provider-proxy captures into `exports/<UTC-timestamp>/`, runs [`export_traces.py`](export_traces.py) into `training/`, hashes every file into `manifest.json`, and removes the directory on failure. |
+| `./lab export` | `[--pairs] [--max-per-task N] [--max-per-prompt N] [--anchor-ratio F] [--verify-learning]` | Snapshots PostgreSQL, guest files, host logs, and host provider-proxy captures into `exports/<UTC-timestamp>/`, runs [`export_traces.py`](export_traces.py) into `training/` (forwarding `--spill-dir` automatically when `raw/llm-spills/` exists), optionally runs [`verify_learning.py`](verify_learning.py) via `--verify-learning`, hashes every file into `manifest.json`, and removes the directory on failure. |
 | `./lab prune` | `<export_id> [--dry-run]` | Verifies `exports/<export_id>/manifest.json` hashes and deletes only immutable rotated stream segments listed in `prunable[]` whose SHA-256 still matches. |
 
 ### `guest-dist` freshness split (`guest_dist_stale` vs `dist_assets_stale`)
@@ -92,6 +92,7 @@ Runs as guest `root` via `msb exec -d <NAME> -- python3 /dist/guest-start.py`.
 /state
   postgres/                         PostgreSQL 15 cluster (owner postgres, 0700)
   captures/<session-id>/            manifest.json, resources.jsonl, pcap/, strace/, tls/, logs/
+  llm-spills/                       spilled >256 KiB LLM raw responses (0700, M1NERVAC0NSOLE_LLM_SPILL_DIR)
   current-capture.json              {"path": "/state/captures/<session-id>", "pid": <supervisor>}
   supervisor.pid                    PID of active guest-start.py
   m1nervac0nsole/                   application data root (-data)
@@ -113,10 +114,10 @@ Runs as guest `root` via `msb exec -d <NAME> -- python3 /dist/guest-start.py`.
 
 ### Startup, runtime monitoring, and shutdown lifecycle
 
-1. **Lock and directories**: acquires `flock` on `/state/runtime/supervisor.lock` (a second supervisor exits immediately with code `3`), prepares permissions (`0711` traversal on `/state`, `/state/runtime`, `/state/runtime/logs`; `0700` on private dirs), initializes a new capture session directory `<session-id>`, and writes `/state/supervisor.pid` and `/state/current-capture.json`.
+1. **Lock and directories**: acquires `flock` on `/state/runtime/supervisor.lock` (a second supervisor exits immediately with code `3`), prepares permissions (`0711` traversal on `/state`, `/state/runtime`, `/state/runtime/logs`; `0700` on private dirs including `llm_spill_dir()`, `/state/llm-spills` by default), initializes a new capture session directory `<session-id>`, and writes `/state/supervisor.pid` and `/state/current-capture.json`.
 2. **PostgreSQL**: locates `/usr/lib/postgresql/*/bin/pg_ctl`, runs `initdb` (`--auth-local=trust --auth-host=scram-sha-256 --encoding=UTF8 --locale=C.UTF-8`) if needed, rewrites `pg_hba.conf`, starts PostgreSQL on `127.0.0.1:5432` and `/run/postgresql`, and provisions the `m1nervac0nsole` role (`NOSUPERUSER`) and database via `psql` stdin, writing `DSN_PATH` (`0600`).
 3. **Binary and atomic `SKILL_MANIFEST` sync**: copies the binary atomically (`.new` -> `0755` -> `os.replace`) into `/state/runtime/m1nervac0nsole`. `sync_skills()` copies `/dist/skills` into `/state/skills`, reads the previous file list from `/state/skills/.guest-dist.json` (`SKILL_MANIFEST`), removes files that were previously synced from `/dist/skills` but deleted upstream (pruning empty parent directories), leaves operator-created UI skills untouched, and atomically updates `.guest-dist.json` via `write_file()` (`.tmp` + `os.replace`).
-4. **Allowlisted environment (`app_env`)**: builds a clean environment containing `M1NERVAC0NSOLE_SELFUPDATE_SMOKE=1`, `M1NERVAC0NSOLE_PG_DSN`, `M1NERVAC0NSOLE_SKILL_DIR`, `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, `M1NERVAC0NSOLE_NATIVE_PROXY_URL=http://host.microsandbox.internal:8788`, `M1NERVAC0NSOLE_NATIVE_PROXY_TOKEN_FILE=/run/secrets/agentlab-native-proxy`, `M1NERVAC0NSOLE_CAPTURE_RESERVE_MB` / `PCT`, `M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS` (`AGENTLAB_MAX_SCANS`, default `16`), `M1NERVAC0NSOLE_MAX_SCANS_PER_TARGET` (`AGENTLAB_MAX_SCANS_PER_TARGET`, default `16`), `SSLKEYLOGFILE=<session>/tls/keys.log`, and optional `M1NERVAC0NSOLE_ADMIN_PASSWORD` from `/run/secrets/agentlab-admin`.
+4. **Allowlisted environment (`app_env`)**: builds a clean environment containing `M1NERVAC0NSOLE_SELFUPDATE_SMOKE=1`, `M1NERVAC0NSOLE_PG_DSN`, `M1NERVAC0NSOLE_SKILL_DIR`, `PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright`, `M1NERVAC0NSOLE_NATIVE_PROXY_URL=http://host.microsandbox.internal:8788`, `M1NERVAC0NSOLE_NATIVE_PROXY_TOKEN_FILE=/run/secrets/agentlab-native-proxy`, `M1NERVAC0NSOLE_CAPTURE_RESERVE_MB` / `PCT`, `M1NERVAC0NSOLE_LLM_SPILL_DIR` (default `/state/llm-spills`), `M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS` (`AGENTLAB_MAX_SCANS`, default `16`), `M1NERVAC0NSOLE_MAX_SCANS_PER_TARGET` (`AGENTLAB_MAX_SCANS_PER_TARGET`, default `16`), `SSLKEYLOGFILE=<session>/tls/keys.log`, and optional `M1NERVAC0NSOLE_ADMIN_PASSWORD` from `/run/secrets/agentlab-admin`.
 5. **Optional OpenVPN (`start_vpn`)**: if `/run/secrets/openvpn-profile.ovpn` is present, starts `openvpn --config ... --auth-nocache --log /state/runtime/logs/openvpn.log` and waits up to 90s for an IPv4 address on `tun*`/`tap*`.
 6. **Execution boundary (`start_execbox`)**: launches `m1nervac0nsole execbox serve -socket /run/m1nervac0nsole/execbox.sock -workspace /state/m1nervac0nsole/tasks,/state/m1nervac0nsole/sessions -ca-cert <RECORDER_CA>`, waits up to 30s for the socket, and gates startup on `m1nervac0nsole execbox probe`.
 7. **Packet capture (`start_tcpdump`)**: starts `tcpdump -i any -s0 -U -Z root -C 128 -W <segments> -w <session>/pcap/capture.pcap not net 10.98.0.0/16` (waits up to 20s for `"listening on"`). Ring segment count comes from `AGENTLAB_CAPTURE_RING_GB` (default `64` GB, 1..4096 segments), clamped to fit free space on `/state` minus the reserve (`max(AGENTLAB_CAPTURE_RESERVE_MB, total * AGENTLAB_CAPTURE_RESERVE_PCT / 100)`, defaults `1536` MiB and `20%`, minimum `4` segments).
@@ -133,6 +134,7 @@ Recorded HTTP uses the session recorder -> gateway, with Chrome uTLS and selecti
 Invoked by `./lab export` inside the guest (`msb exec --no-stdin <NAME> -- python3 /dist/guest-export.py`). Streams an uncompressed tar archive (`mode='w|'`) to `stdout`:
 
 - Walks `/state/m1nervac0nsole` (prefixed `application/`) and `/state/captures` (prefixed `captures/`) with `followlinks=False` and opens files via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifying `S_ISREG`.
+- Conditionally walks `OPTIONAL_ROOTS` (`/state/llm-spills`, prefixed `llm-spills/`) when present and non-empty so `>256 KiB` spilled wire payloads travel into `raw/llm-spills/` (recording symlinks or non-directories in `skipped[]`).
 - Skips symlinks and non-regular files (recording them in `skipped[]`).
 - Detects SQLite databases by the `SQLite format 3\x00` header, skips their `-wal`/`-shm` sidecars, and snapshots live databases online inside the guest kernel via `sqlite3.Connection.backup()`.
 - Exports `EXTRA_FILES` from `/state/runtime/logs/egress.log` (`logs/egress.log`, if present) and `/state/runtime/logs/postgres/postgres.log` (`logs/postgres.log`) without ever copying `/state/runtime` whole (keeping `jwt.key`, DB DSN, and any private keys out of exports).
@@ -161,7 +163,7 @@ python3 deployment/export_traces.py --raw-dir DIR --output-dir DIR \
 | `--max-per-prompt` | `0` (unlimited) | Cap exported live samples per SHA-256 `(messages, tools)` prompt digest. |
 | `--anchor-ratio` | `0.0` | Target fraction (`0..1`) of anchor samples mixed from `--anchors-file` (or `<raw-dir>/replay_anchors.jsonl`). |
 | `--anchors-file` | `<raw-dir>/replay_anchors.jsonl` | Explicit JSONL path of immutable replay anchor samples (tagged `metadata.is_anchor = true` and redacted). |
-| `--spill-dir` | `<raw-dir>/llm_spills` | Directory containing content-addressed `>256 KiB` spilled raw response attempt payloads. |
+| `--spill-dir` | `<raw-dir>/llm_spills` | Directory containing content-addressed `>256 KiB` spilled raw response attempt payloads (`./lab export` automatically passes `<raw-dir>/llm-spills` when present). |
 
 ### Key behaviors and guarantees
 

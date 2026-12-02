@@ -67,9 +67,9 @@ All testing subprocesses, including SDK/Bash, scripts and manifests, use the bac
 
 Root-namespace FORWARD rules enforce authorized scope and exclusions in both directions, including established flows. They deny infrastructure (loopback, `10.98.0.0/16`, link-local, guest-local addresses, `host.microsandbox.internal` and configured native-provider/profile endpoints), not entire VPN destination ranges. DNS A grants are filtered, TTL-expiring and re-evaluated on policy updates; the session link has no IPv6. Policy refresh polls every second with a combined one-second read/apply deadline: revocation normally takes at most about two seconds plus kernel teardown/scheduling. Failures cancel processes rather than retain an old policy; supervisor apply failures kill sessions.
 
-Inside the runtime, `Engine` wakes idle workers on graph/intent changes via event-driven `Task.workWake` broadcasts (`wakeWorkers()` / `workWakeCh()`) with bounded fallback timers, and `stopTaskRuntime` tears down terminal task loops immediately. Tool assembly partitions `HiddenTools` (such as drift-tolerant CamelCase aliases) from skill-gated `DeferredTools` so compatibility aliases remain directly callable without polluting model schemas or `SearchExtraTools` discovery, while manifest discovery uses filtered `list_tools` (`query`, `category`, `accepts`, `ready_only`, `tool`) and `describe_tool`. The vendored `norma/harness` turn loop enforces strict `json.Valid` argument validation and a sliding-window loop breaker before aborting repeated identical calls.
+Inside the runtime, `Engine` wakes idle workers on graph/intent changes via event-driven `Task.workWake` broadcasts (`wakeWorkers()` / `workWakeCh()`) with bounded fallback timers, and `stopTaskRuntime` tears down terminal task loops immediately. Tool assembly partitions `HiddenTools` (such as drift-tolerant CamelCase aliases) from skill-gated `DeferredTools` so compatibility aliases remain directly callable without polluting model schemas or `SearchExtraTools` discovery, while manifest discovery uses filtered `list_tools` (`query`, `category`, `accepts`, `ready_only`, `tool`) and catalog-seeded `describe_tool` (`BuiltinToolSeeds()`). The vendored `norma/harness` turn loop enforces strict `json.Valid` argument validation and a sliding-window loop breaker before aborting repeated identical calls, and authenticated `GET /api/system/runtime-stats` exposes live recorder and LLM pool metrics.
 
-For learning and trace provenance, `llmrec` records wake-phase lineage tuples (`intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`) and spills response attempts above 256 KiB into content-addressed `.raw` files (`M1NERVAC0NSOLE_LLM_SPILL_DIR`), while the host `cliproxy` writes native SSE captures asynchronously through a bounded `captureStore`. At intent end, the reflection engine (`db/reflect_engine.go`) records `recovery-pivot` learning reflections when a failed or repeated attempt pivots to a yielding tool, while excluding platform guard/intercept denials from error-rate noise.
+For learning and trace provenance, `llmrec` automatically chains per-session wake-phase lineage tuples (`intent_id`, `turn_index`, `parent_record_id`, `verifier_outcome`) and spills response attempts above 256 KiB into content-addressed `.raw` files (`M1NERVAC0NSOLE_LLM_SPILL_DIR`, defaulting to `/state/llm-spills` in the guest), while the host `cliproxy` writes native SSE captures asynchronously through a bounded `captureStore`. At intent end, the reflection engine (`db/reflect_engine.go`) records `recovery-pivot` learning reflections when a failed or repeated attempt pivots to a yielding tool, while excluding platform guard/intercept denials from error-rate noise.
 
 Direct traffic has no gateway masking or HTTP recording. Preserve execution artifacts and pinned packet captures, and replay safe HTTP through the recorder for inspectable evidence. See the [network reference](m1nervac0nsole/docs/design/network-layer.md). These source behavior descriptions are not deployment or test claims.
 
@@ -158,7 +158,7 @@ After provisioning, run these commands from the repository root:
 ./lab start --vpn /path/to/lab.ovpn  # ...or start through an OpenVPN profile (one start, not both)
 ./lab status
 ./lab exec -- python3 -c 'print("guest execution")'
-./lab export                        # Export recorded data for private review
+./lab export [--pairs] [--verify-learning]  # Export recorded data, optional pairs, and learning check
 ./lab prune <export-id>             # Delete only what a verified export contains
 ./lab stop                          # Graceful shutdown and capture finalization
 ```
@@ -194,7 +194,7 @@ From the repository root, [`tests/run.sh`](tests/run.sh) runs all or selected su
 
 - **Go (`go`)**: `go vet ./...` and serial `go test -p 1 ./...` inside `m1nervac0nsole/`. Database-backed Go tests silently skip without `M1NERVAC0NSOLE_PG_DSN`; use a disposable test database, never a live engagement database.
 - **Provider proxy (`proxy`)**: `deployment/cliproxy/run-tests.sh`.
-- **Python (`python`)**: 6 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 242 tests).
+- **Python (`python`)**: 6 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 238 tests).
 - **Web (`web`)**: Vitest suite under `m1nervac0nsole/web/tests/` (149 tests across 34 files).
 
 ## Contributing and security

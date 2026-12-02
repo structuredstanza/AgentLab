@@ -19,10 +19,10 @@ DB integration tests in `agent`, `config`, `db`, `enrich`, `evidence`, `guard`, 
 
 | Package | Files | Tests | What it covers |
 |---|---|---|---|
-| `tests/go/config` | 2 | 3 | `config.json` loading and `M1NERVAC0NSOLE_*` env overrides |
+| `tests/go/config` | 1 | 1 | `config.json` loading and `M1NERVAC0NSOLE_*` env overrides |
 | `tests/go/manifest` | 4 | 19 | TOML manifest validation, streaming `RunReader`/`ParseReader`, golden fixtures (`testdata/golden/`), live builtin coverage |
 | `tests/go/nativeproxy` | 1 | 11 | Host native provider-proxy HTTP client |
-| `tests/go/scope` | 1 | 17 | Engagement scope exclusion precedence and enforcement |
+| `tests/go/scope` | 1 | 3 | Engagement scope exclusion precedence and enforcement |
 | `tests/go/useragent` | 1 | 1 | Source walk ensuring outbound requests set `useragent` headers |
 
 ## Fixtures (`tests/fixtures/`)
@@ -43,5 +43,5 @@ own directory, so an external test package never sees the accessors — verified
 throwaway module. The only route would be exporting internal fields in production code
 purely for tests, which is not a trade worth making.
 
-`server` (158 files, 570 tests), `db` (78 files, 309 tests), `agent` (55 files, 190 tests), `traffic` (22 files, 94 tests), `notify` (11 files, 76 tests), `browser` (10 files, 60 tests), `execbox` (8 files, 78 tests), `intercept` (8 files, 25 tests), `evidence` (6 files, 14 tests), `llmrec` (6 files, 19 tests), `enrich` (5 files, 23 tests), `guard` (5 files, 11 tests), `mcphttp` (5 files, 6 tests), `llmpool` (4 files, 26 tests), `gateway` (3 files, 32 tests), `netpolicy` (3 files, 17 tests), `sidequestion` (3 files, 14 tests), `limits` (2 files, 14 tests), `manifest` (2 files, 6 tests), `report` (2 files, 6 tests), `cmd/m1nervac0nsole` (2 files, 3 tests), `internal/testlock` (1 file, 6 tests), `nativeproxy` (1 file, 1 test), `plan` (1 file, 8 tests), `useragent` (1 file, 4 tests), `third_party/norma` (41 files, 161 tests), and `third_party/go-mitmproxy` (11 files, 26 tests) stay beside their code for the same reason at larger scale:
+`server` (159 files, 571 tests), `db` (78 files, 309 tests), `agent` (55 files, 178 tests), `traffic` (22 files, 94 tests), `notify` (11 files, 75 tests), `browser` (10 files, 60 tests), `execbox` (8 files, 78 tests), `intercept` (8 files, 25 tests), `evidence` (6 files, 14 tests), `llmrec` (6 files, 21 tests), `enrich` (5 files, 23 tests), `guard` (5 files, 11 tests), `mcphttp` (5 files, 6 tests), `llmpool` (3 files, 25 tests), `gateway` (3 files, 32 tests), `netpolicy` (3 files, 17 tests), `sidequestion` (3 files, 14 tests), `limits` (2 files, 14 tests), `manifest` (2 files, 6 tests), `report` (2 files, 6 tests), `cmd/m1nervac0nsole` (2 files, 3 tests), `internal/testlock` (1 file, 6 tests), `nativeproxy` (1 file, 1 test), `plan` (1 file, 8 tests), `useragent` (1 file, 4 tests), `third_party/norma` (41 files, 161 tests), and `third_party/go-mitmproxy` (11 files, 26 tests) stay beside their code for the same reason at larger scale:
 `server` alone touches hundreds of unexported identifiers.
