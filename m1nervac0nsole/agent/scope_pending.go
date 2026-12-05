@@ -31,6 +31,27 @@ func scopeRuleCovers(pattern string, ips []net.IP, rules []scope.Rule) bool {
 	return true
 }
 
+// subdomainUnderAuthorizedRoot reports whether value is a subdomain of a root
+// domain an authorized include rule already covers ("*.root"). The root itself
+// is not a subdomain of that rule; another task's grant is never considered
+// because rules are the task's own.
+func subdomainUnderAuthorizedRoot(value string, rules []netpolicy.Rule) bool {
+	for _, r := range rules {
+		if !r.Authorized || (r.Effect != "" && r.Effect != "include") {
+			continue
+		}
+		pattern := strings.ToLower(strings.TrimSpace(r.Pattern))
+		if !strings.HasPrefix(pattern, "*.") {
+			continue
+		}
+		root := strings.TrimPrefix(pattern, "*.")
+		if root != "" && strings.HasSuffix(value, "."+root) {
+			return true
+		}
+	}
+	return false
+}
+
 // flagPending records a pending include rule for a discovered target that no
 // authorized rule covers. kind is a task_scope kind; value its domain or net.
 // A hostname with recorded addresses is covered only if every address is in
@@ -77,6 +98,14 @@ func (t *ToolSet) flagPending(kind, value string) string {
 		if err != nil {
 			log.Printf("[scope] task %d: read addresses for %s: %v", t.taskID, value, err)
 			return ""
+		}
+	}
+	if kind == "subdomain" && ScopeAutoApprove != nil && subdomainUnderAuthorizedRoot(value, rules) {
+		// scope_auto_include_subdomains: a subdomain of a root the task already
+		// authorizes joins the envelope instead of waiting for a human. The hook
+		// checks the setting; anything not under an authorized root stays pending.
+		if ScopeAutoApprove(ctx, t.taskID, pattern, "discovered: subdomain "+value+" of an authorized root domain") {
+			return pattern
 		}
 	}
 	if scopeRuleCovers(pattern, ips, sr) {

@@ -340,7 +340,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 			sel.isNative = nativeProxyProvider(p.AuthMethod) != ""
 		}
 
-		sel.provider, sel.retry = prov, cfg.Retry
+		sel.provider, sel.retry = r.s.recordHealth(sel.profileID, prov), cfg.Retry
 		sel.nonStreaming = !cfg.Stream || llm.RequiresComplete(prov)
 		if !sel.nonStreaming {
 			for _, id := range pt.LLMProfileIDs {
@@ -931,6 +931,55 @@ func (r *taskLLMRuntime) CompactionWindow() int {
 	return minimum
 }
 
+// healthProvider notes every attempt against the profile that served it, so the
+// shared breaker tracks a bare provider exactly like the failover pool tracks
+// its members. Without it, a host with failover off never learns which profiles
+// are broken.
+type healthProvider struct {
+	prov llm.Provider
+	reg  *llmpool.Registry
+	id   int64
+}
+
+func (h healthProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {
+		var callErr error
+		for ev, err := range h.prov.Stream(ctx, req) {
+			if err != nil {
+				callErr = err
+				break
+			}
+			if !yield(ev, nil) {
+				return // caller stopped consuming (cancel / early exit)
+			}
+		}
+		llmpool.RecordAttempt(h.reg, h.id, callErr)
+		if callErr != nil {
+			yield(llm.StreamEvent{}, callErr)
+		}
+	}
+}
+
+func (h healthProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	msg, stop, usage, err := h.prov.Complete(ctx, req)
+	llmpool.RecordAttempt(h.reg, h.id, err)
+	return msg, stop, usage, err
+}
+
+func (h healthProvider) RequiresComplete() bool { return llm.RequiresComplete(h.prov) }
+
+// recordHealth wraps a bare profile provider so its attempts reach the shared
+// breaker even when pool failover is off. A Pool records its members itself.
+func (s *Server) recordHealth(id int64, prov llm.Provider) llm.Provider {
+	if prov == nil || id == 0 || s.llmHealth == nil {
+		return prov
+	}
+	if _, pooled := prov.(*llmpool.Pool); pooled {
+		return prov
+	}
+	return healthProvider{prov: prov, reg: s.llmHealth, id: id}
+}
+
 // agentBindingProvider resolves the profile a role is explicitly bound to
 // (agents.llm_profile_id) — the highest-precedence level for task agents. ok=false
 // when the role has no binding or the bound profile no longer builds, so callers
@@ -945,7 +994,7 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	if !ok {
 		return nil, agent.Config{}, false
 	}
-	return s.boundProvider(*id, prov, cfg), cfg, true
+	return s.recordHealth(*id, s.boundProvider(*id, prov, cfg)), cfg, true
 }
 
 // boundProvider caches the llmpool.Pool built by poolForBinding per

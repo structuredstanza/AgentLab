@@ -25,6 +25,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -54,8 +55,40 @@ type Store struct {
 	mu  sync.Mutex // serializes appends across writers in this process
 }
 
+// tightened records the directories whose permissions have already been
+// narrowed, so the startup pass runs once per directory per process.
+var tightened sync.Map
+
 // NewStore returns a Store rooted at dir (created lazily on first write).
-func NewStore(dir string) *Store { return &Store{dir: dir} }
+func NewStore(dir string) *Store {
+	if _, loaded := tightened.LoadOrStore(dir, struct{}{}); !loaded {
+		tighten(dir)
+	}
+	return &Store{dir: dir}
+}
+
+// tighten removes group and other permissions from an existing transcript tree.
+// Transcripts hold full conversations, credentials included; the pass only ever
+// removes permission bits, so a deliberately narrower file stays untouched.
+func tighten(dir string) {
+	_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return nil
+		}
+		mode := info.Mode()
+		if !mode.IsRegular() && !mode.IsDir() {
+			return nil
+		}
+		if perm := mode.Perm(); perm&0o077 != 0 {
+			_ = os.Chmod(path, perm&^0o077)
+		}
+		return nil
+	})
+}
 
 // MainPath is the JSONL file for a top-level session.
 func (s *Store) MainPath(sessionID string) string {
@@ -75,10 +108,10 @@ func (s *Store) Append(path string, recs ...Record) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

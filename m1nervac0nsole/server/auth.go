@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -39,7 +40,7 @@ const (
 	// screen (headless deployments). Ignored once a password is set.
 	adminPasswordEnv = "M1NERVAC0NSOLE_ADMIN_PASSWORD"
 	// minPasswordLen mirrors the /setup screen's client-side rule, enforced server side.
-	minPasswordLen = 8
+	minPasswordLen = 12
 	// maxPasswordBytes is bcrypt's hard limit: GenerateFromPassword errors past 72
 	// bytes, so reject it up front with a clear message instead of a 500.
 	maxPasswordBytes = 72
@@ -55,7 +56,7 @@ const (
 	authErrTokenInvalid         = "The token is invalid or has expired"
 	authErrPasswordAlreadySet   = "A password has already been set"
 	authErrPasswordEmpty        = "Enter a password"
-	authErrPasswordTooShort     = "The password must be at least 8 characters"
+	authErrPasswordTooShort     = "The password must be at least 12 characters"
 	authErrPasswordTooLong      = "The password must not exceed 72 bytes"
 	authErrNewPasswordEmpty     = "Enter a new password"
 	authErrPasswordHash         = "Failed to encrypt the password"
@@ -120,23 +121,35 @@ func randomToken(n int) (string, error) {
 	return string(buf), nil
 }
 
+// jwtIssuer and jwtAudience pin tokens to this console: a token minted for
+// another service that happens to share the key is not this console's session.
+const (
+	jwtIssuer   = "m1nervac0nsole"
+	jwtAudience = "m1nervac0nsole-console"
+)
+
 // signJWT issues a 7-day HS256 token for the admin account.
 func signJWT(key []byte) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
 		Subject:   adminUsername,
+		Issuer:    jwtIssuer,
+		Audience:  jwt.ClaimStrings{jwtAudience},
 		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
 		IssuedAt:  jwt.NewNumericDate(time.Now()),
 	}).SignedString(key)
 }
 
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
+// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token
+// issued by and addressed to this console. HMAC is a family: accepting any of
+// its members would let an HS384/HS512 signature through a key check written
+// for HS256.
 func verifyJWT(tokenStr string, key []byte) bool {
 	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
+		if t.Method.Alg() != jwt.SigningMethodHS256.Alg() {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer(jwtIssuer), jwt.WithAudience(jwtAudience))
 	return err == nil && t.Valid
 }
 
@@ -395,6 +408,31 @@ func (l *authLimiter) reset(key string) {
 	l.mu.Unlock()
 }
 
+// retryAfter reports how long the client must wait before its next attempt.
+func (l *authLimiter) retryAfter(key string) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	a := l.clients[key]
+	if a == nil {
+		return 0
+	}
+	if wait := a.until.Sub(l.now()); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+// rejectThrottled answers a rate-limited client with Retry-After, so a scripted
+// caller can back off instead of hammering the cooldown.
+func (s *Server) rejectThrottled(w http.ResponseWriter, key string) {
+	secs := int(s.limiter().retryAfter(key)/time.Second) + 1
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeErr(w, 429, authErrTooManyAttempts)
+}
+
 // clientKey identifies the client for throttling and audit logs. The throttle key
 // is the TCP peer only — X-Forwarded-For is client-controlled and would let an
 // attacker dodge the limiter (or lock out others) by forging it. The forwarded
@@ -487,9 +525,11 @@ func setStreamCookie(w http.ResponseWriter, token string) {
 	})
 }
 
-// extractToken reads the JWT from Authorization: Bearer, from ?token= (SSE
-// clients outside the browser), or — only where allowCookie is set — from the
-// HttpOnly stream cookie.
+// extractToken reads the JWT from Authorization: Bearer, from ?token= on the
+// SSE stream routes only (where a cross-origin EventSource cannot set headers or
+// carry the cookie), or — only where allowCookie is set — from the HttpOnly
+// stream cookie. Every mutation and every other API call must present the
+// bearer explicitly, so a credential never rides in a URL outside the streams.
 func extractToken(r *http.Request, allowCookie bool) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
@@ -499,15 +539,18 @@ func extractToken(r *http.Request, allowCookie bool) string {
 			return c.Value
 		}
 	}
-	return r.URL.Query().Get("token")
+	if sseCookieAllowed(r) {
+		return r.URL.Query().Get("token")
+	}
+	return ""
 }
 
 // requireAuth wraps h with JWT validation.
-// /api/auth/* and /api/health are exempt.
+// /api/auth/*, /api/health and /api/ready are exempt.
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
+		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" || p == "/api/ready" {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -564,7 +607,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	key := clientKey(r)
 	if !s.limiter().allow(key) {
-		writeErr(w, 429, authErrTooManyAttempts)
+		s.rejectThrottled(w, key)
 		return
 	}
 	var req struct {
@@ -653,7 +696,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	key := clientKey(r)
 	if !s.limiter().allow(key) {
-		writeErr(w, 429, authErrTooManyAttempts)
+		s.rejectThrottled(w, key)
 		return
 	}
 	var req struct {
@@ -736,7 +779,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	key := clientKey(r)
 	if !s.limiter().allow(key) {
-		writeErr(w, 429, authErrTooManyAttempts)
+		s.rejectThrottled(w, key)
 		return
 	}
 	var req struct {

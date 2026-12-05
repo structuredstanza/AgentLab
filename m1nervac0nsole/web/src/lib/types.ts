@@ -517,6 +517,11 @@ export interface FindingScreenshot {
   size: number;
 }
 
+// Machine-checked verification state (S1), independent of the human triage status.
+export type FindingVerificationStatus = "unverified" | "verified" | "failed";
+// State of the detailed report artifact: none | draft | final | stale when bound evidence moved.
+export type FindingReportState = "none" | "draft" | "final" | "stale";
+
 export interface Finding {
   traffic_count?: number;
   evidence_version?: number;
@@ -531,11 +536,21 @@ export interface Finding {
   summary: string;
   evidence: string;
   report?: string; // Detailed report (Markdown); returned only by the detail endpoint, empty in list responses
+  verification_status?: FindingVerificationStatus; // absent on pre-verification mock/legacy rows; treat as unverified
+  verification_note?: string; // Why a non-verified state was assigned
+  counterevidence?: string;
+  confidence_rationale?: string;
+  report_state?: FindingReportState;
+  duplicate_of?: string; // Finding id this row was flagged as a duplicate of
+  evidence_quotes?: string[]; // Proof lines the verification pass matched
+  poe_level?: number; // Proof-of-exploitation grade 0-4; 3 is the minimum for verified
   intent_id?: string;
   param_id?: string;
   task_id?: string;
   task_description?: string;
   source_task_id?: string;
+  worker?: string; // Agent key that recorded the finding; detail responses only, empty/omitted when attribution was not recorded
+  evidence_metadata?: boolean; // Server holds evidence artifacts (stored body, screenshots, or bound traffic); metadata, not verification
   inherited?: boolean;
   assets?: FindingAsset[];
   screenshots?: FindingScreenshot[]; // Images recorded with the finding; detail endpoint only
@@ -605,6 +620,7 @@ export interface FindingQuery {
   pageSize: number;
   severity?: "all" | Severity;
   status?: "all" | FindingStatus;
+  verification_status?: "all" | FindingVerificationStatus;
   vulnclass?: string;
   task?: string; // Task id; "all" or empty = do not filter by task
   query?: string;
@@ -893,6 +909,8 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  // The run that made the request; absent when no run owns it.
+  task_id?: number;
 }
 
 export interface TrafficResp {
@@ -915,6 +933,92 @@ export interface TrafficDetail {
 export interface TrafficHost {
   host: string;
   count: number;
+}
+
+// HAR 1.2 import summary (server/traffic_har.go). Errors carry one refused or
+// malformed entry each; import is idempotent, so re-importing skips.
+export interface TrafficHARImportError {
+  index: number;
+  url?: string;
+  reason: string;
+}
+
+export interface TrafficHARImportResult {
+  imported: number;
+  skipped: number;
+  failed: number;
+  truncated?: boolean;
+  errors?: TrafficHARImportError[];
+}
+
+// One replayed response as the recorder's client saw it.
+export interface TrafficReplayHeader {
+  name: string;
+  value: string;
+}
+
+export interface TrafficReplayResult {
+  status: number;
+  headers: TrafficReplayHeader[];
+  raw: string;
+  duration_ms: number;
+  truncated: boolean;
+}
+
+// One row of a WebSocket transcript page (server/traffic_har.go). data is
+// base64 when present; seq values are the recorder's, never renumbered.
+export interface TrafficStreamMessage {
+  seq: number;
+  ts_ns: number;
+  direction: string;
+  kind: string;
+  type?: string;
+  size: number;
+  data?: string;
+  close?: { code: number; reason: string; error?: string };
+}
+
+export interface TrafficStreamPage {
+  messages: TrafficStreamMessage[];
+  total: number;
+}
+
+// Capture rewrite rule (server/traffic_rewrite.go). The recorder applies an
+// enabled rule before forwarding; rewritten responses carry
+// X-M1nervac0nsole-Rewrite.
+export interface TrafficRewriteRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  match_host?: string;
+  match_path?: string;
+  match_header?: string;
+  set_headers?: Record<string, string>;
+  remove_headers?: string[];
+  body_find?: string;
+  body_replace?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export type TrafficRewriteRuleInput = Omit<TrafficRewriteRule, "id" | "created_at" | "updated_at">;
+
+// Noise governor status (server/noise.go): the effective profile and each
+// known host's pacing counters.
+export type NoiseProfileName = "off" | "polite" | "stealth";
+
+export interface NoiseHost {
+  host: string;
+  inflight: number;
+  sent: number;
+  deferred: number;
+  backoffs: number;
+  not_before?: string;
+}
+
+export interface NoiseStatus {
+  profile: NoiseProfileName;
+  hosts: NoiseHost[];
 }
 
 // ---- App settings (runtime toggles) ----
@@ -954,6 +1058,30 @@ export interface Settings {
   // worker/main agent/conversation) has noa take over context compaction, replacing the built-in compaction; read once per run, for
   // Takes effect for the run started after this.
   noa_compaction?: boolean;
+  // ---- Wave-2 automation (each read per run; defaults are the shipped values) ----
+  tool_results_auto_persist?: boolean; // on
+  recon_chain_enabled?: boolean; // off
+  intent_dedup_mode?: "off" | "soft"; // soft
+  scope_auto_include_subdomains?: boolean; // off; risky
+  tool_rate_default_inject?: boolean; // on
+  planner_stall_rounds?: number; // 2; 0 = off
+  idle_watchdog_heartbeats?: number; // 3; 0 = off
+  churn_intercept_threshold?: number; // 0 = off
+  report_auto_generate?: boolean; // on
+  knowledge_auto_promote_uses?: number; // 0 = off
+  plan_auto_apply?: boolean; // off; risky
+  // Gateway noise governor: off adds no latency; polite/stealth pace each host.
+  noise_profile: NoiseProfileName;
+  // ---- Wave-3 agent economics (read per run; budget_enforce gates the four limits) ----
+  budget_enforce?: boolean; // off; budgets apply only when on
+  budget_task_tokens?: number; // 0 = unlimited
+  budget_task_turns?: number; // 0 = unlimited
+  budget_intent_tokens?: number; // 0 = unlimited
+  budget_intent_turns?: number; // 0 = unlimited
+  tool_rag?: boolean; // off; project tool definitions to a relevant subset
+  tool_rag_top_k?: number; // 1-64, default 12
+  // On by default. Frame tool output as untrusted data in agent prompts.
+  untrusted_boundary?: boolean;
   // ---- Vulnerability IM push (channels are independent resources, see /api/notify/*; here are only the three global settings) ----
   notify_enabled?: boolean; // Master push switch, on by default; allows push notifications to be stopped with one action during maintenance
   notify_public_base_url?: string; // External access address for the link back to vulnerability details; empty = messages carry no link back
@@ -1003,7 +1131,14 @@ export interface NotificationMeta {
   enabled: boolean;
   public_base_url: string;
   digest_interval_min: string;
-  defaults: { digest_interval_min: number };
+  // Per-message render limits: 0 means no truncation; caps are the accepted bounds.
+  limits: {
+    summary_max_runes: number;
+    assets_max_shown: number;
+    summary_max_runes_cap: number;
+    assets_max_shown_cap: number;
+  };
+  defaults: { digest_interval_min: number; summary_max_runes: number; assets_max_shown: number };
   stats: {
     channels: number;
     channels_on: number;
@@ -1088,6 +1223,8 @@ export interface LLMProfile {
   // Custom session header name: when non-empty, every request carries this HTTP header, with the value set to the current session/intent id.
   // "" = do not send. Used for gateways that do prompt caching or sticky routing based on the session-id header.
   session_header_key?: string;
+  // HTTP User-Agent sent on this profile's model requests; "" = the shared client identity.
+  user_agent?: string;
   // This config's overrides for retries (connection establishment / empty response / same-provider safety window). Leaving blank or all 0 = follow the global policy.
   retry?: LLMRetryOverride;
   // Ordered refusal fallback models on this profile before advancing the task failover chain.
@@ -1400,11 +1537,20 @@ export interface InterceptRule {
   pattern: string;
   action: InterceptAction;
   message: string;
+  pack?: string; // rule-pack name; empty/undefined is an operator rule
   timeout_enabled: boolean;
   timeout_seconds: number;
   timeout_action: "deny" | "allow";
   created_at: string;
   updated_at: string;
+}
+
+export interface InterceptRulePack {
+  name: string;
+  description: string;
+  tools: string[];
+  enabled: boolean;
+  rules: InterceptRule[];
 }
 
 // ---- Asset Intercept Rules (asset interception: global blocklist) ----
@@ -1513,6 +1659,14 @@ export interface AssetInterceptRule {
   updated_at: string;
 }
 
+// RiskReport is the server's deterministic danger estimate for one pending tool
+// call, computed on read (score 0..100; one reason per matched signal).
+export interface RiskReport {
+  score: number;
+  level: "low" | "medium" | "high";
+  reasons: string[];
+}
+
 export interface InterceptPending {
   decision_source?: "rule" | "model" | "unknown" | "";
   id: number;
@@ -1526,12 +1680,17 @@ export interface InterceptPending {
   status: "pending" | "allowed" | "denied" | "timeout";
   reason: string; // Rule message or model decision rationale (model decisions have a [Model] prefix)
   decided_at?: string;
+  decided_by?: string; // "" while pending / on legacy rows; otherwise human, human:<user>, rule, model or system
+  risk_score?: RiskReport; // Pending list only: computed on read, absent on history rows
   created_at: string;
 }
 
 // JudgeConfig: global configuration for model fallback approval (the model decides only when no block rule matches).
 export interface JudgeConfig {
   enabled: boolean;
+  // closed = the model answers a fixed question set and code decides; freeform
+  // = the model returns allow/ask/deny. Sent back unchanged when editing.
+  mode: "closed" | "freeform";
   profile_id: number; // 0 = follow the active/default configuration
   prompt: string; // Judgment prompt; on GET, the backend fills in the full built-in template text if unset
   timeout_seconds: number; // Model call timeout
@@ -1559,6 +1718,7 @@ export interface JudgeUsage {
 export interface InterceptApprovalFilter {
   status?: InterceptPending["status"];
   decision_source?: "rule" | "model" | "unknown";
+  decided_by?: "human" | "rule" | "model" | "system";
 }
 
 // InterceptApprovalRow enriches InterceptPending with conversation/task and rule context.
@@ -1764,6 +1924,44 @@ export interface InterceptExecution {
 // Mirrors db/knowledge.go: the operator sees every scope, an agent may only
 // write a task-scoped candidate, and promotion is the operator's action.
 export type KnowledgeScope = "global" | "environment" | "company" | "task";
+// ---- Lessons (RSI) ----
+export type LessonKind = "positive" | "negative" | "caution";
+export type LessonStatus = "candidate" | "adopted" | "retired";
+
+// Lesson is one derived operational lesson. Only adopted lessons reach a
+// prompt, so the status control is the gate that makes one visible to agents.
+export interface Lesson {
+  id: number;
+  kind: LessonKind;
+  cue: string;
+  action: string;
+  category_id: number;
+  company_id: number;
+  status: LessonStatus;
+  support: number;
+  evidence: string[];
+}
+
+export interface TaskLessons {
+  mode: string; // off | shadow | inject
+  lessons: Lesson[];
+  block: string;
+  count: number;
+}
+
+// ---- Coverage ledger (per task) ----
+export type CoverageOutcome = "tested" | "not_applicable" | "blocked" | "skipped";
+
+export interface CoverageEntry {
+  id: number;
+  task_id: number;
+  target: string;
+  technique: string;
+  outcome: CoverageOutcome;
+  note: string;
+  created_at: string;
+}
+
 export type KnowledgeKind = "technique" | "tool" | "opsec" | "indicator" | "playbook" | "lead" | "note";
 export type KnowledgeStatus = "candidate" | "adopted" | "retired";
 export type KnowledgeSource = "operator" | "agent" | "reflection";
@@ -1780,6 +1978,7 @@ export interface KnowledgeEntry {
   body: string;
   tags: string[];
   status: KnowledgeStatus;
+  disputed?: boolean; // Two or more independent tasks produced a contradictory verdict
   source: KnowledgeSource;
   origin_task_id?: number;
   origin_intent_id?: number; // intent that wrote it; 0/absent for planner and operator writes
@@ -1856,6 +2055,8 @@ export interface KnowledgeQuery {
   q?: string;
   created_after?: string; // RFC3339
   created_before?: string; // RFC3339
+  unused?: boolean; // Adopted entries nothing ever retrieved
+  disputed?: boolean; // Entries two independent tasks contradicted
   sort?: KnowledgeSort;
   order?: "asc" | "desc";
   limit?: number;

@@ -107,7 +107,7 @@ func TestPlannerAndMainAgentEnforceToolApprovals(t *testing.T) {
 	if err := ic.SetEnabledTools([]string{"PolicyProbe"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, AskTimeoutSeconds: 5, AskTimeoutAction: "deny"}); err != nil {
+	if err := ic.SetJudgeConfig(intercept.JudgeConfig{Enabled: true, Mode: intercept.JudgeModeFreeform, AskTimeoutSeconds: 5, AskTimeoutAction: "deny"}); err != nil {
 		t.Fatal(err)
 	}
 	oldResolve, oldAugment := ToolResolve, ToolAugment

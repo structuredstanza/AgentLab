@@ -31,23 +31,46 @@ func findingPaginationParam(raw string, fallback, upperBound int) int {
 
 // findingFilterFromQuery builds the shared findings filter from a request's
 // query string. The list, grouping, asset tree, and export all go through the same parsing; new filter items only need to be changed here.
-func findingFilterFromQuery(q url.Values) db.FindingFilter {
-	return db.FindingFilter{
-		Severity:  normFilter(q.Get("severity")),
-		Status:    normFilter(q.Get("status")),
-		VulnClass: normFilter(q.Get("vulnclass")),
+// A bad enumeration value is a 400 at every caller, never a silently ignored filter.
+func findingFilterFromQuery(q url.Values) (db.FindingFilter, error) {
+	filter := db.FindingFilter{
+		Severity:           normFilter(q.Get("severity")),
+		Status:             normFilter(q.Get("status")),
+		VulnClass:          normFilter(q.Get("vulnclass")),
+		VerificationStatus: normFilter(q.Get("verification_status")),
 		// task_id (independent of the task parameter that switches to the "by task node" branch): filters the global table by task.
 		TaskID:     normFilter(q.Get("task_id")),
 		Query:      q.Get("q"),
 		Sort:       q.Get("sort"),
 		AssetScope: strings.TrimSpace(q.Get("asset_scope")),
 	}
+	switch filter.VerificationStatus {
+	case "", db.VerificationVerified, db.VerificationFailed, db.VerificationUnverified:
+	default:
+		return filter, fmt.Errorf("verification_status must be one of verified, failed, or unverified")
+	}
+	return filter, nil
+}
+
+// findingFilterOrWrite parses the shared findings filter, answering 400 on a bad
+// value. It keeps the four filter consumers to one error path.
+func (s *Server) findingFilterOrWrite(w http.ResponseWriter, q url.Values) (db.FindingFilter, bool) {
+	filter, err := findingFilterFromQuery(q)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return filter, false
+	}
+	return filter, true
 }
 
 // findingAssetTree serves the left-hand tree of the "By Asset" view: every asset that
 // carries at least one matching finding, plus the ancestors needed to place it.
 func (s *Server) findingAssetTree(w http.ResponseWriter, r *http.Request) {
-	tree, err := s.m.pg.BuildFindingAssetTree(findingFilterFromQuery(r.URL.Query()))
+	filter, ok := s.findingFilterOrWrite(w, r.URL.Query())
+	if !ok {
+		return
+	}
+	tree, err := s.m.pg.BuildFindingAssetTree(filter)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -63,7 +86,11 @@ func (s *Server) findingGroups(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	page := findingPaginationParam(q.Get("page"), 1, 0)
 	limit := findingPaginationParam(q.Get("limit"), 10, 100)
-	groups, total, findingTotal, err := s.m.pg.ListFindingGroups(findingFilterFromQuery(q), page, limit)
+	filter, ok := s.findingFilterOrWrite(w, q)
+	if !ok {
+		return
+	}
+	groups, total, findingTotal, err := s.m.pg.ListFindingGroups(filter, page, limit)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

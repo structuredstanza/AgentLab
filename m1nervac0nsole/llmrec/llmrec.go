@@ -242,6 +242,11 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	ctx = EnsureRefusalSink(ctx)
 	recordBodies := r.enabled == nil || r.enabled()
 	start := time.Now()
+	telemetry := r.pg != nil && ContextTelemetryEnabled()
+	var metrics ContextMetrics
+	if telemetry {
+		metrics = MeasureContext(req)
+	}
 	session := transcript.SessionIDFrom(ctx)
 	parsedID, worker := parseSession(session)
 	if ov := workerFrom(ctx); ov != "" {
@@ -290,6 +295,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			status := callStatus(ctx, stopReason, err)
 			// Lightweight metering row — always written.
 			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+			if telemetry {
+				r.recordContext(taskID, worker, metrics, usage, status)
+			}
 			// Heavy trace row — only when body recording is on.
 			if recordBodies {
 				msg := streamedToolMessage(toolCalls)
@@ -377,6 +385,9 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
 	status := callStatus(ctx, stopReason, err)
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
+	if r.pg != nil && ContextTelemetryEnabled() {
+		r.recordContext(taskID, worker, MeasureContext(req), usage, status)
+	}
 	if recordBodies {
 		r.record(ctx, session, taskID, worker, reqBody, capt, start, msg, msg.Text(), thinkingText(msg), usage, stopReason, err, status)
 	}

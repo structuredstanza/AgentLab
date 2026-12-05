@@ -2,11 +2,15 @@
 
 import * as React from "react";
 
+import { MessageCircleQuestionIcon } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { SidePanel } from "@/components/side-question-workspace";
 import { Button } from "@/components/ui/button";
+import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
+import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api } from "@/lib/api";
 import type { TaskNode } from "@/lib/types";
 
@@ -32,6 +36,12 @@ export function IntentLivePanel({ taskId, node, lines }: { taskId: string; node:
   const canPause = node.state === "running";
   const canResume = node.state === "paused";
   const canCancel = node.state === "running" || node.state === "paused";
+  // Scoped to this intent's own checkpoint: with none captured there is nothing
+  // to answer from, so the action stays closed rather than borrowing task context.
+  // The server refuses side questions on a stopped intent (409), so none is offered.
+  const askable = node.type === "intent" && node.state !== "stopped";
+  const side = useSideQuestions(askable ? `/api/tasks/${taskId}/intents/${node.id}` : null);
+  const askReady = !!side.snapshot?.available;
 
   React.useEffect(() => {
     const el = tailRef.current;
@@ -113,6 +123,36 @@ export function IntentLivePanel({ taskId, node, lines }: { taskId: string; node:
           </Button>
         </div>
       )}
+      {askable && (
+        <div className="flex flex-col gap-2 border-t pt-3">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <h4 className="font-medium text-muted-foreground text-xs">{t("live.askTitle")}</h4>
+              <p className="text-muted-foreground text-xs">{t("live.askHint")}</p>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={!askReady}
+              onClick={() => side.setOpen(true)}
+              title={askReady ? undefined : t("live.askUnavailable")}
+            >
+              <MessageCircleQuestionIcon data-icon="inline-start" />
+              {t("live.ask")}
+            </Button>
+          </div>
+          {!askReady && <p className="text-muted-foreground text-xs">{t("live.askUnavailable")}</p>}
+        </div>
+      )}
+      <Sheet open={askReady && Boolean(side.open)} onOpenChange={side.setOpen}>
+        <SheetContent
+          side="right"
+          showCloseButton={false}
+          className="flex w-full flex-col gap-0 p-0 data-[side=right]:sm:max-w-md"
+        >
+          <SidePanel side={side} label={t("live.askLabel", { id: node.id })} composerLayout="stacked" />
+        </SheetContent>
+      </Sheet>
     </section>
   );
 }

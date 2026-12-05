@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # m1nervac0nsole install script: ① all via Docker  ② local compile and run
 set -euo pipefail
-cd "$(cd "$(dirname "$0")" && pwd)"
+# Sourcing the script (tests) defines the helpers without running the installer.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  cd "$(cd "$(dirname "$0")" && pwd)"
+fi
 
 info(){ printf '\033[36m[*]\033[0m %s\n' "$*"; }
 ok(){   printf '\033[32m[+]\033[0m %s\n' "$*"; }
@@ -9,6 +12,15 @@ warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
 rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+# A sed replacement value: the delimiter, backslash and & are literal characters,
+# so a password holding them must be escaped rather than corrupting the .env line.
+sed_escape(){ local s="$1"; s="${s//\\/\\\\}"; s="${s//&/\\&}"; s="${s//|/\\|}"; printf '%s' "$s"; }
+# A JSON string body: quotes and backslashes must not end the value early.
+json_escape(){ local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"; printf '%s' "$s"; }
+valid_port(){ [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 >= 1 && 10#$1 <= 65535 )); }
+# Replace KEY=... in a dotenv file; the value goes through sed_escape so no
+# password character can end the substitution early.
+set_env_value(){ local file="$1" key="$2" value; value="$(sed_escape "$3")"; sed -i.bak "s|^${key}=.*|${key}=${value}|" "$file"; }
 
 # ── Docker environment detection / automatic installation ──────────────────
 ensure_docker(){
@@ -38,8 +50,8 @@ install_docker(){
     local pw key
     pw="$(ask 'Postgres password (press Enter to generate a random one)' "$(rand)")"
     key="$(ask 'ANTHROPIC_API_KEY (may be left empty; set later in the UI)' '')"
-    sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
-    sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
+    set_env_value .env POSTGRES_PASSWORD "$pw"
+    set_env_value .env ANTHROPIC_API_KEY "$key"
     rm -f .env.bak
     ok "Created the .env file (POSTGRES_PASSWORD set)"
   else
@@ -69,7 +81,11 @@ install_local(){
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=m1nervac0nsole DB_PASS="$pw" DB_NAME=m1nervac0nsole DB_SSL=disable ;;
     *)
       DB_HOST="$(ask 'Database host' 127.0.0.1)"
-      DB_PORT="$(ask 'Port' 5432)"
+      while :; do
+        DB_PORT="$(ask 'Port' 5432)"
+        valid_port "$DB_PORT" && break
+        warn 'Port must be a number between 1 and 65535'
+      done
       DB_USER="$(ask 'User' m1nervac0nsole)"
       DB_PASS="$(ask 'Password' '')"
       DB_NAME="$(ask 'Database name' m1nervac0nsole)"
@@ -80,12 +96,12 @@ install_local(){
   cat > config.json <<JSON
 {
   "database": {
-    "host": "${DB_HOST}",
+    "host": "$(json_escape "$DB_HOST")",
     "port": ${DB_PORT},
-    "user": "${DB_USER}",
-    "password": "${DB_PASS}",
-    "dbname": "${DB_NAME}",
-    "sslmode": "${DB_SSL}"
+    "user": "$(json_escape "$DB_USER")",
+    "password": "$(json_escape "$DB_PASS")",
+    "dbname": "$(json_escape "$DB_NAME")",
+    "sslmode": "$(json_escape "$DB_SSL")"
   }
 }
 JSON
@@ -108,13 +124,15 @@ JSON
   ./m1nervac0nsole
 }
 
-echo "=============================="
-echo "  m1nervac0nsole installation"
-echo "  1) Install everything with Docker"
-echo "  2) Run locally (compile with go)"
-echo "=============================="
-case "$(ask 'Choice' 1)" in
-  1) install_docker ;;
-  2) install_local ;;
-  *) die "Invalid choice" ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  echo "=============================="
+  echo "  m1nervac0nsole installation"
+  echo "  1) Install everything with Docker"
+  echo "  2) Run locally (compile with go)"
+  echo "=============================="
+  case "$(ask 'Choice' 1)" in
+    1) install_docker ;;
+    2) install_local ;;
+    *) die "Invalid choice" ;;
+  esac
+fi

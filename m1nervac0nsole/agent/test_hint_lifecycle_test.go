@@ -150,7 +150,7 @@ func TestProveGoalRefusesCompletionWhileIntentPaused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evidenceID, err := ts.AddNode(db.KindFact, map[string]any{"summary": "audit complete"}, 5, "confirmed", "worker", nil)
+	evidenceID, err := ts.AddNode(db.KindFact, map[string]any{"summary": "audit complete", "confidence": "observed"}, 5, "confirmed", "worker", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

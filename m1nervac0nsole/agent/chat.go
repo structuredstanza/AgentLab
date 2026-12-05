@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
@@ -36,6 +38,9 @@ type ChatAgent struct {
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
 }
+
+// chatSessionID is the only session-id shape a chat run accepts.
+var chatSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
 	return &ChatAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window}
@@ -88,7 +93,8 @@ func chatSystem(agentKey, dataDir string) string {
 	if agentKey == "reporter" {
 		guidance = systemPromptGuidance + reporterEvidenceGuidance
 	}
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec() + guidance
+	body := renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()})
+	return body + untrustedContentTail(body) + chatWorkDirSpec() + guidance
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -107,6 +113,11 @@ type chatVars struct{ DataDir, Now string }
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
+	// The session id names a directory under the workspace and a transcript
+	// file, so it is restricted to an opaque token.
+	if !chatSessionID.MatchString(sessionID) {
+		return "", fmt.Errorf("invalid chat session id")
+	}
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
 	if !webSearch {
@@ -172,6 +183,8 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		Settlement:   wrapupSettlement(agentKey, nil),
 		NonStreaming: c.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
 		MaxTokens:    c.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
+		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
 	if c.guard != nil {
 		opts.Hooks = c.guard.Hooks()

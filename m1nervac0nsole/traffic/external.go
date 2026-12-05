@@ -4,11 +4,17 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 )
+
+// httpToken is RFC 9110's token production: what a method or header name may
+// consist of. The ingest endpoint repairs an external capture into stored raw
+// HTTP text, so anything else would let a caller forge extra header lines.
+var httpToken = regexp.MustCompile(`^[!#$%&'*+\-.^_` + "`" + `|~0-9A-Za-z]+$`)
 
 // ExternalExchange is one captured request/response pair handed in from
 // outside the MITM proxy (currently the browser-extension ingest endpoint).
@@ -58,6 +64,15 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	if method == "" {
 		return fmt.Errorf("empty method for %q", e.URL)
 	}
+	if !httpToken.MatchString(method) {
+		return fmt.Errorf("invalid method %q", e.Method)
+	}
+	if err := validateExternalHeaders(e.RequestHeaders); err != nil {
+		return err
+	}
+	if err := validateExternalHeaders(e.ResponseHeaders); err != nil {
+		return err
+	}
 	status := e.Status
 	if status == 0 && !e.Failed {
 		status = 200 // an omitted status keeps the historical "assume success"
@@ -106,6 +121,14 @@ func (t *Traffic) RecordExternal(e ExternalExchange) error {
 	return nil
 }
 
+// ExchangeTS returns the capture timestamp of one recorded exchange, so a
+// detail reader can label the exchange it just fetched.
+func (t *Traffic) ExchangeTS(id string) (int64, error) {
+	var ts int64
+	err := t.db.QueryRow(`SELECT ts FROM exchanges WHERE id=?`, id).Scan(&ts)
+	return ts, err
+}
+
 // insertExchange writes the index row, the body row, blob references and the
 // FTS entry inside one transaction. record() and RecordExternal share it so
 // both capture paths stay byte-identical in storage layout.
@@ -151,6 +174,21 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("committing: %w", err)
+	}
+	return nil
+}
+
+// validateExternalHeaders refuses header names outside the token grammar and
+// values carrying CR, LF or NUL, which would break out of the header line when
+// the capture is rendered as raw HTTP text.
+func validateExternalHeaders(headers map[string]string) error {
+	for name, value := range headers {
+		if !httpToken.MatchString(name) {
+			return fmt.Errorf("invalid header name %q", name)
+		}
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return fmt.Errorf("header %q contains a control character", name)
+		}
 	}
 	return nil
 }

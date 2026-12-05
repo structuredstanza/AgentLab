@@ -301,7 +301,7 @@ RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, descripti
 		return nil, err
 	}
 	for _, credential := range opts.Credentials {
-		if _, err := upsertTaskCredential(tx, t.ID, credential); err != nil {
+		if _, err := d.upsertTaskCredential(tx, t.ID, credential); err != nil {
 			return nil, err
 		}
 	}
@@ -547,29 +547,97 @@ func (d *DB) SetQueued(id int64, queued bool) error {
 // SetStatus updates a task's lifecycle status. Entering a terminal state
 // (done/failed/timeout) stamps completed_at once (COALESCE keeps the first stamp
 // stable); moving back to a non-terminal state clears it, so a re-run has no stale
-// finish time. Any status other than needs_operator clears blocked_reason: the
-// reason only describes the block that is currently in force.
+// finish time. Any status other than needs_operator clears blocked_reason and the
+// unblock probe: the reason and the condition only describe the block that is
+// currently in force, so a resume drops both.
 func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
        completed_at = CASE WHEN $1 IN ('done','failed','timeout') THEN COALESCE(completed_at, now()) ELSE NULL END,
-       blocked_reason = CASE WHEN $1 = 'needs_operator' THEN blocked_reason ELSE '' END
+       blocked_reason = CASE WHEN $1 = 'needs_operator' THEN blocked_reason ELSE '' END,
+       unblock_probe = CASE WHEN $1 = 'needs_operator' THEN unblock_probe ELSE NULL END
  WHERE id = $2`, status, id)
 	return err
 }
+
+// UnblockProbe is the structured condition report_blocked asked the engine to
+// wait on: a TCP listener that coming up means the block is gone.
+type UnblockProbe struct {
+	Kind string `json:"kind"`
+	Host string `json:"host"`
+	Port int    `json:"port"`
+}
+
+// UnblockProbeTCP is the only probe kind this version accepts.
+const UnblockProbeTCP = "tcp"
 
 // SetNeedsOperator parks a task as waiting on a human and records why. Not
 // terminal: the caller stops the loops and the task stays recoverable through
 // the normal resume path, which clears blocked_reason via SetStatus.
 func (d *DB) SetNeedsOperator(id int64, reason string) error {
+	return d.SetNeedsOperatorProbe(id, reason, nil)
+}
+
+// SetNeedsOperatorProbe is SetNeedsOperator that also stores (p != nil) or
+// clears (p == nil) the auto-resume condition, so a later block without a probe
+// never inherits an older one.
+func (d *DB) SetNeedsOperatorProbe(id int64, reason string, p *UnblockProbe) error {
+	var raw any
+	if p != nil {
+		b, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		raw = string(b)
+	}
 	_, err := d.Exec(`
 UPDATE tasks
    SET status = $1,
        blocked_reason = $2,
+       unblock_probe = $3::jsonb,
        completed_at = NULL
- WHERE id = $3`, StatusNeedsOperator, reason, id)
+ WHERE id = $4`, StatusNeedsOperator, reason, raw, id)
 	return err
+}
+
+// SetUnblockProbe stores (p != nil) or clears (p == nil) one task's unblock
+// probe without touching its status.
+func (d *DB) SetUnblockProbe(id int64, p *UnblockProbe) error {
+	var raw any
+	if p != nil {
+		b, err := json.Marshal(p)
+		if err != nil {
+			return err
+		}
+		raw = string(b)
+	}
+	_, err := d.Exec(`UPDATE tasks SET unblock_probe=$2::jsonb WHERE id=$1`, id, raw)
+	return err
+}
+
+// UnblockProbes returns every live task's persisted probe keyed by task id.
+func (d *DB) UnblockProbes() (map[int64]UnblockProbe, error) {
+	rows, err := d.Query(`SELECT id, unblock_probe::text FROM tasks
+WHERE deleted_at IS NULL AND unblock_probe IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]UnblockProbe{}
+	for rows.Next() {
+		var id int64
+		var raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, err
+		}
+		var p UnblockProbe
+		if err := json.Unmarshal([]byte(raw), &p); err != nil || p.Kind != UnblockProbeTCP || p.Host == "" || p.Port < 1 || p.Port > 65535 {
+			continue // an unusable stored probe is ignored, never an unbounded dial
+		}
+		out[id] = p
+	}
+	return out, rows.Err()
 }
 
 // TaskBlockedReasons returns the persisted blocked_reason of every task that is
@@ -801,9 +869,22 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 			return result, err
 		}
 		result.LLMRecordsDeleted, _ = res.RowsAffected()
+		// Size telemetry belongs with the call records it describes.
+		if _, err := tx.Exec(`DELETE FROM llm_context WHERE task_id=$1`, strconv.FormatInt(id, 10)); err != nil {
+			return result, err
+		}
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
+	// coverage_ledger has no foreign key, so it needs the explicit delete in the
+	// same transaction as the task row.
+	if _, err := tx.Exec(`DELETE FROM coverage_ledger WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	// Unflushed activities of this exploration would otherwise retry forever.
+	if _, err := tx.Exec(`DELETE FROM activity_outbox WHERE exploration_id=$1`, expID); err != nil {
+		return result, err
+	}
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
 		return result, err
 	}

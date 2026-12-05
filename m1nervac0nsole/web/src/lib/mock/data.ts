@@ -3468,6 +3468,7 @@ export const settings: Settings = {
   llm_pool_bind_fallback: false,
   llm_refusal_fallback_enabled: false,
   noa_compaction: false,
+  noise_profile: "off",
 };
 
 // ── LLM round-robin (failover) ──────────────────────────────────────────────────────

@@ -245,6 +245,28 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if err != nil {
 		return err
 	}
+	if finalStatus == "completed" {
+		// A completed retest feeds the machine-checked verification state in the
+		// same transaction: a reproduction is proof, a fix or an inconclusive run
+		// only adds a note (it must not claim the original evidence was verified).
+		var note string
+		switch verdict {
+		case "reproduced":
+			note = fmt.Sprintf("reproduced by retest #%d", id)
+			if _, err := tx.Exec(`UPDATE findings SET verification_status=$2, verification_note=$3 WHERE id=$1`, findingID, VerificationVerified, note); err != nil {
+				return err
+			}
+		case "fixed":
+			note = fmt.Sprintf("retest #%d reported fixed; verification state unchanged", id)
+		case "inconclusive":
+			note = fmt.Sprintf("retest #%d was inconclusive", id)
+		}
+		if note != "" && verdict != "reproduced" {
+			if _, err := tx.Exec(`UPDATE findings SET verification_note=CASE WHEN verification_note='' THEN $2 ELSE verification_note || '; ' || $2 END WHERE id=$1`, findingID, note); err != nil {
+				return err
+			}
+		}
+	}
 	if finalStatus == "completed" && verdict == "fixed" {
 		// The version that goes through notifications, sharing the same semantics as manually changing the status on the detail page.
 		//

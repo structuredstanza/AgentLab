@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -187,12 +188,27 @@ func (d *DB) upsertLesson(ctx context.Context, key, kind, cue, action string, ca
 // scoped to the task's company and category. Scope matches rank first, then
 // positive before negative before caution, then support.
 func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
+	return d.taskLessons(ctx, taskID, limit, false)
+}
+
+// TaskLessonsAdopted is the prompt-injection view: only a lesson an owner
+// adopted ever reaches an agent, so a machine-derived candidate cannot steer a
+// run before it has been reviewed.
+func (d *DB) TaskLessonsAdopted(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
+	return d.taskLessons(ctx, taskID, limit, true)
+}
+
+func (d *DB) taskLessons(ctx context.Context, taskID int64, limit int, adoptedOnly bool) ([]Lesson, error) {
 	categoryID, companyID, err := taskLessonScope(ctx, d, taskID)
 	if err != nil {
 		return nil, err
 	}
 	if limit <= 0 {
 		limit = 8
+	}
+	status := "l.status <> 'retired'"
+	if adoptedOnly {
+		status = "l.status = 'adopted'"
 	}
 	rows, err := d.QueryContext(ctx, `
 		SELECT l.id, l.kind, l.cue, l.action,
@@ -205,7 +221,7 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		           FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id
 		       ), '[]'::jsonb)
 		FROM rsi_lessons l
-		WHERE l.status <> 'retired'
+		WHERE `+status+`
 		  AND (l.company_id IS NULL OR l.company_id=$1)
 		  AND (l.category_id IS NULL OR l.category_id=$2)
 		ORDER BY (l.company_id=$1) DESC, (l.category_id=$2) DESC,
@@ -230,6 +246,51 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// lessonStatusSet mirrors the rsi_lessons CHECK constraint.
+var lessonStatusSet = map[string]bool{"candidate": true, "adopted": true, "retired": true}
+
+// SetLessonStatus moves one lesson through candidate -> adopted/retired. Only
+// an owner calls it; extraction always writes candidates.
+func (d *DB) SetLessonStatus(ctx context.Context, id int64, status string) (Lesson, error) {
+	status = strings.TrimSpace(status)
+	if !lessonStatusSet[status] {
+		return Lesson{}, fmt.Errorf("lesson status %q: %w", status, ErrMemoryInvalid)
+	}
+	var l Lesson
+	var evidence []byte
+	err := d.QueryRowContext(ctx, `
+		SELECT l.id, l.kind, l.cue, l.action,
+		       COALESCE(l.category_id,0), COALESCE(l.company_id,0), l.status,
+		       (SELECT COUNT(*) FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id),
+		       COALESCE((
+		           SELECT jsonb_agg(e.source_kind || ':' || e.source_id::text ||
+		                  CASE WHEN e.detail <> '' THEN ' (' || e.detail || ')' ELSE '' END
+		                  ORDER BY e.source_kind, e.source_id)
+		           FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id
+		       ), '[]'::jsonb)
+		FROM rsi_lessons l
+		WHERE l.id=$1`, id).
+		Scan(&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID,
+			&l.Status, &l.Support, &evidence)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Lesson{}, err
+		}
+		return Lesson{}, fmt.Errorf("lesson %d: %w", id, err)
+	}
+	if l.Status != status {
+		if _, err := d.ExecContext(ctx,
+			`UPDATE rsi_lessons SET status=$2, updated_at=now() WHERE id=$1`, id, status); err != nil {
+			return Lesson{}, fmt.Errorf("set lesson %d status: %w", id, err)
+		}
+		l.Status = status
+	}
+	if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
+		return Lesson{}, err
+	}
+	return l, nil
 }
 
 // LogLessonUsage records that these lessons were considered for a task in the

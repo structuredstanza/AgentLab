@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -97,15 +98,19 @@ func Path() string {
 }
 
 // Load reads and parses the config file. A missing/unreadable file yields a zero
-// Config (so callers fall back to defaults) rather than an error.
-func Load() Config {
+// Config (so callers fall back to defaults) rather than an error; malformed JSON
+// does not: silently ignoring it would run with defaults while the operator
+// believes the file is in effect.
+func Load() (Config, error) {
 	var c Config
 	b, err := os.ReadFile(Path())
 	if err != nil {
-		return c
+		return c, nil
 	}
-	_ = json.Unmarshal(b, &c)
-	return c
+	if err := json.Unmarshal(b, &c); err != nil {
+		return Config{}, fmt.Errorf("configuration file %s is not valid JSON: %w", Path(), err)
+	}
+	return c, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -117,8 +122,8 @@ func SkillDir() string {
 	var d string
 	if v := strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_SKILL_DIR")); v != "" {
 		d = v
-	} else if v := strings.TrimSpace(Load().SkillDir); v != "" {
-		d = v
+	} else if cfg, err := Load(); err == nil && strings.TrimSpace(cfg.SkillDir) != "" {
+		d = strings.TrimSpace(cfg.SkillDir)
 	} else {
 		d = filepath.Join(BaseDir(), "skills")
 	}
@@ -138,7 +143,11 @@ func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_PG_DSN")); v != "" {
 		return v, "environment variable M1NERVAC0NSOLE_PG_DSN", nil
 	}
-	db := Load().Database
+	cfg, err := Load()
+	if err != nil {
+		return "", "", err
+	}
+	db := cfg.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
 		return d, fmt.Sprintf("configuration file %s (database.dsn)", Path()), nil
 	}
@@ -177,16 +186,30 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
-// String is a redacted view of the resolved DSN (password masked) for logging.
+// keywordPassword matches libpq keyword/value DSNs (host=… password=…). The URL
+// parser does not recognise that shape, so without this the secret would be
+// returned verbatim by Redact.
+var keywordPassword = regexp.MustCompile(`(?i)\b(password\s*=\s*)('(?:[^'\\]|\\.)*'|\S+)`)
+
+// Redact is a redacted view of the resolved DSN (password masked) for logging.
 func Redact(dsn string) string {
+	// Keyword/value DSNs (host=… password=…) are not URL-shaped; mask them in the
+	// raw text before parsing, since parsing would re-encode the separators the
+	// keyword boundary relies on.
+	dsn = keywordPassword.ReplaceAllStringFunc(dsn, func(m string) string {
+		if i := strings.Index(m, "="); i >= 0 {
+			return m[:i+1] + "****"
+		}
+		return "****"
+	})
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return dsn
+		return "****" // unparseable: never echo bytes that may carry a password
 	}
 	if u.User != nil {
 		if _, hasPw := u.User.Password(); hasPw {
 			u.User = url.UserPassword(u.User.Username(), "****")
 		}
 	}
-	return fmt.Sprintf("%s", u.String())
+	return u.String()
 }

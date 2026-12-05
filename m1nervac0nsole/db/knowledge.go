@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -78,6 +80,9 @@ type KnowledgeEntry struct {
 	OriginIntentID int64     `json:"origin_intent_id"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+	// Disputed marks an adopted entry that at least two independent tasks
+	// judged wrong. It is a review flag only: the entry keeps rendering.
+	Disputed bool `json:"disputed"`
 }
 
 // KnowledgeInput is one write. Agent callers pass Scope=task and Status=""
@@ -123,6 +128,11 @@ type KnowledgeFilter struct {
 	Ranked        bool
 	Limit         int
 	Offset        int
+	// Unused narrows to adopted entries nothing ever retrieved (no
+	// knowledge_usage row): the review queue's "never used" filter.
+	Unused bool
+	// Disputed, when set, filters on the advisory verdict flag.
+	Disputed *bool
 }
 
 // KnowledgePatch is a partial update; nil fields stay unchanged.
@@ -250,14 +260,15 @@ func memoryTags(tags []string) []string {
 
 const knowledgeColumns = `id, scope, COALESCE(company_id,0), COALESCE(task_id,0), kind, title, body,
 	COALESCE(array_to_json(tags)::text,'[]'), status, source, COALESCE(origin_task_id,0),
-	COALESCE(origin_intent_id,0), created_at, updated_at`
+	COALESCE(origin_intent_id,0), created_at, updated_at, COALESCE(disputed,false)`
 
 // scanKnowledge scans the knowledgeColumns list plus any extra destinations.
 func scanKnowledge(sc interface{ Scan(dest ...any) error }, extra ...any) (KnowledgeEntry, error) {
 	var e KnowledgeEntry
 	var tags []byte
 	dest := []any{&e.ID, &e.Scope, &e.CompanyID, &e.TaskID, &e.Kind, &e.Title, &e.Body,
-		&tags, &e.Status, &e.Source, &e.OriginTaskID, &e.OriginIntentID, &e.CreatedAt, &e.UpdatedAt}
+		&tags, &e.Status, &e.Source, &e.OriginTaskID, &e.OriginIntentID, &e.CreatedAt, &e.UpdatedAt,
+		&e.Disputed}
 	dest = append(dest, extra...)
 	if err := sc.Scan(dest...); err != nil {
 		return e, err
@@ -727,6 +738,19 @@ func (d *DB) listKnowledge(ctx context.Context, f KnowledgeFilter, tsquery strin
 	if f.Status != "" {
 		add(`status = $%d`, f.Status)
 	}
+	if f.Unused {
+		// Only an adopted entry can be "never used": a candidate nobody read is
+		// just a candidate, and the review queue already lists those.
+		where = append(where, `status = 'adopted'`,
+			`NOT EXISTS (SELECT 1 FROM knowledge_usage u WHERE u.knowledge_id = knowledge_entries.id)`)
+	}
+	if f.Disputed != nil {
+		if *f.Disputed {
+			where = append(where, `disputed`)
+		} else {
+			where = append(where, `NOT disputed`)
+		}
+	}
 	if f.Source != "" {
 		add(`source = $%d`, f.Source)
 	}
@@ -961,6 +985,40 @@ func promotionScrub(e KnowledgeEntry, ids identifierScrubber) (title, body strin
 	return title, body, tags, redactions + secrets
 }
 
+// KnowledgeHygieneIssues reports why text is not fit to leave its task, mirroring
+// deployment/verify_learning.py's check_knowledge: an instruction-injection
+// marker, a routable IP literal, an email literal, or an origin identifier that
+// survived generalisation. An empty result means the text may be promoted.
+func KnowledgeHygieneIssues(title, body string, tags, identifiers []string) []string {
+	fields := append([]string{title, body}, tags...)
+	joined := strings.Join(fields, "\n")
+	var issues []string
+	for _, re := range memoryInjectionRE {
+		if re.MatchString(joined) {
+			issues = append(issues, "instruction-injection marker present")
+			break
+		}
+	}
+	for _, m := range ipv4CandidateRE.FindAllString(joined, -1) {
+		ip := net.ParseIP(m)
+		if ip == nil || ip.To4() == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		issues = append(issues, fmt.Sprintf("routable IP literal leaked (%s)", m))
+		break
+	}
+	if m := emailRE.FindString(joined); m != "" {
+		issues = append(issues, fmt.Sprintf("email literal leaked (%s)", m))
+	}
+	for _, re := range compileTargetIdentifiers(identifiers) {
+		if m := re.FindString(joined); m != "" {
+			issues = append(issues, fmt.Sprintf("target identifier leaked (%s)", m))
+			break
+		}
+	}
+	return issues
+}
+
 // PromoteKnowledge moves a task entry to company, environment or global scope,
 // adopts it, and re-scrubs it with the origin task's identifiers so no
 // hostname, IP or company name travels with it. The redaction count is returned
@@ -1016,6 +1074,10 @@ func (d *DB) PromoteKnowledge(ctx context.Context, id int64, scope string, compa
 		return KnowledgeEntry{}, 0, err
 	}
 	title, body, tags, redactions := promotionScrub(cur, newIdentifierScrubber(identifiers))
+	if issues := KnowledgeHygieneIssues(title, body, tags, identifiers); len(issues) > 0 {
+		return KnowledgeEntry{}, 0, fmt.Errorf("knowledge %d is not fit for %s scope: %s: %w",
+			id, scope, strings.Join(issues, "; "), ErrMemoryInvalid)
+	}
 
 	row := d.QueryRowContext(ctx, `
 UPDATE knowledge_entries
@@ -1161,6 +1223,174 @@ func memoryRenderLine(s string, limit int) string {
 		s = re.ReplaceAllString(s, "[filtered]")
 	}
 	return s
+}
+
+// RefreshKnowledgeDispute flags an entry disputed once two independent tasks
+// (distinct task ids) recorded a 'wrong' verdict about it. The flag is advisory:
+// it never retires the entry, so an agent - or target text steering one - cannot
+// silence memory by voting.
+func (d *DB) RefreshKnowledgeDispute(ctx context.Context, knowledgeID int64) error {
+	if knowledgeID <= 0 {
+		return nil
+	}
+	var tasks int
+	if err := d.QueryRowContext(ctx, `
+SELECT count(DISTINCT task_id) FROM task_reflections
+WHERE signal->>'verdict'='wrong' AND signal->'about' ? $1`,
+		"K"+strconv.FormatInt(knowledgeID, 10)).Scan(&tasks); err != nil {
+		return fmt.Errorf("count knowledge verdicts: %w", err)
+	}
+	if tasks < 2 {
+		return nil
+	}
+	if _, err := d.ExecContext(ctx,
+		`UPDATE knowledge_entries SET disputed=true WHERE id=$1 AND NOT disputed`, knowledgeID); err != nil {
+		return fmt.Errorf("mark knowledge disputed: %w", err)
+	}
+	return nil
+}
+
+// DraftKnowledgeFromFindings turns a task's confirmed findings into task-scope
+// candidate knowledge at close, so the review queue already holds what the run
+// taught. AddKnowledge applies the cap, scrub and origin-identifier
+// generalisation, and a re-draft of the same title refreshes instead of
+// duplicating. Returns the number of new candidates.
+func (d *DB) DraftKnowledgeFromFindings(ctx context.Context, taskID int64) (int, error) {
+	if taskID <= 0 {
+		return 0, fmt.Errorf("draft knowledge needs a task id: %w", ErrMemoryInvalid)
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT vulnclass, COALESCE(name,''), severity, summary
+FROM findings
+WHERE task_id=$1 AND status='confirmed' AND lower(severity) IN ('critical','high','medium','low')
+ORDER BY CASE lower(severity) WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC, id DESC
+LIMIT 20`, taskID)
+	if err != nil {
+		return 0, fmt.Errorf("draft knowledge findings: %w", err)
+	}
+	type draft struct{ vulnclass, name, severity, summary string }
+	var found []draft
+	for rows.Next() {
+		var f draft
+		if err := rows.Scan(&f.vulnclass, &f.name, &f.severity, &f.summary); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("draft knowledge findings: %w", err)
+		}
+		found = append(found, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("draft knowledge findings: %w", err)
+	}
+	rows.Close()
+	if len(found) == 0 {
+		return 0, nil
+	}
+	var before int
+	if err := d.QueryRowContext(ctx, `
+SELECT count(*) FROM knowledge_entries
+WHERE scope='task' AND task_id=$1 AND source='reflection'`, taskID).Scan(&before); err != nil {
+		return 0, fmt.Errorf("draft knowledge count: %w", err)
+	}
+	for _, f := range found {
+		label := strings.TrimSpace(f.name)
+		if label == "" {
+			label = f.vulnclass
+		}
+		_, _, err := d.AddKnowledge(ctx, KnowledgeInput{
+			Scope: "task", TaskID: taskID, Kind: "indicator",
+			Title:  "Finding: " + label,
+			Body:   f.summary + "\n\nSeverity: " + f.severity + "\nMechanism: " + f.vulnclass,
+			Source: "reflection",
+		})
+		switch {
+		case err == nil:
+		case errors.Is(err, ErrMemoryCapReached):
+			return 0, nil
+		case errors.Is(err, ErrMemoryInvalid):
+			// Operator-owned or retired title: leave it to the operator.
+		default:
+			return 0, err
+		}
+	}
+	var after int
+	if err := d.QueryRowContext(ctx, `
+SELECT count(*) FROM knowledge_entries
+WHERE scope='task' AND task_id=$1 AND source='reflection'`, taskID).Scan(&after); err != nil {
+		return 0, fmt.Errorf("draft knowledge count: %w", err)
+	}
+	return after - before, nil
+}
+
+// PromoteWellUsedCandidates promotes a task candidate to company scope once the
+// same lesson has been retrieved in at least minTasks distinct tasks. A task
+// entry is visible only to its own task, so cross-task use is counted by
+// normalised title: the repeat across engagements is what earns promotion. The
+// promotion runs through PromoteKnowledge, so the hygiene checks apply and a
+// refused entry simply stays a candidate. minTasks below 2 is off.
+func (d *DB) PromoteWellUsedCandidates(ctx context.Context, minTasks int) (int, error) {
+	if minTasks < 2 {
+		return 0, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT k.id, COALESCE(NULLIF(k.origin_task_id,0), k.task_id), k.title
+FROM knowledge_entries k
+WHERE k.scope='task' AND k.status='candidate' AND k.source<>'operator'
+ORDER BY k.id`)
+	if err != nil {
+		return 0, fmt.Errorf("auto-promote candidates: %w", err)
+	}
+	type candidate struct {
+		id     int64
+		origin int64
+		title  string
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.origin, &c.title); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("auto-promote candidates: %w", err)
+		}
+		candidates = append(candidates, c)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("auto-promote candidates: %w", err)
+	}
+	rows.Close()
+
+	promoted := 0
+	for _, c := range candidates {
+		var tasks int
+		if err := d.QueryRowContext(ctx, `
+SELECT count(DISTINCT u.task_id)
+FROM knowledge_usage u
+JOIN knowledge_entries e ON e.id=u.knowledge_id
+WHERE lower(e.title)=lower($1) AND u.task_id IS NOT NULL`, c.title).Scan(&tasks); err != nil {
+			return promoted, fmt.Errorf("auto-promote usage count: %w", err)
+		}
+		if tasks < minTasks {
+			continue
+		}
+		companies, err := d.taskCompanyIDs(ctx, c.origin)
+		if err != nil {
+			return promoted, err
+		}
+		if len(companies) == 0 {
+			// Company scope needs a company; an engagement without one keeps the
+			// candidate rather than widening it to global.
+			continue
+		}
+		if _, _, err := d.PromoteKnowledge(ctx, c.id, "company", companies[0]); err != nil {
+			if errors.Is(err, ErrMemoryInvalid) {
+				continue
+			}
+			return promoted, err
+		}
+		promoted++
+	}
+	return promoted, nil
 }
 
 // isUniqueViolation reports a Postgres 23505 without importing the driver's

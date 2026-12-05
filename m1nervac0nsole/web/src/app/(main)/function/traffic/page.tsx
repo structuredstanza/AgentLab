@@ -7,13 +7,16 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
   Loader2Icon,
   RadioTowerIcon,
   SearchIcon,
+  SlidersHorizontalIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
@@ -44,9 +47,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
+import { formatBytes } from "@/lib/format-bytes";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+import { HarImportDialog } from "./_components/har-import-dialog";
+import { RewriteRulesSheet } from "./_components/rewrite-rules-sheet";
+import { StreamMessages } from "./_components/stream-messages";
+import { TrafficReplayPanel } from "./_components/traffic-replay-panel";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString(getDateLocale(), {
@@ -56,16 +65,6 @@ function fmtTime(ts: string) {
     minute: "2-digit",
     second: "2-digit",
   });
-}
-
-function fmtBytes(n: number) {
-  if (n <= 0) return "0 B";
-  // GB matters for the reclaimed-space figure a full purge reports; a capture-heavy
-  // instance can hand back several.
-  const units = ["B", "KB", "MB", "GB"];
-  const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
-  const v = n / 1024 ** i;
-  return `${i === 0 ? v : v.toFixed(1)} ${units[i]}`;
 }
 
 function statusTone(status: number) {
@@ -153,6 +152,9 @@ export default function TrafficPage() {
   const [deleteMode, setDeleteMode] = React.useState<"filter" | "selected" | "all" | null>(null); // null = dialog closed
   const [deleting, setDeleting] = React.useState(false);
   const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+  const [harOpen, setHarOpen] = React.useState(false);
+  const [rewriteOpen, setRewriteOpen] = React.useState(false);
+  const [exporting, setExporting] = React.useState(false);
 
   // Debounce both filters so we don't refetch on every keystroke.
   React.useEffect(() => {
@@ -289,7 +291,7 @@ export default function TrafficPage() {
           const reclaimed = r.reclaimed ?? 0;
           toast.success(
             reclaimed > 0
-              ? t("toast.purgedWithSpace", { deleted: r.deleted, space: fmtBytes(reclaimed) })
+              ? t("toast.purgedWithSpace", { deleted: r.deleted, space: formatBytes(reclaimed) })
               : t("toast.purged", { deleted: r.deleted }),
           );
         }
@@ -342,6 +344,47 @@ export default function TrafficPage() {
   const pageCount = Math.max(1, Math.ceil(total / size));
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + exchanges.length;
+
+  // Export what is selected, or the whole current filter when nothing is
+  // selected. The filename comes from the server's attachment header.
+  const exportHAR = async (ids: string[]) => {
+    setExporting(true);
+    try {
+      const r = await api.trafficExportHAR(
+        {
+          host: hostQ,
+          method,
+          q: queryQ,
+          body: bodyQ,
+          path: pathQ,
+          status: statusFilter,
+          respMin: respMinQ,
+          respMax: respMaxQ,
+          sort: sort.field,
+          order: sort.direction,
+        },
+        ids,
+      );
+      const blob = await r.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "m1nervac0nsole-traffic.har";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 0);
+      const exported = r.headers.get("X-M1nervac0nsole-HAR-Exported") ?? "";
+      toast.success(t("toast.exported", { count: exported || "?" }));
+      if (r.headers.get("X-M1nervac0nsole-HAR-Truncated") === "true") {
+        toast.warning(t("toast.exportTruncated"));
+      }
+    } catch (e) {
+      toast.error(t("toast.exportFailed", { error: (e as Error).message }));
+    } finally {
+      setExporting(false);
+    }
+  };
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -488,6 +531,34 @@ export default function TrafficPage() {
         >
           <EraserIcon className="size-3.5" />
           {t("toolbar.purgeAll")}
+        </Button>
+        <Button variant="outline" size="sm" className="h-8" onClick={() => setHarOpen(true)}>
+          <UploadIcon className="size-3.5" />
+          {t("toolbar.importHar")}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          disabled={selectedFlows.size === 0 || exporting}
+          onClick={() => void exportHAR([...selectedFlows])}
+        >
+          <DownloadIcon className="size-3.5" />
+          {t("toolbar.exportSelected")}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-8"
+          disabled={total === 0 || exporting}
+          onClick={() => void exportHAR([])}
+        >
+          <DownloadIcon className="size-3.5" />
+          {t("toolbar.exportFiltered")}
+        </Button>
+        <Button variant="outline" size="sm" className="h-8" onClick={() => setRewriteOpen(true)}>
+          <SlidersHorizontalIcon className="size-3.5" />
+          {t("toolbar.rewriteRules")}
         </Button>
         <div className="relative max-w-sm flex-1">
           <SearchIcon className="absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -730,7 +801,7 @@ export default function TrafficPage() {
                         {e.content_type}
                       </span>
                     </TableCell>
-                    <TableCell className="text-right text-xs tabular-nums">{fmtBytes(e.resp_len)}</TableCell>
+                    <TableCell className="text-right text-xs tabular-nums">{formatBytes(e.resp_len)}</TableCell>
                   </TableRow>
                 ))}
                 {exchanges.length === 0 && (
@@ -769,9 +840,11 @@ export default function TrafficPage() {
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
               </SheetHeader>
               <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
+                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2 sm:grid-cols-4">
                   <TabsTrigger value="request">{t("detail.request")}</TabsTrigger>
                   <TabsTrigger value="response">{t("detail.response")}</TabsTrigger>
+                  <TabsTrigger value="replay">{t("detail.replay")}</TabsTrigger>
+                  <TabsTrigger value="stream">{t("detail.stream")}</TabsTrigger>
                 </TabsList>
                 <TabsContent value="request" className="min-h-0 overflow-auto">
                   {detailLoading ? (
@@ -793,11 +866,27 @@ export default function TrafficPage() {
                     <HttpCodeBlock raw={detail?.resp ?? ""} />
                   )}
                 </TabsContent>
+                <TabsContent value="replay" className="min-h-0 overflow-auto">
+                  <TrafficReplayPanel key={selected.id} exchange={selected} />
+                </TabsContent>
+                <TabsContent value="stream" className="min-h-0 overflow-auto">
+                  <StreamMessages key={selected.id} exchangeId={selected.id} />
+                </TabsContent>
               </Tabs>
             </>
           )}
         </SheetContent>
       </Sheet>
+
+      <HarImportDialog
+        open={harOpen}
+        onOpenChange={setHarOpen}
+        onImported={() => {
+          setPage(0);
+          setReloadTick((t) => t + 1);
+        }}
+      />
+      <RewriteRulesSheet open={rewriteOpen} onOpenChange={setRewriteOpen} />
 
       <AlertDialog
         open={deleteMode !== null}

@@ -15,12 +15,12 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { KNOWLEDGE_TOOL_KEYS, TRAFFIC_TOOL_KEYS } from "@/lib/agent-tool-keys";
 import { api } from "@/lib/api";
 import type { Agent, Tool } from "@/lib/types";
 
 // Traffic tools are host tools gated by the global traffic capture switch: bindable, but
-// only usable when capture is on. Keep in sync with traffic.SeedToolMetas.
-const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
+// only usable when capture is on. The key list is shared with the agent editor.
 
 // paramRows flattens schema.properties into an ordered row list for editing.
 // name/type/required are read-only (welded to the Go handler); description/default
@@ -139,7 +139,8 @@ function ToolEditor({
 }) {
   const t = useTranslations("toolboxPage");
   // traffic tools can't be bound/enabled until the global traffic capture switch is on.
-  const trafficGated = TRAFFIC_TOOL_KEYS.has(tool.key) && !captureOn;
+  const trafficGated = TRAFFIC_TOOL_KEYS[tool.key] === true && !captureOn;
+  const isKnowledgeTool = KNOWLEDGE_TOOL_KEYS[tool.key] === true;
   const [description, setDescription] = React.useState(tool.description);
   const [bound, setBound] = React.useState<string[]>(tool.agents);
   const [enabled, setEnabled] = React.useState(tool.enabled);
@@ -185,6 +186,11 @@ function ToolEditor({
         {trafficGated && (
           <div className="border border-warning/40 bg-warning/10 px-3 py-2 text-muted-foreground text-xs">
             {t.rich("trafficGatedNote", { b: (c) => <b>{c}</b> })}
+          </div>
+        )}
+        {isKnowledgeTool && (
+          <div className="border border-border bg-muted/30 px-3 py-2 text-muted-foreground text-xs">
+            {t("knowledgeNote")}
           </div>
         )}
         {/* binding + switch */}

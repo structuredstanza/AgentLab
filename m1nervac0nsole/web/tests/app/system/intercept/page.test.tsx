@@ -22,6 +22,7 @@ vi.mock("@/lib/api", () => ({
     interceptSetToolConfig: h.setToolConfig,
     interceptGetJudgeConfig: vi.fn(async () => ({
       enabled: false,
+      mode: "closed",
       profile_id: 0,
       prompt: "",
       timeout_seconds: 15,

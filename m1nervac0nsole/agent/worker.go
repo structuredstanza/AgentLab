@@ -92,6 +92,10 @@ type Worker struct {
 	// the rendered system prompt. Empty = off. It is data, not instructions:
 	// the server renders it from outcome records and sets it before the run.
 	lessonsBlock string
+	// noiseBlock is the code-owned low-and-slow guidance for the active noise
+	// profile, appended after the prompt body and outside the data envelope
+	// because it is operator guidance, not target-derived data. Empty = off.
+	noiseBlock string
 	// mem is the task's knowledge base + reflection pool, forwarded into the
 	// run's ToolSet (recall / knowledge_add / reflect). nil = they refuse.
 	mem MemoryStore
@@ -172,6 +176,11 @@ func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w
 // SetLessonsBlock sets the code-owned RSI evidence block (data, not prompt). The
 // server renders it from outcome records and is never editable through the prompt UI.
 func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
+
+// SetNoiseBlock sets the code-owned noise-profile guidance for this worker
+// (agent.NoiseProfileBlock). Empty = no block. Appended outside the data
+// envelope: it is the operator's setting, not target-derived data.
+func (w *Worker) SetNoiseBlock(block string) { w.noiseBlock = block }
 
 // SetMemory wires the task's knowledge base + reflection pool into this run's
 // ToolSet (recall / knowledge_add / reflect). nil = those tools refuse.
@@ -390,7 +399,7 @@ func workerStaticSystem(proxyAddr, caCert, dataDir string) string {
 	// caCert is present only when the recording MITM is on, which is exactly when
 	// the traffic_* tools are registered — so it gates the traffic-tool note.
 	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
+	return body + untrustedContentTail(body) + workerTrafficBlock(caCert != "") + workerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
 }
 
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
@@ -426,17 +435,18 @@ func renderIntentTask(intent *db.Node, extra string) string {
 // must NOT widen the worker's job — it still does only its assigned intent. Its sole
 // purpose is letting the worker read context (existing facts/assets/hints)
 // so it avoids redundant work and doesn't re-derive what others already found.
-func renderWorkerGraphOverview(data map[string]any) string {
+// The derived fields go inside env's frame; env is built once per launch message.
+func renderWorkerGraphOverview(data map[string]any, env dataEnvelope) string {
 	// coverage signals to the planner "which categories are undertested / whether to expand the scope", conflicting with the worker's duty to "only handle the assigned intent" -> strip it from the worker's view. data is a new map dedicated to this worker; deleting keys does not affect the planner.
 	delete(data, "coverage")
-	b, err := json.Marshal(data)
-	if err != nil {
+	sections := renderOverviewSections(data, env)
+	if sections == "" {
 		return "" // fall back silently: the worker just won't have the global context
 	}
-	return "\n\n[Global exploration situation (read-only; helps you place your intent in the bigger picture)]:\n" +
+	return env.intro() + "\n\n[Global exploration situation (read-only; helps you place your intent in the bigger picture)]:\n" +
 		"Below is the current exploration overview for the whole task. Two uses: first, know what others have already found so you do not repeat it; second, connect your own intent to the whole while you work.\n" +
-		"**Diverging is good**: while pursuing this intent, think deeply and make connections. The only line is - do not actually execute another intent (that belongs to another worker, dispatched by the planner). Whenever you notice a lead worth something (a cross-asset linkage, a suspected entry to another exploit chain, a global-level anomaly), **record it as a fact for the planner** - that is a real output of yours, not optional. Better to report one extra lead for the planner to judge than to keep it to yourself.\n" +
-		string(b)
+		"**Diverging is good**: while pursuing this intent, think deeply and make connections. The only line is - do not actually execute another intent (that belongs to another worker, dispatched by the planner). Whenever you notice a lead worth something (a cross-asset linkage, a suspected entry to another exploit chain, a global-level anomaly), **record it as a fact for the planner** - that is a real output of yours, not optional. Better to report one extra lead for the planner to judge than to keep it to yourself." +
+		sections
 }
 
 // Execute runs one intent. hooks (the per-task Guard) gates every tool call; may
@@ -510,22 +520,16 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	// Place task-invariant guidance and deferred tool catalog before DynamicBoundary
-	// so KV prefix caching carries across intents, then append per-intent dynamic
-	// context (runDir, intent payload, reflections, target assets) after the boundary.
-	staticPrefix := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir) + w.lessonsBlock
-	if w.wantConstraints() {
-		staticPrefix += constraintBlock(ts) // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
-	}
-	system, _ := deferredSystem(staticPrefix, def)
-	boundary := len(system)
-	dynamicTail := workerArtifactSpec(runDir) + renderIntentTask(intent, reflectionsBlock(ctx, w.reflections))
+	// One envelope (one fresh nonce) per launch user message. Intent-anchored
+	// assets are target-controlled, so they ride this message in a data frame,
+	// never the system prompt. The overview itself stays lazy: a resumed run
+	// ("Continue.") does not need it.
+	workerEnv := newDataEnvelope()
+	assetsBlock := ""
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
-				if b, err := json.Marshal(assets); err == nil {
-					dynamicTail += "\n\nTarget assets for this intent's asset_ids:\n" + string(b)
-				}
+				assetsBlock = renderWorkerIntentAssets(assets, workerEnv)
 				// These assets explicitly targeted by the intent are automatically included in the task's test scope (same approach as insertAssets
 				// conservative granularity). upsertTaskScope's ON CONFLICT DO NOTHING + uq_task_scope
 				// The unique index guarantees duplicates are never added; reruns/retries are likewise an idempotent no-op.
@@ -538,6 +542,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
+	staticPrefix := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir) + w.noiseBlock + frameLessonsBlock(w.lessonsBlock)
+	if w.wantConstraints() {
+		staticPrefix += constraintBlock(ts) // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
+	}
+	system, _ := deferredSystem(staticPrefix, def)
+	boundary := len(system)
+	dynamicTail := workerArtifactSpec(runDir) + renderIntentTask(intent, frameMemoryBlock(reflectionsBlock(ctx, w.reflections)))
 	dynamicTail += "\n\nBegin the intent above: do only it, produce only facts, assets and findings, and stop when done."
 	system = append(system, dynamicTail)
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget and determines the wrap-up wording (see taskclock.go).
@@ -576,7 +587,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// HTTP from Bash subcommands goes through the recording proxy by default, and trusts its CA (tools need no -x/-k).
 		BashEnv:    ProxyEnv(proxy, w.proxyCACert),
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxTurns:   w.turnCap(ctx), // 0 = unlimited (configurable in agent management), clamped by the intent budget
 		// Wall-clock budget, checked at turn boundaries; never interrupts mid-turn. 0 = unlimited. When a task-level deadline exists, clamp to min(own budget,
 		// time remaining until the deadline), so this run naturally enters wrap-up when the task reaches its deadline (see taskclock.go).
 		MaxDuration: maxDur,
@@ -591,6 +602,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		Todos:         actool.NewTodoStore(),                  // Session-level temporary to-do list (TodoWrite), for planning only; discarded on exit.
 		NonStreaming:  w.nonStreaming(),                       // When this profile selects non-streaming, call Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = no upper limit on sending; the server-side default decides
+		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
@@ -659,8 +672,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	initialOverview := func() string {
-		if ov := renderWorkerGraphOverview(tsx.graphOverviewData()); strings.TrimSpace(ov) != "" {
-			return ov
+		overview := renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
+		if assetsBlock != "" {
+			if strings.TrimSpace(overview) == "" {
+				overview = workerEnv.intro()
+			}
+			overview += assetsBlock
+		}
+		if strings.TrimSpace(overview) != "" {
+			return overview
 		}
 		return "Begin the intent given in the system prompt: do only it, produce only facts, assets and findings, and stop when done."
 	}

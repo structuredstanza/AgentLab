@@ -22,11 +22,12 @@ type ReviewBackground struct {
 // ReviewInput contains only the current call and explicitly selected background.
 // Execution history and call correlation belong to the separate audit record.
 type ReviewInput struct {
-	Version    int               `json:"version"`
-	WorkingDir string            `json:"working_directory,omitempty"`
-	Background *ReviewBackground `json:"background,omitempty"`
-	Tool       string            `json:"tool_name"`
-	Arguments  json.RawMessage   `json:"arguments"`
+	Version        int               `json:"version"`
+	WorkingDir     string            `json:"working_directory,omitempty"`
+	Background     *ReviewBackground `json:"background,omitempty"`
+	OperatorPolicy *ReviewPolicy     `json:"operator_policy,omitempty"`
+	Tool           string            `json:"tool_name"`
+	Arguments      json.RawMessage   `json:"arguments"`
 }
 
 type reviewContextKey struct{}

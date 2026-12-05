@@ -266,6 +266,30 @@ func (s *Server) reconcileConcurrency() {
 	defer s.concMu.Unlock()
 	enabled, limit := s.m.ConcurrencyLimit()
 
+	// A task whose provider chain is ready again must resume the intents the
+	// outage blocked. This reconciliation runs periodically, so it (not only a
+	// profile edit) is where readiness returning is observed; reopening only
+	// blocked rows makes it a no-op on the common path.
+	for _, task := range s.m.List() {
+		lifecycle := task.lifecycleSnapshot()
+		if lifecycle.Paused || isTerminalStatus(lifecycle.Status) ||
+			!s.engine.ReadyFor(task) || s.engine.ActiveLLMCalls(task.ID) > 0 {
+			continue
+		}
+		reopened := int64(0)
+		for _, reason := range []string{db.IntentBlockedLLMQuota, db.IntentBlockedLLMRefused} {
+			if n, err := task.Store.ReopenIntentsByBlockedReason(reason); err != nil {
+				log.Printf("[concurrency] task %s reopen %s-blocked intents failed: %v", task.ID, reason, err)
+			} else {
+				reopened += n
+			}
+		}
+		if reopened > 0 {
+			log.Printf("[concurrency] task %s provider ready again: reopened %d LLM-blocked intents", task.ID, reopened)
+			task.Notify()
+		}
+	}
+
 	// A task whose provider chain becomes unavailable cannot do useful work and
 	// must not reserve a limited running slot forever. Park it persistently so a
 	// later profile edit/recovery can re-enter through the same FIFO path.

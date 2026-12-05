@@ -62,6 +62,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	if ToolResolve != nil {
 		out = ToolResolve(ctx, agentKey, out)
 	}
+	// Optional relevance projection (tool_rag, off by default): only removes
+	// tools after the binding filter, never adds one.
+	out = applyToolRAG(ctx, agentKey, out, def.Deferred)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	// Register lowercase/snake_case aliases for the CamelCase built-ins (Bash →
 	// bash, WebFetch → web_fetch) as hidden aliases, so a model that drifts to

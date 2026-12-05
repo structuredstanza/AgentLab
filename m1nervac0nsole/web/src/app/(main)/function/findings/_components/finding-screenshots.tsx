@@ -26,7 +26,7 @@ export function FindingScreenshots({ items }: { items?: FindingScreenshot[] }) {
                 // biome-ignore lint/performance/noImgElement: a workspace PNG served by the API; next/image cannot optimize it.
                 <img src={href} alt={name} loading="lazy" className="max-h-40 rounded-md border object-contain" />
               )}
-              <a href={href} title={shot.path} className="truncate text-primary text-xs hover:underline">
+              <a href={href} className="truncate text-primary text-xs hover:underline">
                 {name}
               </a>
             </li>

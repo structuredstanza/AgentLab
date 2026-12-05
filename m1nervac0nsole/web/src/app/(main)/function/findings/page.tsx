@@ -47,11 +47,13 @@ import type {
   FindingGroup,
   FindingStats,
   FindingStatus,
+  FindingVerificationStatus,
   Severity,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { AssetTree, assetPathOf } from "./_components/asset-tree";
+import { FindingBulkStatus } from "./_components/finding-bulk-status";
 import {
   FINDING_STATUSES,
   type FindingEdit,
@@ -71,6 +73,8 @@ const FINDING_LIST_PREFERENCE_KEY = "m1nervac0nsole_finding_list_preferences";
 type FindingView = "flat" | "grouped" | "asset";
 
 const FINDING_VIEWS: FindingView[] = ["flat", "grouped", "asset"];
+
+const VERIFICATION_STATUSES: FindingVerificationStatus[] = ["unverified", "verified", "failed"];
 
 // One-time snapshot of the asset tree. Unlike the other two views, the asset view does not poll; it re-queries only when the view is entered, the filters change,
 // or discoveries have been modified on this page.
@@ -133,6 +137,7 @@ export default function FindingsPage() {
   const [view, setView] = React.useState<FindingView>("flat");
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
+  const [verification, setVerification] = React.useState<"all" | FindingVerificationStatus>("all");
   const [vulnclass, setVulnclass] = React.useState<string>("all");
   const [task, setTask] = React.useState<string>("all");
   const [sort, setSort] = React.useState<"severity" | "time">("severity");
@@ -163,7 +168,7 @@ export default function FindingsPage() {
   const retestRefreshVersion = React.useRef(0);
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
-  const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query]);
+  const filterFingerprint = JSON.stringify([severity, status, verification, vulnclass, task, sort, query]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
 
@@ -201,6 +206,7 @@ export default function FindingsPage() {
           view?: unknown;
           severity?: unknown;
           status?: unknown;
+          verification?: unknown;
           vulnclass?: unknown;
           task?: unknown;
           sort?: unknown;
@@ -211,6 +217,12 @@ export default function FindingsPage() {
         }
         if (parsed.status === "all" || FINDING_STATUSES.includes(parsed.status as FindingStatus)) {
           setStatus(parsed.status as "all" | FindingStatus);
+        }
+        if (
+          parsed.verification === "all" ||
+          VERIFICATION_STATUSES.includes(parsed.verification as FindingVerificationStatus)
+        ) {
+          setVerification(parsed.verification as "all" | FindingVerificationStatus);
         }
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
@@ -226,9 +238,9 @@ export default function FindingsPage() {
     if (!preferencesHydrated) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
-      JSON.stringify({ view, severity, status, vulnclass, task, sort }),
+      JSON.stringify({ view, severity, status, verification, vulnclass, task, sort }),
     );
-  }, [preferencesHydrated, severity, sort, status, task, view, vulnclass]);
+  }, [preferencesHydrated, severity, sort, status, verification, task, view, vulnclass]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);
@@ -287,7 +299,7 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, vulnclass, task, query, sort },
+        filters: { severity, status, verification_status: verification, vulnclass, task, query, sort },
         ids: [...selectedIds],
       });
       setExportOpen(false);
@@ -327,6 +339,7 @@ export default function FindingsPage() {
         pageSize: flatPageSize,
         severity,
         status,
+        verification_status: verification,
         vulnclass,
         task,
         query,
@@ -340,7 +353,19 @@ export default function FindingsPage() {
       // Polling keeps the last successful snapshot visible.
       setFlat((current) => ({ ...current, loading: false }));
     }
-  }, [activeAssetScope, filterFingerprint, flatPage, flatPageSize, severity, status, vulnclass, task, query, sort]);
+  }, [
+    activeAssetScope,
+    filterFingerprint,
+    flatPage,
+    flatPageSize,
+    severity,
+    status,
+    verification,
+    vulnclass,
+    task,
+    query,
+    sort,
+  ]);
 
   // loadAssetTree fetches the entire asset tree. The tree does not change with the selected node (otherwise selecting one node would collapse it into a single chain),
   // so assetScope is not passed here.
@@ -350,7 +375,15 @@ export default function FindingsPage() {
     const request = ++assetTreeRequest.current;
     setAssetTree((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingAssetTree({ severity, status, vulnclass, task, query, sort });
+      const result = await api.findingAssetTree({
+        severity,
+        status,
+        verification_status: verification,
+        vulnclass,
+        task,
+        query,
+        sort,
+      });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree({
         nodes: result.nodes ?? [],
@@ -365,7 +398,7 @@ export default function FindingsPage() {
       setAssetTree((current) => ({ ...current, loading: false }));
       toast.error(t("toast.assetTreeFailed", { error: (e as Error).message }));
     }
-  }, [filterFingerprint, severity, status, vulnclass, task, query, sort, t]);
+  }, [filterFingerprint, severity, status, verification, vulnclass, task, query, sort, t]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -377,6 +410,7 @@ export default function FindingsPage() {
         pageSize,
         severity,
         status,
+        verification_status: verification,
         vulnclass,
         task,
         query,
@@ -389,7 +423,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [filterFingerprint, page, pageSize, severity, status, vulnclass, task, query, sort]);
+  }, [filterFingerprint, page, pageSize, severity, status, verification, vulnclass, task, query, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -414,6 +448,7 @@ export default function FindingsPage() {
           pageSize: groupPageSize,
           severity,
           status,
+          verification_status: verification,
           vulnclass,
           task: key,
           query,
@@ -448,7 +483,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [filterFingerprint, severity, status, vulnclass, query, sort],
+    [filterFingerprint, severity, status, verification, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -630,6 +665,32 @@ export default function FindingsPage() {
     [refreshAfterMutation, setFindings, status, t, tStatus],
   );
 
+  // afterBulkStatus applies one triage state to the selected rows locally, then
+  // drops them when the active status filter no longer matches.
+  const afterBulkStatus = React.useCallback(
+    (_updated: number, next: FindingStatus) => {
+      const ids = new Set(selectedIds);
+      const drop = status !== "all" && next !== status;
+      setFindings((cur) => {
+        const mapped = cur.map((x) => (x.finding_id && ids.has(x.finding_id) ? { ...x, status: next } : x));
+        return drop ? mapped.filter((x) => !(x.finding_id && ids.has(x.finding_id))) : mapped;
+      });
+      if (drop) {
+        const removed = ids.size;
+        setTotal((t) => Math.max(0, t - removed));
+        setFlat((cur) => ({ ...cur, total: Math.max(0, cur.total - removed) }));
+      }
+      setSelectedIds(new Set());
+      api
+        .findingStats()
+        .then(setStats)
+        .catch(() => {
+          /* the local update stays valid if the aggregate refresh fails */
+        });
+    },
+    [selectedIds, setFindings, status],
+  );
+
   // The detailed report expanded inline is cached by a globally stable row key. The report is a large Markdown blob that list queries don't include,
   // so it is fetched separately by finding_id only when the row is expanded; done with empty text = this vulnerability has no report yet.
   const [reports, setReports] = React.useState<Record<string, FindingReport>>({});
@@ -769,7 +830,9 @@ export default function FindingsPage() {
 
   // Count of filters hidden inside the advanced disclosure, so a collapsed
   // filter can never silently shape the table.
-  const advancedFilterCount = [vulnclass !== "all", task !== "all", sort !== "severity"].filter(Boolean).length;
+  const advancedFilterCount = [verification !== "all", vulnclass !== "all", task !== "all", sort !== "severity"].filter(
+    Boolean,
+  ).length;
   const assetPath = React.useMemo(
     () => (view === "asset" ? assetPathOf(assetTree.nodes, assetScope) : []),
     [assetScope, assetTree.nodes, view],
@@ -905,9 +968,12 @@ export default function FindingsPage() {
 
           <div className="ml-auto flex items-center gap-3">
             {selectedIds.size > 0 && (
-              <span className="text-muted-foreground text-xs tabular-nums">
-                {t("selectedCount", { count: selectedIds.size })}
-              </span>
+              <>
+                <span className="text-muted-foreground text-xs tabular-nums">
+                  {t("selectedCount", { count: selectedIds.size })}
+                </span>
+                <FindingBulkStatus ids={[...selectedIds]} onDone={afterBulkStatus} />
+              </>
             )}
             <Button size="sm" variant="outline" onClick={openExport}>
               <DownloadIcon /> {t("export")}
@@ -937,6 +1003,20 @@ export default function FindingsPage() {
                 {stats.vulnclasses.map((vc) => (
                   <SelectItem key={vc} value={vc}>
                     {vc}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select value={verification} onValueChange={(v) => setVerification(v as "all" | FindingVerificationStatus)}>
+              <SelectTrigger size="sm" className="w-40">
+                <SelectValue placeholder={t("verification.filterLabel")} />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">{t("verification.all")}</SelectItem>
+                {VERIFICATION_STATUSES.map((st) => (
+                  <SelectItem key={st} value={st}>
+                    {t(`verification.${st}`)}
                   </SelectItem>
                 ))}
               </SelectContent>

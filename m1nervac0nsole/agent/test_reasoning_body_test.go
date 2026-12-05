@@ -244,7 +244,7 @@ func TestCaptureRecordsRewrittenRequestBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "", llm.FormatAnthropic)
+	client, err := quotaAwareHTTPClient("", "", "", llm.FormatAnthropic)
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}

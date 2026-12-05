@@ -15,6 +15,16 @@ import (
 )
 
 func newSession(ctx context.Context, opts agentcore.Options) (context.Context, *agentcore.Session) {
+	// The host-owned system prompt is static across a run's turns, so mark all
+	// of it as the cacheable prefix unless the caller already split it. 0 would
+	// disable the provider's cache breakpoint and re-bill the whole prompt.
+	if opts.DynamicBoundary == 0 {
+		opts.DynamicBoundary = len(opts.SystemPrompt)
+	}
+	// Background tasks outlive the turn that starts them, which would keep a
+	// completed run's processes alive outside its execution session. No agent
+	// needs them, so none gets them.
+	opts.DisableBackgroundTasks = true
 	// Background tasks and PTY shells spawn from the session's own root context,
 	// not from the turn that started them, so the run's execution identity has to
 	// be handed to the SDK explicitly. Every agent builds its session here, which

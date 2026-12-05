@@ -34,6 +34,7 @@ import (
 	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 	utls "github.com/refraction-networking/utls"
 
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/limits"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/netpolicy"
 )
 
@@ -80,6 +81,10 @@ type Transport struct {
 	mu    sync.Mutex
 	conns map[string]*connState // by proxy ConnContext id
 	pool  map[poolKey]*poolEntry
+
+	// pace is the per-host noise governor. Its profile is off unless the
+	// operator stored a noise_profile setting, so it adds no latency by default.
+	pace *Pacer
 }
 
 // connState is what one client connection established: the session it was
@@ -101,6 +106,7 @@ func New(cfg Config) *Transport {
 		keyLog: cfg.KeyLogWriter,
 		conns:  make(map[string]*connState),
 		pool:   make(map[poolKey]*poolEntry),
+		pace:   NewPacer(limits.NoiseProfile{}),
 	}
 	if t.keyLog == nil {
 		t.keyLog = keyLogWriter()

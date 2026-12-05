@@ -17,6 +17,7 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { Textarea } from "@/components/ui/textarea";
 import { getDateLocale } from "@/i18n/datetime";
 import { api, type ToolInstallResult } from "@/lib/api";
+import { formatBytes } from "@/lib/format-bytes";
 import type { ToolManifest, ToolPreview } from "@/lib/types";
 
 // formatCommand is what the operator reads: the argv exactly as the executor
@@ -66,13 +67,6 @@ kind = "output"
 data = { value = "{{ record.value }}" }
 `;
 
-// fmtSize is the published binary's size in the unit an operator reads.
-function fmtSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function fmtTime(ts: string): string {
   return new Date(ts).toLocaleString(getDateLocale(), {
     year: "numeric",
@@ -118,7 +112,7 @@ export function TemplateCard({ manifest, onClick }: { manifest: ToolManifest; on
           <span className="break-all">{manifest.artifact.path}</span>
           <span className="break-all">sha256 {manifest.artifact.sha256}</span>
           <span>
-            {fmtSize(manifest.artifact.size)} · {fmtTime(manifest.artifact.installed_at)}
+            {formatBytes(manifest.artifact.size)} · {fmtTime(manifest.artifact.installed_at)}
           </span>
         </div>
       )}
@@ -264,7 +258,7 @@ function TemplateBody({
                 <div className="flex flex-wrap items-center gap-2">
                   <Label className="text-xs">{t("artifactLabel")}</Label>
                   <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
-                    {fmtSize(artifact.size)}
+                    {formatBytes(artifact.size)}
                   </Badge>
                   <span className="text-muted-foreground text-xs">{fmtTime(artifact.installed_at)}</span>
                 </div>

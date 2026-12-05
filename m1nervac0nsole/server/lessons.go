@@ -49,6 +49,10 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 	if t == nil {
 		return
 	}
+	// The noise-profile guidance is operator policy, not task-derived data, so it
+	// rides the worker's code-owned prompt tail and is set regardless of the
+	// lesson and memory injection modes.
+	wk.SetNoiseBlock(agent.NoiseProfileBlock(storedNoiseProfile(s.m.PG()).Name))
 	memMode := memoryMode()
 	s.bindTaskMemory(t, wk, pl, memMode)
 	lessonMode := rsiLessonsMode()
@@ -65,7 +69,7 @@ func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
 		// which holds the task's admission.
 		ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
 		defer cancel()
-		lessons, err := s.m.PG().TaskLessons(ctx, taskID, 8)
+		lessons, err := s.m.PG().TaskLessonsAdopted(ctx, taskID, 8)
 		if err != nil {
 			log.Printf("[rsi] lesson selection failed for task %s: %v", t.ID, err)
 		} else {
@@ -140,4 +144,40 @@ func (s *Server) extractTaskLessons(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"extracted": n})
+}
+
+// patchLesson serves PATCH /api/lessons/{id}: an owner moves one lesson through
+// candidate -> adopted/retired. Extraction only ever writes candidates, and the
+// prompt injection path reads adopted lessons only, so this is the gate that
+// lets a lesson reach an agent.
+func (s *Server) patchLesson(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid lesson id")
+		return
+	}
+	var body struct {
+		Status string `json:"status"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "invalid JSON")
+		return
+	}
+	status := strings.TrimSpace(body.Status)
+	if status != "candidate" && status != "adopted" && status != "retired" {
+		writeErr(w, 400, "status must be candidate, adopted or retired")
+		return
+	}
+	lesson, err := s.m.PG().SetLessonStatus(r.Context(), id, status)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		writeErr(w, 404, "lesson not found")
+	case errors.Is(err, db.ErrMemoryInvalid):
+		writeErr(w, 400, err.Error())
+	case err != nil:
+		log.Printf("[rsi] lesson %d patch failed: %v", id, err)
+		writeErr(w, 500, "lesson update failed")
+	default:
+		writeJSON(w, 200, map[string]any{"lesson": lesson})
+	}
 }

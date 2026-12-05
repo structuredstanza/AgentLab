@@ -123,6 +123,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getDateLocale } from "@/i18n/datetime";
 import { ApiError, api } from "@/lib/api";
+import { formatBytes } from "@/lib/format-bytes";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import {
@@ -144,13 +145,6 @@ import {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// fmtBytes renders a human file size for the upload manifest.
-function fmtBytes(n: number): string {
-  if (n >= 1 << 20) return `${(n / (1 << 20)).toFixed(1)} MB`;
-  if (n >= 1 << 10) return `${(n / (1 << 10)).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 // appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block
 // (tasksPage.upload.marker): first upload adds the header, later uploads append bullets
@@ -158,7 +152,7 @@ function fmtBytes(n: number): string {
 // the UI language; the includes() check reuses the same translated marker.
 function appendUploads(desc: string, atts: ChatAttachment[], t: Translator): string {
   const marker = t("upload.marker");
-  const bullets = atts.map((a) => `- ${a.abs ?? a.path} (${fmtBytes(a.size)})`).join("\n");
+  const bullets = atts.map((a) => `- ${a.abs ?? a.path} (${formatBytes(a.size)})`).join("\n");
   if (desc.includes(marker)) {
     return `${desc.replace(/\s*$/, "")}\n${bullets}\n`;
   }

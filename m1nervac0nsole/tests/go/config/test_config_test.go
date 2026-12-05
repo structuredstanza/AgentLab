@@ -56,3 +56,38 @@ func TestPostgresDSNPrecedence(t *testing.T) {
 		t.Errorf("dsn source label should name database.dsn: %q", source)
 	}
 }
+
+// A malformed config file must surface, naming the path, instead of silently
+// running with defaults while the operator believes it is in effect.
+func TestLoadReportsMalformedJSON(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"database":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("M1NERVAC0NSOLE_CONFIG", cfgPath)
+	t.Setenv("M1NERVAC0NSOLE_PG_DSN", "")
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("malformed JSON must be an error")
+	} else if !strings.Contains(err.Error(), cfgPath) {
+		t.Fatalf("error does not name the config path: %v", err)
+	}
+	if _, _, err := config.PostgresDSN(); err == nil || !strings.Contains(err.Error(), cfgPath) {
+		t.Fatalf("PostgresDSN error=%v, want the config path named", err)
+	}
+}
+
+// Redact is used for startup logging; no DSN shape may put a password there.
+func TestRedactNeverReturnsAPassword(t *testing.T) {
+	for _, dsn := range []string{
+		"postgres://u:s3cret@db:5432/app?sslmode=disable",
+		"host=db user=u password=s3cret dbname=app",
+		"host=db password='two words' dbname=app",
+		"postgres://u:s3cret@db:notaport/app",
+	} {
+		got := config.Redact(dsn)
+		if strings.Contains(got, "s3cret") || strings.Contains(got, "two words") {
+			t.Errorf("Redact(%q)=%q leaks the password", dsn, got)
+		}
+	}
+}

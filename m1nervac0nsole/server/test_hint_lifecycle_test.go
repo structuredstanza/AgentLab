@@ -185,14 +185,18 @@ func TestChurnTriggerReachesPlannerOncePerAsset(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := task.Store.SetNodeState(iid, "running"); err != nil {
+		if err := task.Store.SetNodeState(iid, "open"); err != nil {
 			t.Fatal(err)
+		}
+		token, err := task.Store.ClaimIntentToken(iid, "churn-test")
+		if err != nil || token == 0 {
+			t.Fatalf("claim intent %d: token=%d err=%v", iid, token, err)
 		}
 		node, err := task.Store.GetNode(iid)
 		if err != nil || node == nil {
 			t.Fatalf("read intent %d: node=%v err=%v", iid, node, err)
 		}
-		if ok := s.engine.runIntent(context.Background(), task, "churn-test", worker, node, "", ""); !ok {
+		if ok := s.engine.runIntent(context.Background(), task, "churn-test", worker, node, token, "", ""); !ok {
 			t.Fatal("runIntent did not settle the claimed intent")
 		}
 		if node, err := task.Store.GetNode(iid); err != nil || node == nil || node.State != "exhausted" {

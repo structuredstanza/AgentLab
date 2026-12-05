@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"strconv"
 
@@ -16,6 +17,9 @@ import (
 
 // seedFindingWorkflowTools refreshes built-in tool descriptions once per settings flag.
 func (s *Server) seedFindingWorkflowTools() {
+	// Record-time verification point for report_finding; installed here because
+	// this setup hook runs once per server and owns the finding workflow.
+	agent.FindingVerifier = s.verifyFinding
 	const hostSearchDescriptionFlag = "finding_workflow_tools_v3_host_search_description"
 	if value, _, _ := s.m.pg.GetSetting(hostSearchDescriptionFlag); value != "true" {
 		// Only replace the original built-in text. A user-edited description is
@@ -180,6 +184,24 @@ func (s *Server) toolBindFindingTraffic() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			s.verifyFinding(ctx, id)
 			return jsonResult(trafficSummary(list))
 		})
+}
+
+// verifyFinding recomputes the machine-checked verification state from the
+// finding's declared evidence quotes (S1) and its bound response bodies. It
+// never fails the caller: the binding or report already succeeded.
+func (s *Server) verifyFinding(ctx context.Context, findingID int64) {
+	readBody := func(snap db.TrafficEvidenceSnapshot) ([]byte, error) {
+		body, _, err := s.evidenceStore().OpenBody(snap, "response")
+		if err != nil {
+			return nil, err
+		}
+		defer body.Close()
+		return io.ReadAll(io.LimitReader(body, 4<<20+1))
+	}
+	if _, _, err := s.m.pg.VerifyFinding(ctx, findingID, readBody); err != nil {
+		log.Printf("[findings] verification #%d: %v", findingID, err)
+	}
 }

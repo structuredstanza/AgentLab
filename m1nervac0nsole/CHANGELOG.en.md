@@ -8,6 +8,44 @@ This document records the changes in this edition. The format follows [Keep a Ch
 
 - Use jurisdiction-neutral legal notices and examples across the application and documentation, without changing existing matching and compatibility rules.
 
+### Upstream security fixes adopted (ARTEX 0.5-0.7.1)
+
+- `ask_operator` screenshots must be regular files inside the task's own directory; absolute paths outside it and symlinks are refused.
+- The built-in recursive-delete rule catches separated flags (`rm -r -f`, `rm -R -f`); an unedited built-in row is rewritten on upgrade, operator-edited rows are left alone. Deny and ask text rules also match the shell-decoded command (`r\m`, `"r"m`, `$'\x72m'`), and a Bash command the parser cannot read trips them.
+- An intercept rule whose regex does not compile now blocks instead of being skipped (the API already refuses saving one). A failing model judge now asks the operator instead of allowing the call.
+- `M1NERVAC0NSOLE_LLM_PROVIDER` is matched case- and whitespace-insensitively, so `Ollama` no longer falls through to Anthropic with the Anthropic key. The model client follows same-origin redirects only.
+- Enrichment DNS no longer uses hardcoded public resolvers.
+- Asset block rules match canonical IP and domain spellings (`::1`, IPv4-mapped IPv6, zones, trailing dots) and are stored canonically.
+- Hardening: security headers on every response; JWTs are HS256 with issuer and audience (operators log in again after upgrade); `?token=` works on stream routes only; login throttling sends `Retry-After`; new passwords need 12 characters; the global proxy password is masked in `GET /api/traffic` and settings; `/api/health` hides the version from anonymous callers and `/api/ready` reports database readiness; MCP responses are capped at 8 MiB with protocol negotiation; ingested traffic rejects CR/LF/NUL headers; URL credentials are stripped from stored assets; task archives open files through one root with an identity recheck and validate their journals; transcripts and noa archives are owner-only; skill file operations refuse symlink escapes; LLM endpoints in private or reserved ranges are refused (loopback stays allowed); invalid DSNs are never logged unredacted and a malformed `config.json` fails startup.
+- Markdown never loads images from another origin. `update_finding_report` writes only findings of the calling task. Agent sessions no longer get background-task tools, and every session sets the prompt-cache boundary.
+
+### Deterministic automation
+
+- Intent claims are leased (90 s, 15 s heartbeat, fencing token): a worker that dies loses its intent back to the frontier and its late writes are discarded.
+- A task with two planner rounds that produce nothing, or that sits idle with open intents, is parked `needs_operator` with a reason; tasks only waiting for their LLM provider are exempt, and quota- or refusal-blocked intents reopen automatically when the provider is ready again.
+- An `ask_operator` wait that times out parks the intent as paused; the operator's reply resumes it.
+- `run_tool` stores the assets and facts it parsed. `report_finding` validates severity, accepts counter-evidence, confidence rationale, `evidence_quotes` and `poe_level`, and flags probable duplicates for review. `add_intent` refuses near-duplicate intents unless overridden. `prove_goal` needs observed facts and refuses findings triaged as false positive, duplicate or ignored. New `ingest_scan_output` (nmap XML, nuclei/httpx JSONL, ffuf JSON, bbot) and `record_coverage` tools.
+- Findings are verified against bound response bodies (S1): every quoted line must appear verbatim and the proof level must be at least 3; retests that reproduce a finding verify it.
+- Reports are generated at task end (`report.md`, included in the archive) with a coverage section, proof strength and stale-report marking; stale reports are re-queued to the reporter. Bulk finding status, lesson status control (only adopted lessons reach prompts), disputed knowledge, never-used knowledge filter, knowledge hygiene at promotion, auto-drafted knowledge candidates and a task-close digest notification.
+- Pending approvals carry a deterministic risk score and can be decided in batches; approval records name who decided.
+- New settings (all in `/api/settings`): `tool_results_auto_persist` (on), `intent_dedup_mode` (soft), `tool_rate_default_inject` (on), `planner_stall_rounds` (2), `idle_watchdog_heartbeats` (3), `report_auto_generate` (on), and opt-in `recon_chain_enabled`, `scope_auto_include_subdomains`, `churn_intercept_threshold`, `knowledge_auto_promote_uses`, `plan_auto_apply`; notification summary/asset limits via `PUT /api/notify/limits`.
+
+### Larger features
+
+- **Secrets at rest**: LLM profile keys and proxies, task credentials, MCP server env, notification channel config, secret settings and custom tool commands are stored as AES-256-GCM `enc:v1:` ciphertext. The key lives in `<data dir>/secret.key` (0600, created on first start) or `M1NERVAC0NSOLE_SECRET_KEY_FILE`; existing plaintext is encrypted once on start; a missing or wrong key refuses startup by path. Losing the key loses those credentials (no rotation yet). The server also removes the database, admin and setup credentials from its own process environment and from spawned tools.
+- **Closed-question judge**: the model judge answers fixed yes/no questions and code derives allow/ask/deny; malformed answers ask. New installs that enable the judge get closed mode; installs that already configured it stay freeform. `mode` is part of the judge config.
+- **Noise governor**: `noise_profile` (off/polite/stealth, default off) paces proxied requests per host with a token bucket, jitter, an in-flight cap and 429/503 `Retry-After` backoff; `GET/PUT /api/noise` show and change it.
+- **Traffic tooling**: HAR import (task-scoped, scope-checked, deterministic ids) and export, replay of a recorded request through the task's gateway session, request rewrite rules (created disabled, rewritten exchanges marked `X-M1nervac0nsole-Rewrite`), and a WebSocket/stream message viewer with direction filter (`traffic_messages` tool).
+- **Agent economics**: optional token/turn budgets per task and intent (`budget_*`, off by default, spend restored after restart), optional tool relevance projection (`tool_rag`, off), size-only prompt telemetry per model call (`llm_context`, disable with `M1NERVAC0NSOLE_CONTEXT_TELEMETRY=0`), and a durable activity outbox replayed on start.
+- **Knowledge pack**: embedded MITRE ATT&CK, OWASP WSTG and CWE reference data with source licenses and checksums, served read-only to planner and worker by `knowledge_lookup`; `scripts/knowledge/build.py --check` verifies it offline.
+- **Untrusted-data envelope**: target-derived text reaching the agents (assets, intent summaries, trigger text, lessons, tool output) is framed as data with a per-message nonce; the untrusted-data rule is a code-owned prompt tail that prompt edits cannot remove.
+- **Gap closure**: optional derived intent priority (`intent_priority_mode`, default `model`), optional automatic closing of a direction that keeps repeating without results (`stagnation_close_repeats`, default off), optional auto-resume of a `needs_operator` task when the planner's `unblock_probe` (an in-scope TCP target) becomes reachable (`auto_resume_probe`, default off), `POST /api/tasks/{id}/reflections/derive` to re-derive a task's reflections, a per-profile LLM User-Agent, and intercept rule packs (`readonly-platform`, `passive-recon`) that are seeded disabled and never outrank deny rules.
+
+### Lab
+
+- `lab image-build --load`, `lab restart` (refuses while tasks are active unless `--force`), `lab export --if-due N`; `--verify-learning` also gates candidate knowledge. `lab start` reports capture-setting drift instead of forcing the settings (`--reset-capture-settings` restores the old behaviour).
+- `lab export-timer install|remove|status [--if-due N]` installs a daily systemd user timer running `lab export --if-due N --verify-learning`.
+
 ### Orchestrator, harness, telemetry and infrastructure hardening
 
 - **Orchestrator & prompts**: Replace worker idle polling with event-driven `wakeSignal` broadcasts (`Task.workWake` / `wakeWorkers`) and detach/cancel terminal `taskRuntime` loops immediately in `Engine.stopTaskRuntime`. Persist the planner's `TodoWrite` scratchpad per task (`Task.PlanTodos()` via `Planner.SetTodoStoreResolver`), wire background cold-node compaction admission, LLM accounting, and delete cancellation via `agent.CompactorHooks`, order `workerSystem` invariant sections before `DynamicBoundary` for cross-intent KV prefix caching, trim Planner SDK tools to read/orchestration tools (`defaultToolsExcept("Write", "Edit", "MultiEdit", "Bash", "Sleep")` plus `DropCoverageTools`), and return structured `IntentOutcome` handoffs (`Worker.ExecuteOutcome`, `Task.NotifyOutcome`, `TriggerEvent.Outcome`).

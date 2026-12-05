@@ -344,6 +344,17 @@ type Manager struct {
 
 	llmPoolMu sync.RWMutex
 	llmPools  map[string]*llmpool.Pool
+
+	// taskCloseNotice announces a task's queued knowledge candidates through the
+	// notifier; nil (no notifier built) drops the announcement.
+	taskCloseNotice func(text string, taskID int64)
+}
+
+// SetTaskCloseNotice installs the notifier's task-close digest sink.
+func (m *Manager) SetTaskCloseNotice(fn func(text string, taskID int64)) {
+	m.mu.Lock()
+	m.taskCloseNotice = fn
+	m.mu.Unlock()
 }
 
 // Settings keys the UI toggles at runtime.
@@ -443,9 +454,21 @@ func (m *Manager) SetWorkers(n int) error {
 // Enrich returns the asset auto-completion engine (may be nil if init failed).
 func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 
+// ManagerOption configures NewManager. Secrets at rest is opt-in because it
+// encrypts credential columns under a key file: tests build managers with
+// throwaway data dirs against a shared database, and encrypting there would
+// destroy the operator's real credentials under a key that disappears with the
+// temp dir.
+type ManagerOption func(*managerOptions)
+
+type managerOptions struct{ secrets bool }
+
+// WithSecrets turns on at-rest encryption of credential columns (the binary does).
+func WithSecrets() ManagerOption { return func(o *managerOptions) { o.secrets = true } }
+
 // NewManager connects to PostgreSQL and, if proxyAddr is non-empty, starts the
 // traffic-recording proxy. PostgreSQL is required (it is the single data source).
-func NewManager(dir, proxyAddr string) (*Manager, error) {
+func NewManager(dir, proxyAddr string, opts ...ManagerOption) (*Manager, error) {
 	// Resolve the data dir to an ABSOLUTE path up front. Every data path derives
 	// from it — notably the MITM CA cert, whose path is injected into worker shells
 	// (SSL_CERT_FILE/CURL_CA_BUNDLE) and read by WebFetch. A relative path (the
@@ -466,6 +489,18 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	pg, err := pgdb.Open(dsn)
 	if err != nil {
 		return nil, err
+	}
+	var mo managerOptions
+	for _, opt := range opts {
+		opt(&mo)
+	}
+	if mo.secrets {
+		// Load the at-rest key and encrypt legacy plaintext before any credential
+		// is read: the web-search keys and proxies below come from encrypted columns.
+		if err := pg.InitSecrets(dir); err != nil {
+			pg.Close()
+			return nil, fmt.Errorf("secrets at rest: %w", err)
+		}
 	}
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
@@ -510,6 +545,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 			return nil, fmt.Errorf("recover traffic delete staging: %w", err)
 		}
 		m.gw = gw
+		m.ApplyNoiseProfile() // pacing survives restarts; default off
 		m.traffic = tr
 		go func() {
 			log.Printf("[traffic] recording proxy on %s (set HTTP_PROXY=%s + trust _ca CA)", proxyAddr, tr.ProxyAddr())
@@ -1197,6 +1233,13 @@ func (m *Manager) Close() error {
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
+	// Last durable flush: replay any activity rows still queued before the
+	// database handle goes away. Startup replays whatever a hard crash leaves.
+	if n, err := m.pg.FlushAllActivityOutboxes(); err != nil {
+		log.Printf("[activity] outbox flush at shutdown failed: %v", err)
+	} else if n > 0 {
+		log.Printf("[activity] replayed %d queued activity rows at shutdown", n)
+	}
 	return m.pg.Close()
 }
 
@@ -1795,6 +1838,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	}
 	m.extractLessons(n)
 	m.deriveTaskReflections(n)
+	m.draftTaskKnowledge(n)
+	m.autoPromoteKnowledge()
+	m.generateTaskReport(n)
 	return true, nil
 }
 
@@ -1835,6 +1881,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		}
 		m.extractLessons(n)
 		m.deriveTaskReflections(n)
+		m.draftTaskKnowledge(n)
+		m.autoPromoteKnowledge()
+		m.generateTaskReport(n)
 	}
 	return nil
 }
@@ -1883,6 +1932,48 @@ func (m *Manager) deriveTaskReflections(taskID int64) {
 	defer cancel()
 	if _, err := m.pg.DeriveTaskReflections(ctx, taskID); err != nil {
 		log.Printf("[memory] task reflection derivation failed for task %d: %v", taskID, err)
+	}
+}
+
+// draftTaskKnowledge turns the task's confirmed findings into task-scope
+// candidate knowledge at close, then announces how many are queued. Best-effort
+// and bounded like the other close-time derivations.
+func (m *Manager) draftTaskKnowledge(taskID int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	queued, err := m.pg.DraftKnowledgeFromFindings(ctx, taskID)
+	if err != nil {
+		log.Printf("[memory] knowledge draft failed for task %d: %v", taskID, err)
+		return
+	}
+	if queued <= 0 {
+		return
+	}
+	m.mu.RLock()
+	notice := m.taskCloseNotice
+	m.mu.RUnlock()
+	if notice != nil {
+		notice(fmt.Sprintf("%d knowledge candidate(s) queued for review", queued), taskID)
+	}
+}
+
+// autoPromoteKnowledge promotes candidates used across enough tasks
+// (knowledge_auto_promote_uses, default 0 = off). Best-effort: a refusal or a
+// failure leaves the candidate in the queue for the owner.
+func (m *Manager) autoPromoteKnowledge() {
+	minUses := settingInt(m.pg, settingKnowledgeAutoPromoteUses, 0)
+	if minUses < 2 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	promoted, err := m.pg.PromoteWellUsedCandidates(ctx, minUses)
+	if err != nil {
+		log.Printf("[memory] knowledge auto-promote failed: %v", err)
+		return
+	}
+	if promoted > 0 {
+		log.Printf("[memory] knowledge auto-promote: %d candidate(s) promoted", promoted)
 	}
 }
 
@@ -1942,6 +2033,18 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	result.AssetsDetached = dbResult.AssetsDetached
 	result.FindingsDeleted = dbResult.FindingsDeleted
 	result.LLMRecordsDeleted = dbResult.LLMRecordsDeleted
+
+	// thorough coverage_ledger has no foreign key, so the cascade cannot remove
+	// its rows; delete them now that the task row is gone. A failure leaves
+	// orphan rows (an id is never reused), which is a leak, not corruption -
+	// the transactional home for this is db/tasks.go (reported to the parent).
+	{
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if _, cerr := m.pg.DeleteCoverageByTask(ctx, n); cerr != nil {
+			log.Printf("[coverage] task %d rows not deleted: %v", n, cerr)
+		}
+		cancel()
+	}
 
 	// PostgreSQL is now authoritative: finalize the staged external deletion and
 	// forget the live task even if a final purge reports an error. Such errors are

@@ -10,13 +10,13 @@ import (
 	"regexp"
 	"strconv"
 
+	"github.com/google/uuid"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
 	"github.com/structuredstanza/norma/llm"
 	"github.com/structuredstanza/norma/transcript"
-	"github.com/google/uuid"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
@@ -42,17 +42,9 @@ const (
 // runs a one-shot JSON classification with an explanation for every verdict.
 func (s *Server) wireInterceptReviewer() {
 	s.m.interceptor.SetReviewer(func(ctx context.Context, profileID int64, prompt string, input intercept.ReviewInput) (intercept.Decision, error) {
-		if profileID == 0 {
-			if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
-				profileID = p.ID
-			}
-		}
-		if profileID == 0 {
-			return intercept.Decision{}, errors.New(errNoJudgeModel)
-		}
-		prov, _, ok := s.providerForProfile(profileID)
-		if !ok {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf(errJudgeModelUnavailable, profileID)
+		prov, profileID, err := s.judgeProvider(profileID)
+		if err != nil {
+			return intercept.Decision{ProfileID: profileID}, err
 		}
 		// Tag this call's usage as the "judge" lane so the config page can report
 		// how much the fallback approval has spent, separate from model profiles.
@@ -67,6 +59,39 @@ func (s *Server) wireInterceptReviewer() {
 		}
 		return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
 	})
+	// Closed mode: one call answers every question; the interceptor parses the
+	// answers and takes the decision itself.
+	s.m.interceptor.SetCompleter(func(ctx context.Context, profileID int64, system, user string) (string, int64, error) {
+		prov, profileID, err := s.judgeProvider(profileID)
+		if err != nil {
+			return "", profileID, err
+		}
+		ctx = llmrec.WithWorker(ctx, judgeWorkerLane)
+		text, err := judgeCompletionMax(ctx, prov, system, user, closedJudgeMaxTokens)
+		return text, profileID, err
+	})
+}
+
+// closedJudgeMaxTokens bounds the closed-question reply: eight short answers
+// with one evidence line of at most 200 characters each.
+const closedJudgeMaxTokens = 1536
+
+// judgeProvider resolves the configured judge profile (0 -> active/default) to a
+// provider.
+func (s *Server) judgeProvider(profileID int64) (llm.Provider, int64, error) {
+	if profileID == 0 {
+		if p, err := s.m.pg.ActiveProfile(); err == nil && p != nil {
+			profileID = p.ID
+		}
+	}
+	if profileID == 0 {
+		return nil, 0, errors.New(errNoJudgeModel)
+	}
+	prov, _, ok := s.providerForProfile(profileID)
+	if !ok {
+		return nil, profileID, fmt.Errorf(errJudgeModelUnavailable, profileID)
+	}
+	return prov, profileID, nil
 }
 
 func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
@@ -80,11 +105,15 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 // judgeCompletion uses an independent, atomic call; partial or tool-bearing
 // answers must never authorize the intercepted operation.
 func judgeCompletion(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
+	return judgeCompletionMax(ctx, prov, system, user, 1024)
+}
+
+func judgeCompletionMax(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
 		System:      []string{system},
 		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
+		MaxTokens:   maxTokens,
 		Temperature: &temp,
 		Thinking:    "disabled",
 	}
@@ -219,7 +248,64 @@ func (s *Server) interceptToggleRule(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "enabled": req.Enabled})
 }
 
+// --- intercept rule packs ---
+
+// interceptListRulePacks returns the code-defined packs with their stored rows
+// and enabled state, so the settings page can show exactly what each allows.
+func (s *Server) interceptListRulePacks(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	packs, err := pg.ListInterceptRulePacks(intercept.RulePacks)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"packs": packs})
+}
+
+// interceptSetRulePack toggles every row of one pack. Operator rules and other
+// packs are untouched.
+func (s *Server) interceptSetRulePack(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	name := r.PathValue("name")
+	if !intercept.HasRulePack(name) {
+		writeErr(w, 404, "unknown rule pack")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	n, err := pg.SetInterceptRulePackEnabled(name, req.Enabled)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if n == 0 {
+		writeErr(w, 404, "rule pack has no stored rules")
+		return
+	}
+	s.m.interceptor.Invalidate()
+	writeJSON(w, 200, map[string]any{"name": name, "enabled": req.Enabled, "rules": n})
+}
+
 // --- pending (ask) ---
+
+// pendingWithRisk is a pending approval plus its deterministic risk estimate.
+// The score is computed on read, never stored, so a rule change re-scores every
+// open request.
+type pendingWithRisk struct {
+	db.InterceptPending
+	RiskScore intercept.RiskReport `json:"risk_score"`
+}
 
 func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -231,10 +317,11 @@ func (s *Server) interceptListPending(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if pending == nil {
-		pending = []db.InterceptPending{}
+	out := make([]pendingWithRisk, 0, len(pending))
+	for _, p := range pending {
+		out = append(out, pendingWithRisk{p, intercept.ScoreRisk(p.ToolName, p.ToolInput)})
 	}
-	writeJSON(w, 200, map[string]any{"pending": pending})
+	writeJSON(w, 200, map[string]any{"pending": out})
 }
 
 func (s *Server) interceptGetOne(w http.ResponseWriter, r *http.Request) {
@@ -335,7 +422,7 @@ func (s *Server) interceptHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
-	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source")}
+	filter := db.InterceptApprovalFilter{Status: q.Get("status"), DecisionSource: q.Get("decision_source"), DecidedBy: q.Get("decided_by")}
 	switch filter.Status {
 	case "", "pending", "allowed", "denied", "timeout":
 	default:
@@ -345,6 +432,13 @@ func interceptFilterParams(q url.Values) (db.InterceptApprovalFilter, error) {
 	case "", "model", "rule", "unknown":
 	default:
 		return filter, fmt.Errorf("decision_source must be one of model, rule, or unknown")
+	}
+	switch filter.DecidedBy {
+	case "", db.DecidedByHuman, db.DecidedByModel, db.DecidedByRule, db.DecidedBySystem:
+	default:
+		if !db.ValidDecidedBy(filter.DecidedBy) {
+			return filter, fmt.Errorf("decided_by must be one of human, rule, model, or system")
+		}
 	}
 	return filter, nil
 }
@@ -381,7 +475,7 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "The decision value must be either allowed or denied")
 		return
 	}
-	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
+	if err := s.m.interceptor.DecideAs(id, req.Decision == "allowed", db.DecidedByHuman+":"+adminUsername); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
 			writeErr(w, 409, err.Error())
 			return
@@ -438,6 +532,12 @@ func (s *Server) interceptSetJudgeConfig(w http.ResponseWriter, r *http.Request)
 	var req intercept.JudgeConfig
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	switch req.Mode {
+	case "", intercept.JudgeModeClosed, intercept.JudgeModeFreeform:
+	default:
+		writeErr(w, 400, "The mode value must be one of closed or freeform")
 		return
 	}
 	switch req.FailAction {

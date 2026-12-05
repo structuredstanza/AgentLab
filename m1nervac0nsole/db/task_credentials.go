@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -64,14 +65,18 @@ func (d *DB) UpsertTaskCredential(taskID int64, in TaskCredentialInput) (TaskCre
 	if err != nil {
 		return TaskCredential{}, err
 	}
-	return upsertTaskCredential(d, taskID, in)
+	return d.upsertTaskCredential(d, taskID, in)
 }
 
-func upsertTaskCredential(q interface {
+func (d *DB) upsertTaskCredential(q interface {
 	QueryRow(string, ...any) *sql.Row
 }, taskID int64, in TaskCredentialInput) (TaskCredential, error) {
+	stored, err := d.seal(colCredPass, in.Password)
+	if err != nil {
+		return TaskCredential{}, fmt.Errorf("seal credential password: %w", err)
+	}
 	var c TaskCredential
-	err := q.QueryRow(`
+	err = q.QueryRow(`
 		INSERT INTO task_credentials (task_id, domain, username, password, source, note)
 		VALUES ($1, $2, $3, $4, $5, $6)
 		ON CONFLICT (task_id, domain, username) DO UPDATE
@@ -80,8 +85,14 @@ func upsertTaskCredential(q interface {
 		    note     = CASE WHEN EXCLUDED.note = '' THEN task_credentials.note ELSE EXCLUDED.note END,
 		    updated_at = now()
 		RETURNING id, task_id, domain, username, password, source, note, created_at, updated_at`,
-		taskID, in.Domain, in.Username, in.Password, in.Source, in.Note).
+		taskID, in.Domain, in.Username, stored, in.Source, in.Note).
 		Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt)
+	if err != nil {
+		return c, err
+	}
+	// The blank-password update returns the stored (sealed) value; every
+	// returned password is plaintext.
+	c.Password, err = d.open(colCredPass, c.Password)
 	return c, err
 }
 
@@ -99,6 +110,9 @@ func (d *DB) TaskCredentials(taskID int64) ([]TaskCredential, error) {
 	for rows.Next() {
 		var c TaskCredential
 		if err := rows.Scan(&c.ID, &c.TaskID, &c.Domain, &c.Username, &c.Password, &c.Source, &c.Note, &c.CreatedAt, &c.UpdatedAt); err != nil {
+			return nil, err
+		}
+		if c.Password, err = d.open(colCredPass, c.Password); err != nil {
 			return nil, err
 		}
 		out = append(out, c)

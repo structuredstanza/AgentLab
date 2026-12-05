@@ -293,7 +293,7 @@ function PoolSheet({
 // Model config drawer (create and edit share the same form)
 // ─────────────────────────────────────────────────────────────────────────────
 
-function ProfileSheet({
+export function ProfileSheet({
   profile,
   open,
   onOpenChange,
@@ -324,6 +324,7 @@ function ProfileSheet({
   const [maxTokens, setMaxTokens] = React.useState("0"); // Output cap per reply; 0 = do not send
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // Field name used for the cap; NONE = max_tokens
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // Custom session header name; empty = do not send
+  const [userAgent, setUserAgent] = React.useState(""); // User-Agent sent on model requests; empty = the shared identity
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // Retry override for this config; all 0 = follow global
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -414,6 +415,7 @@ function ProfileSheet({
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
     setSessionHeaderKey(profile?.session_header_key ?? "");
+    setUserAgent(profile?.user_agent ?? "");
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
@@ -577,6 +579,7 @@ function ProfileSheet({
         authMethod === "api_key" ? streaming : false,
         sessionHeaderKey.trim(),
         authMethod,
+        userAgent.trim(),
       );
       // The reply content is shown as well: seeing that the model actually responded is what makes this equivalent to a successful run in a session.
       if (r.ok)
@@ -637,6 +640,7 @@ function ProfileSheet({
         // the backend performs the same normalization again, and this is just so the UI never sends self-contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
         session_header_key: sessionHeaderKey.trim(),
+        user_agent: userAgent.trim(),
         retry,
         refusal_fallback: refusalFallback.filter((s) => s.model.trim()),
       });
@@ -824,6 +828,7 @@ function ProfileSheet({
                   setBaseUrl("");
                   setProxy("");
                   setSessionHeaderKey("");
+                  setUserAgent("");
                   setMaxTokensField(NONE);
                   setRetry(ZERO_OVERRIDE);
                 }
@@ -930,6 +935,21 @@ function ProfileSheet({
                 />
                 <p className="text-muted-foreground text-xs">
                   {t.rich("profile.sessionHeader.hint", { b: (c) => <b>{c}</b> })}
+                </p>
+              </div>
+
+              <div className="grid gap-2">
+                <Label htmlFor="p-user-agent">{t("profile.userAgent.label")}</Label>
+                <Input
+                  id="p-user-agent"
+                  className="font-mono"
+                  maxLength={256}
+                  placeholder={t("profile.userAgent.placeholder")}
+                  value={userAgent}
+                  onChange={(e) => setUserAgent(e.target.value)}
+                />
+                <p className="text-muted-foreground text-xs">
+                  {t.rich("profile.userAgent.hint", { b: (c) => <b>{c}</b> })}
                 </p>
               </div>
             </>

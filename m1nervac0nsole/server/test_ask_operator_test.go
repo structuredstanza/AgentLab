@@ -18,7 +18,11 @@ import (
 
 func TestStageAskOperatorImage(t *testing.T) {
 	dir := t.TempDir()
-	src := filepath.Join(dir, "shot.png")
+	taskDir := filepath.Join(dir, "tasks", "7")
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(taskDir, "shot.png")
 	if err := os.WriteFile(src, []byte("fakepng"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -45,6 +49,45 @@ func TestStageAskOperatorImage(t *testing.T) {
 	}
 	if _, err := stageAskOperatorImage(dir, "7", filepath.Join(dir, "nope.png")); err == nil {
 		t.Fatal("expected missing-file rejection")
+	}
+}
+
+// The screenshot argument is model-supplied, so it must never read outside the
+// caller's task directory: an absolute path elsewhere and a symlink inside the
+// directory both have to fail.
+func TestStageAskOperatorImageConfinesToTaskDir(t *testing.T) {
+	dir := t.TempDir()
+	taskDir := filepath.Join(dir, "tasks", "7")
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(dir, "secret.png")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageAskOperatorImage(dir, "7", outside); err == nil || !strings.Contains(err.Error(), "inside the task workspace") {
+		t.Fatalf("absolute path outside the task dir was accepted: %v", err)
+	}
+	link := filepath.Join(taskDir, "leak.png")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	if _, err := stageAskOperatorImage(dir, "7", link); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlink was accepted: %v", err)
+	}
+	inside := filepath.Join(taskDir, "ok.png")
+	if err := os.WriteFile(inside, []byte("png"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stageAskOperatorImage(dir, "7", "ok.png"); err != nil {
+		t.Fatalf("relative in-task image was refused: %v", err)
+	}
+	st, err := os.Stat(filepath.Join(taskDir, "uploads"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o700 {
+		t.Fatalf("uploads dir mode = %o, want 700", perm)
 	}
 }
 
@@ -258,6 +301,11 @@ func TestAskOperatorTimeoutLeavesAskOpenAndCollectsLateAnswer(t *testing.T) {
 	}
 	if s.asks.pending(task.ID) == nil {
 		t.Fatal("the ask was dropped on timeout")
+	}
+	// The timed-out wait frees the worker slot: the intent is parked as paused,
+	// and an operator reply resumes it through the paused-intent path.
+	if n, err := task.Store.GetNode(ids[0]); err != nil || n == nil || n.State != "paused" {
+		t.Fatalf("timed-out ask left intent state %v (err %v), want paused", n, err)
 	}
 
 	// The human answers after the agent stopped waiting: the answer is kept.

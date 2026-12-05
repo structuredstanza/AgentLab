@@ -48,6 +48,14 @@ func (t *Transport) RoundTrip(ctx context.Context, connCtx *mproxy.ConnContext, 
 		return fail(req, dec.Stage, dec.Reason), nil
 	}
 
+	// One pacing point per exchange: the recorder never paces, so a request
+	// that reaches this hook has not been delayed before.
+	release, err := t.pace.Acquire(ctx, d.Host)
+	if err != nil {
+		return failErr(req, err), nil
+	}
+	defer release()
+
 	up, err := t.upstreamFor(ctx, st, s, d, recorded)
 	if err != nil {
 		return failErr(req, err), nil
@@ -60,6 +68,7 @@ func (t *Transport) RoundTrip(ctx context.Context, connCtx *mproxy.ConnContext, 
 	if err != nil {
 		return failErr(req, err), nil
 	}
+	t.pace.ObserveResponse(d.Host, res)
 	return res, nil
 }
 

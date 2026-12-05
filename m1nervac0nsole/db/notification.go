@@ -79,13 +79,18 @@ type NotificationEvent struct {
 
 const notificationChannelCols = `id, name, kind, enabled, config, mode, filter, rate_per_min, created_at, updated_at`
 
-func scanNotificationChannel(sc interface{ Scan(...any) error }) (*NotificationChannel, error) {
+func (d *DB) scanNotificationChannel(sc interface{ Scan(...any) error }) (*NotificationChannel, error) {
 	var c NotificationChannel
 	var enabled bool
 	if err := sc.Scan(&c.ID, &c.Name, &c.Kind, &enabled, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin, &c.CreatedAt, &c.UpdatedAt); err != nil {
 		return nil, err
 	}
 	c.Enabled = &enabled
+	cfg, err := d.openRaw(colNotifConfig, c.Config)
+	if err != nil {
+		return nil, err
+	}
+	c.Config = cfg
 	return &c, nil
 }
 
@@ -100,7 +105,7 @@ ORDER BY enabled DESC, id`)
 	defer rows.Close()
 	out := []*NotificationChannel{}
 	for rows.Next() {
-		c, err := scanNotificationChannel(rows)
+		c, err := d.scanNotificationChannel(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +117,7 @@ ORDER BY enabled DESC, id`)
 // NotificationChannelByID fetches a single channel.
 func (d *DB) NotificationChannelByID(ctx context.Context, id int64) (*NotificationChannel, error) {
 	row := d.QueryRowContext(ctx, `SELECT `+notificationChannelCols+` FROM notification_channels WHERE id=$1`, id)
-	c, err := scanNotificationChannel(row)
+	c, err := d.scanNotificationChannel(row)
 	if err == sql.ErrNoRows {
 		return nil, ErrNotificationChannelNotFound
 	}
@@ -146,19 +151,23 @@ func (d *DB) SaveNotificationChannel(ctx context.Context, c *NotificationChannel
 	if c.Filter == nil {
 		c.Filter = json.RawMessage(`{}`)
 	}
+	cfg, err := d.seal(colNotifConfig, string(c.Config))
+	if err != nil {
+		return 0, fmt.Errorf("seal notification channel config: %w", err)
+	}
 	enabled := c.IsEnabled()
 
 	if c.ID == 0 {
 		var id int64
 		err := d.QueryRowContext(ctx, `INSERT INTO notification_channels(name,kind,enabled,config,mode,filter,rate_per_min)
 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-			c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
+			c.Name, c.Kind, enabled, cfg, c.Mode, string(c.Filter), c.RatePerMin).Scan(&id)
 		return id, err
 	}
 	res, err := d.ExecContext(ctx, `UPDATE notification_channels
 SET name=$2, kind=$3, enabled=$4, config=$5, mode=$6, filter=$7, rate_per_min=$8
 WHERE id=$1`,
-		c.ID, c.Name, c.Kind, enabled, string(c.Config), c.Mode, string(c.Filter), c.RatePerMin)
+		c.ID, c.Name, c.Kind, enabled, cfg, c.Mode, string(c.Filter), c.RatePerMin)
 	if err != nil {
 		return 0, err
 	}
@@ -282,7 +291,7 @@ func (d *DB) FanOutPendingEvents(ctx context.Context, limit int) (eventCount, de
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op after a successful commit
 
-	channels, err := listEnabledNotificationChannelsTx(ctx, tx)
+	channels, err := d.listEnabledNotificationChannelsTx(ctx, tx)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -361,7 +370,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 
 // listEnabledNotificationChannelsTx fetches the enabled channels inside the transaction. There are very few of them,
 // so there is no pagination and no caching — a cache would introduce the extra timing question of "when do config changes take effect".
-func listEnabledNotificationChannelsTx(ctx context.Context, tx *sql.Tx) ([]*NotificationChannel, error) {
+func (d *DB) listEnabledNotificationChannelsTx(ctx context.Context, tx *sql.Tx) ([]*NotificationChannel, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT id, name, kind, config, mode, filter, rate_per_min
 FROM notification_channels WHERE enabled ORDER BY id`)
 	if err != nil {
@@ -372,6 +381,9 @@ FROM notification_channels WHERE enabled ORDER BY id`)
 	for rows.Next() {
 		var c NotificationChannel
 		if err := rows.Scan(&c.ID, &c.Name, &c.Kind, &c.Config, &c.Mode, &c.Filter, &c.RatePerMin); err != nil {
+			return nil, err
+		}
+		if c.Config, err = d.openRaw(colNotifConfig, c.Config); err != nil {
 			return nil, err
 		}
 		out = append(out, &c)
@@ -502,6 +514,14 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		return from, true, false, false, nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
+		return from, true, false, false, err
+	}
+	// Mirror into the exploration node here, in the same transaction: the
+	// per-task Findings tab reads the node payload, so the notifying path must
+	// not leave it showing the old status.
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE exploration_nodes SET payload=jsonb_set(payload,'{status}',to_jsonb($1::text))
+		 WHERE id=(SELECT node_id FROM findings WHERE id=$2)`, status, id); err != nil {
 		return from, true, false, false, err
 	}
 	var assets []int64

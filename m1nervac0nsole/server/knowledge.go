@@ -115,6 +115,21 @@ func (s *Server) listKnowledge(w http.ResponseWriter, r *http.Request) {
 	source := strings.TrimSpace(q.Get("source"))
 	tag := strings.TrimSpace(q.Get("tag"))
 	query := strings.TrimSpace(q.Get("q"))
+	unusedRaw := strings.TrimSpace(q.Get("unused"))
+	unused := unusedRaw == "1" || strings.EqualFold(unusedRaw, "true")
+	var disputed *bool
+	switch strings.ToLower(strings.TrimSpace(q.Get("disputed"))) {
+	case "":
+	case "1", "true":
+		v := true
+		disputed = &v
+	case "0", "false":
+		v := false
+		disputed = &v
+	default:
+		writeErr(w, 400, "invalid disputed")
+		return
+	}
 	sortBy := strings.TrimSpace(q.Get("sort"))
 	order := strings.ToLower(strings.TrimSpace(q.Get("order")))
 	if scope != "" && !knowledgeScopes[scope] {
@@ -200,7 +215,7 @@ func (s *Server) listKnowledge(w http.ResponseWriter, r *http.Request) {
 		Query: query, TaskID: taskID, OriginTaskID: originTaskID, CompanyID: companyID,
 		CreatedAfter: createdAfter, CreatedBefore: createdBefore,
 		Sort: sortBy, Order: order, Ranked: query != "" && sortBy == "",
-		Limit: effLimit, Offset: offset,
+		Limit: effLimit, Offset: offset, Unused: unused, Disputed: disputed,
 	})
 	if err != nil {
 		writeKnowledgeError(w, err, "list")

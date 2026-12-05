@@ -1,14 +1,17 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/plan"
 )
 
 // planDraftOfTask reports whether the draft named in the path belongs to the
@@ -107,6 +110,36 @@ func (s *Server) applyTaskPlan(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"draft": draft})
 	}
+}
+
+// autoApplyPlanDraft applies a freshly drafted plan when plan_auto_apply is on
+// and the proposal is clean: validation reports no errors and it adds no scope
+// inclusion. Anything that widens scope or needs a fix stays for the operator.
+// Returns whether it applied.
+func (s *Server) autoApplyPlanDraft(ctx context.Context, taskID, draftID int64) bool {
+	if s.m.pg == nil || !s.m.pg.GetBool(settingPlanAutoApply, false) {
+		return false
+	}
+	draft, err := s.m.pg.GetPlanDraft(ctx, draftID)
+	if err != nil || draft == nil || draft.Status != "draft" {
+		return false
+	}
+	var proposal plan.Proposal
+	if err := json.Unmarshal(draft.Proposal, &proposal); err != nil {
+		log.Printf("[plan] draft %d auto-apply skipped: %v", draftID, err)
+		return false
+	}
+	if len(plan.Validate(proposal, plan.Context{})) > 0 || plan.HasInclude(proposal) {
+		return false
+	}
+	if _, err := s.m.pg.ApplyPlanDraft(ctx, draftID, false); err != nil {
+		log.Printf("[plan] draft %d auto-apply failed: %v", draftID, err)
+		return false
+	}
+	if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok {
+		t.Notify()
+	}
+	return true
 }
 
 // deleteTaskPlan serves DELETE /api/tasks/{id}/plans/{draft}. Only a pending

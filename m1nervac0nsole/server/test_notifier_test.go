@@ -28,7 +28,7 @@ func TestNotifierParseSnapshotErrors(t *testing.T) {
 func TestNotifierRenderBatchAllUnparseable(t *testing.T) {
 	n := &Notifier{}
 	deliveries := []*db.NotificationDelivery{{ID: 1}, {ID: 2}}
-	if _, _, err := n.renderBatch(context.Background(), deliveries, "", 30); err == nil {
+	if _, _, err := n.renderBatch(context.Background(), deliveries, "", 30, notifyLimits{SummaryRunes: notifyDefaultSummaryRunes, AssetsShown: notifyDefaultAssetsShown}); err == nil {
 		t.Fatal("renderBatch must return an error when every snapshot is unparseable")
 	}
 }

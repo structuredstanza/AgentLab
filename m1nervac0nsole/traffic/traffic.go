@@ -77,6 +77,21 @@ CREATE TABLE IF NOT EXISTS blob_refs (
   PRIMARY KEY (hash, exchange_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+CREATE TABLE IF NOT EXISTS rewrite_rules (
+  id             INTEGER PRIMARY KEY AUTOINCREMENT,
+  name           TEXT NOT NULL,
+  enabled        INTEGER NOT NULL DEFAULT 0,
+  match_host     TEXT NOT NULL DEFAULT '',
+  match_path     TEXT NOT NULL DEFAULT '',
+  match_header   TEXT NOT NULL DEFAULT '',
+  set_headers    TEXT NOT NULL DEFAULT '{}',
+  remove_headers TEXT NOT NULL DEFAULT '[]',
+  body_find      TEXT NOT NULL DEFAULT '',
+  body_replace   TEXT NOT NULL DEFAULT '',
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -273,6 +288,12 @@ type Traffic struct {
 	// wsSpools holds the transcript being written for each live WebSocket flow,
 	// from WebSocketStart to WebSocketEnd.
 	wsSpools sync.Map // *mproxy.Flow -> *wsSpool
+	// rewriteRules is the compiled enabled snapshot the request hook applies;
+	// nil or empty means capture rewriting is off.
+	rewriteRules atomic.Pointer[rewriteSnapshot]
+	// rewriteMarks carries a flow's rewrite marker from the request hook to the
+	// one recorder path that stores its exchange.
+	rewriteMarks sync.Map // *mproxy.Flow -> string
 }
 
 // OpenWithTransport initializes the traffic tree, blob store and SQLite index
@@ -320,6 +341,9 @@ func OpenWithTransport(dir, addr string, ot mproxy.OriginTransport) (*Traffic, e
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := t.ReloadRewriteRules(); err != nil {
+		log.Printf("[traffic] rewrite rules not loaded: %v", err)
 	}
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
@@ -1217,6 +1241,9 @@ func (t *Traffic) recordStreamedLocked(f *mproxy.Flow, status int, respLen int64
 	}
 	reqHead := fmt.Sprintf("%s %s %s\n%s", f.Request.Method, u.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", status, headerLines(respHeader))
+	if rewritten := t.rewriteMark(f); rewritten != "" {
+		respHead += rewritten + "\n"
+	}
 	if mark != "" {
 		respHead += mark + "\n"
 	}
@@ -1291,6 +1318,9 @@ func (t *Traffic) recordFailure(f *mproxy.Flow, err error, status int) {
 			respHead = fmt.Sprintf("HTTP %d (no origin response) %s: %v\n%s", status, stage, err, headerLines(respHeader))
 		}
 	}
+	if rewritten := t.rewriteMark(f); rewritten != "" {
+		respHead += rewritten + "\n"
+	}
 
 	t.blobMu.RLock()
 	defer t.blobMu.RUnlock()
@@ -1321,6 +1351,9 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	rawURL := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	if rewritten := t.rewriteMark(f); rewritten != "" {
+		respHead += rewritten + "\n"
+	}
 
 	// Hold blobMu.RLock across spill + DB commit so gcBlobs cannot unlink a newly
 	// spilled blob before its blob_refs row commits, while keeping spill SHA-256
@@ -3229,7 +3262,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	return []actool.CoreTool{search, get, blob}
+	return []actool.CoreTool{search, get, blob, t.messagesTool()}
 }
 
 // SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/config"
@@ -96,7 +97,10 @@ func DSN() (dsn, source string, err error) {
 
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
-type DB struct{ *sql.DB }
+type DB struct {
+	*sql.DB
+	secret secretSlot // installed by InitSecrets; nil = write plaintext, never read ciphertext
+}
 
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
@@ -123,7 +127,9 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		// The name comes from the DSN, not a literal; quote it as an identifier
+		// instead of concatenating a quoted string.
+		if _, err := admin.Exec(`CREATE DATABASE ` + pgx.Identifier{dbName}.Sanitize()); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
@@ -153,7 +159,7 @@ func Open(dsn string) (*DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
-	d := &DB{sqlDB}
+	d := &DB{DB: sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
 	// finish so concurrent application instances cannot initialize out of order.
@@ -329,6 +335,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateCriticalPathRuleV6(); err != nil {
 		return fmt.Errorf("rewrite critical-path rule: %w", err)
 	}
+	if err := d.migrateRecursiveForceDeleteV7(); err != nil {
+		return fmt.Errorf("rewrite recursive force delete rule: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -431,6 +440,16 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
+// recursiveForceDeletePattern is the v1 rm rule's pattern. The short flags are
+// destructive whether they are combined (-rf, -fr) or written separately
+// (-r -f, -R -f, -f -r), so both spellings match. The old single-token form let
+// the separated spellings through (GHSA-2crf).
+const recursiveForceDeletePattern = `(?i)\brm\b.{0,80}(?:-[a-z]*(?:r[a-z]*f|f[a-z]*r)[a-z]*|-[a-z]*r[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*f[a-z]*|-[a-z]*f[a-z]*(?:\s+-+[a-z][a-z-]*)*?\s+-+[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+
+// oldRecursiveForceDeletePattern is the v1 text before the separated-flag fix;
+// a database that already ran the v1 seed still holds it.
+const oldRecursiveForceDeletePattern = `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`
+
 // seedDefaultInterceptRules inserts built-in safety intercept rules once on
 // first startup. The seed is gated by a settings flag so user edits (disable,
 // delete, re-order) are never overwritten on subsequent restarts.
@@ -453,7 +472,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[Built-in] Recursive forced delete rm -rf",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
+			pattern:  recursiveForceDeletePattern,
 			action:   "deny",
 			message:  "Recursive forced deletion (rm -rf / rm --recursive) is forbidden; it can permanently damage the system or target environment",
 			priority: 100,
@@ -686,6 +705,24 @@ ON CONFLICT DO NOTHING`,
 //
 // Exported as a package const only so the seeded regex is unit-testable without a DB.
 const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
+
+// migrateRecursiveForceDeleteV7 rewrites the seeded recursive-force-delete rule
+// on databases that ran the v1 seed before the separated-flag fix: `rm -r -f /`
+// and `rm -R -f /` were let through. Only a row holding the old seed text
+// verbatim is touched, so a rule the operator edited is left alone.
+func (d *DB) migrateRecursiveForceDeleteV7() error {
+	const flag = "intercept_recursive_force_delete_v7"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$2 WHERE name=$1 AND pattern=$3`,
+		"[Built-in] Recursive forced delete rm -rf", recursiveForceDeletePattern,
+		oldRecursiveForceDeletePattern,
+	); err != nil {
+		return fmt.Errorf("rewrite recursive force delete rule: %w", err)
+	}
+	return d.SetSetting(flag, "done")
+}
 
 // criticalPathDeletePattern denies `rm` aimed at system directories.
 //

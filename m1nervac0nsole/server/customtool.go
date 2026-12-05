@@ -26,6 +26,8 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/enrich"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/execbox"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/netpolicy"
 	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
@@ -205,6 +207,16 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	if params == nil {
 		params = map[string]any{}
 	}
+	// The agent hook never sees this call: the rules that guard a worker's
+	// command, script or request are evaluated here, on the text the endpoint is
+	// about to run, and a matched deny or ask refuses it.
+	toolName, field, text := testToolRendered(req.Kind, req.Exec, params)
+	if field != "" {
+		if msg, blocked := s.gateTestTool(r.Context(), toolName, field, text); blocked {
+			writeJSON(w, 200, map[string]any{"output": msg, "is_error": true})
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
 	purpose := netpolicy.PurposeResearch
@@ -234,6 +246,63 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		res, _ = s.runHTTPTool(ctx, req.Exec, params, tc)
 	}
 	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
+}
+
+// testToolRendered returns the tool name, input field and the exact text the
+// test endpoint is about to run: the rendered command, the script's code, or
+// the rendered URL. The field matches the agent tool input's key, so a rule
+// written against tool_input reads the same text here.
+func testToolRendered(kind string, execRaw json.RawMessage, params map[string]any) (toolName, field, text string) {
+	switch kind {
+	case "command":
+		var spec commandExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "Bash", "command", renderTemplate(spec.Command, params, shellQuote)
+	case "script":
+		var spec scriptExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "test", "code", spec.Code
+	case "http":
+		var spec httpExec
+		_ = json.Unmarshal(execRaw, &spec)
+		return "test", "url", renderTemplate(spec.URL, params, identity)
+	}
+	return "", "", ""
+}
+
+// gateTestTool evaluates the intercept rules on what the test endpoint is about
+// to run, before it dispatches. The panel is an operator action, but the call
+// runs the same command, script or request a worker would: a deny or ask rule
+// that stops the worker must stop the test too, and the decision is written to
+// the intercept audit. The test has no conversation or task, so an ask opens a
+// background pending row (conv id 0); without an approval the call is refused.
+func (s *Server) gateTestTool(ctx context.Context, toolName, field, text string) (string, bool) {
+	if s.m == nil || s.m.interceptor == nil {
+		return "", false
+	}
+	if toolName == "" {
+		toolName = "test"
+	}
+	input, _ := json.Marshal(map[string]string{field: text})
+	ic := s.m.interceptor
+	ctx = intercept.WithCall(ctx, toolName, input)
+	dec, matched := ic.Match(toolName, input)
+	if !matched {
+		return "", false
+	}
+	switch dec.Action {
+	case "deny":
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "denied")
+		return guard.BlockMessage(dec.Message), true
+	case "ask":
+		if !ic.HandleAsk(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input) {
+			return guard.BlockMessage("manual approval was not granted (the user denied it or the approval timed out)"), true
+		}
+	case "allow":
+		// Record a rule-approved test call, as the agent path records a rule allow.
+		ic.Log(ctx, intercept.ConvIDFromContext(ctx), dec, toolName, input, "allowed")
+	}
+	return "", false
 }
 
 // ---------- Python interpreter (detection + registration + override) ----------

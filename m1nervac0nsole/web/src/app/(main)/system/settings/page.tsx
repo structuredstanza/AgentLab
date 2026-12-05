@@ -2,19 +2,96 @@
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  BotIcon,
+  CpuIcon,
+  FlaskConicalIcon,
+  GaugeIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
 import { type ChatSendMode, setChatSendMode, useChatSendMode, useChatSendModeOptions } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { NoiseProfileName, NoiseStatus, Settings } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
+// Wave-2 automation state: switches save immediately; numeric fields save on
+// blur (0 disables, matching the backend's per-run read).
+type AutomationSettings = {
+  tool_results_auto_persist: boolean;
+  recon_chain_enabled: boolean;
+  intent_dedup_mode: "off" | "soft";
+  scope_auto_include_subdomains: boolean;
+  tool_rate_default_inject: boolean;
+  planner_stall_rounds: string;
+  idle_watchdog_heartbeats: string;
+  churn_intercept_threshold: string;
+  report_auto_generate: boolean;
+  knowledge_auto_promote_uses: string;
+  plan_auto_apply: boolean;
+  budget_enforce: boolean;
+  budget_task_tokens: string;
+  budget_task_turns: string;
+  budget_intent_tokens: string;
+  budget_intent_turns: string;
+  tool_rag: boolean;
+  tool_rag_top_k: string;
+  untrusted_boundary: boolean;
+};
+
+const AUTOMATION_NUMERIC: Record<string, true> = {
+  planner_stall_rounds: true,
+  idle_watchdog_heartbeats: true,
+  churn_intercept_threshold: true,
+  knowledge_auto_promote_uses: true,
+  budget_task_tokens: true,
+  budget_task_turns: true,
+  budget_intent_tokens: true,
+  budget_intent_turns: true,
+  tool_rag_top_k: true,
+};
+
+// The backend rejects tool_rag_top_k outside 1-64; every other numeric accepts 0.
+const AUTOMATION_MIN: Record<string, number> = {
+  tool_rag_top_k: 1,
+};
+const AUTOMATION_MAX: Record<string, number> = {
+  tool_rag_top_k: 64,
+};
+
+const AUTOMATION_DEFAULTS: AutomationSettings = {
+  tool_results_auto_persist: true,
+  recon_chain_enabled: false,
+  intent_dedup_mode: "soft",
+  scope_auto_include_subdomains: false,
+  tool_rate_default_inject: true,
+  planner_stall_rounds: "2",
+  idle_watchdog_heartbeats: "3",
+  churn_intercept_threshold: "0",
+  report_auto_generate: true,
+  knowledge_auto_promote_uses: "0",
+  plan_auto_apply: false,
+  budget_enforce: false,
+  budget_task_tokens: "0",
+  budget_task_turns: "0",
+  budget_intent_tokens: "0",
+  budget_intent_turns: "0",
+  tool_rag: false,
+  tool_rag_top_k: "12",
+  untrusted_boundary: true,
+};
 
 // One settings group: a hairline rule and a heading, not a nested card. The
 // multi-column parent below balances these by content height.
@@ -79,6 +156,10 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // Experimental feature: noa context compression (disabled by default).
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  const [automation, setAutomation] = React.useState<AutomationSettings>(AUTOMATION_DEFAULTS);
+  const [noiseProfile, setNoiseProfile] = React.useState<NoiseProfileName>("off");
+  const [noise, setNoise] = React.useState<NoiseStatus | null>(null);
+  const [noiseLoading, setNoiseLoading] = React.useState(false);
   // Pure frontend preference: does not go through /api/settings; reads and writes localStorage directly.
   const sendMode = useChatSendMode();
   const sendModeOptions = useChatSendModeOptions();
@@ -97,7 +178,83 @@ export default function SystemSettingsPage() {
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
+    setNoiseProfile(s.noise_profile);
+    setAutomation({
+      tool_results_auto_persist: s.tool_results_auto_persist !== false,
+      recon_chain_enabled: !!s.recon_chain_enabled,
+      intent_dedup_mode: s.intent_dedup_mode === "off" ? "off" : "soft",
+      scope_auto_include_subdomains: !!s.scope_auto_include_subdomains,
+      tool_rate_default_inject: s.tool_rate_default_inject !== false,
+      planner_stall_rounds: String(s.planner_stall_rounds ?? 2),
+      idle_watchdog_heartbeats: String(s.idle_watchdog_heartbeats ?? 3),
+      churn_intercept_threshold: String(s.churn_intercept_threshold ?? 0),
+      report_auto_generate: s.report_auto_generate !== false,
+      knowledge_auto_promote_uses: String(s.knowledge_auto_promote_uses ?? 0),
+      plan_auto_apply: !!s.plan_auto_apply,
+      budget_enforce: !!s.budget_enforce,
+      budget_task_tokens: String(s.budget_task_tokens ?? 0),
+      budget_task_turns: String(s.budget_task_turns ?? 0),
+      budget_intent_tokens: String(s.budget_intent_tokens ?? 0),
+      budget_intent_turns: String(s.budget_intent_turns ?? 0),
+      tool_rag: !!s.tool_rag,
+      tool_rag_top_k: String(s.tool_rag_top_k ?? 12),
+      untrusted_boundary: s.untrusted_boundary !== false,
+    });
   }, []);
+
+  // saveAutomation writes one changed control; a failed save re-reads the
+  // server so the UI never keeps a value the backend rejected.
+  const saveAutomation = (patch: Partial<AutomationSettings>) => {
+    setAutomation((cur) => ({ ...cur, ...patch }));
+    const wire: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(patch)) {
+      wire[key] = AUTOMATION_NUMERIC[key]
+        ? Math.min(
+            AUTOMATION_MAX[key] ?? Number.MAX_SAFE_INTEGER,
+            Math.max(AUTOMATION_MIN[key] ?? 0, Math.trunc(Number(String(value).trim() || "0")) || 0),
+          )
+        : value;
+    }
+    api
+      .setSettings(wire as Partial<Settings>)
+      .then(apply)
+      .catch((e) => {
+        toast.error(t("toast.saveFailed", { error: (e as Error).message }));
+        api
+          .settings()
+          .then(apply)
+          .catch(() => undefined);
+      });
+  };
+
+  const loadNoise = React.useCallback(async () => {
+    setNoiseLoading(true);
+    try {
+      setNoise(await api.noise());
+    } catch {
+      // Pacing stats are informational; a failed read leaves the last snapshot.
+    } finally {
+      setNoiseLoading(false);
+    }
+  }, []);
+
+  const saveNoise = (value: NoiseProfileName) => {
+    setNoiseProfile(value);
+    api
+      .setSettings({ noise_profile: value })
+      .then((s) => {
+        apply(s);
+        toast.success(t("toast.noiseSaved"));
+        void loadNoise();
+      })
+      .catch((e) => {
+        toast.error(t("toast.saveFailed", { error: (e as Error).message }));
+        api
+          .settings()
+          .then(apply)
+          .catch(() => undefined);
+      });
+  };
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -143,6 +300,10 @@ export default function SystemSettingsPage() {
       .catch(() => undefined)
       .finally(() => setLoaded(true));
   }, [apply]);
+
+  React.useEffect(() => {
+    if (loaded) void loadNoise();
+  }, [loaded, loadNoise]);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -317,6 +478,66 @@ export default function SystemSettingsPage() {
           </div>
         </Section>
 
+        <Section icon={GaugeIcon} title={t("noise.title")} desc={t.rich("noise.desc", richTags)}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <Label htmlFor="noise-profile" className="font-normal text-muted-foreground text-sm">
+              {t("noise.profileLabel")}
+            </Label>
+            <NativeSelect
+              id="noise-profile"
+              value={noiseProfile}
+              disabled={!loaded}
+              onChange={(e) => saveNoise(e.target.value as NoiseProfileName)}
+            >
+              <NativeSelectOption value="off">{t("noise.off")}</NativeSelectOption>
+              <NativeSelectOption value="polite">{t("noise.polite")}</NativeSelectOption>
+              <NativeSelectOption value="stealth">{t("noise.stealth")}</NativeSelectOption>
+            </NativeSelect>
+          </div>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-medium text-xs">{t("noise.hostsTitle")}</p>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 text-xs"
+                onClick={() => void loadNoise()}
+                disabled={noiseLoading}
+              >
+                {t("noise.refresh")}
+              </Button>
+            </div>
+            {noise && noise.hosts.length > 0 ? (
+              <div className="max-h-64 overflow-auto border border-border">
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>{t("noise.host")}</TableHead>
+                      <TableHead className="text-right">{t("noise.inflight")}</TableHead>
+                      <TableHead className="text-right">{t("noise.sent")}</TableHead>
+                      <TableHead className="text-right">{t("noise.deferred")}</TableHead>
+                      <TableHead className="text-right">{t("noise.backoffs")}</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {noise.hosts.map((h) => (
+                      <TableRow key={h.host}>
+                        <TableCell className="font-mono text-xs">{h.host}</TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">{h.inflight}</TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">{h.sent}</TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">{h.deferred}</TableCell>
+                        <TableCell className="text-right text-xs tabular-nums">{h.backoffs}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            ) : (
+              <p className="text-muted-foreground text-xs">{t("noise.hostsEmpty")}</p>
+            )}
+          </div>
+        </Section>
+
         <Section
           icon={RadioTowerIcon}
           title={t("agentBinding.title")}
@@ -395,6 +616,170 @@ export default function SystemSettingsPage() {
               checked={noaCompaction}
               disabled={!loaded}
               onCheckedChange={toggleNoaCompaction}
+            />
+          </div>
+        </Section>
+
+        <Section icon={BotIcon} title={t("automation.title")} desc={t.rich("automation.desc", richTags)}>
+          {(
+            [
+              ["tool_results_auto_persist", t("automation.toolResults"), t("automation.toolResultsHint")],
+              ["untrusted_boundary", t("automation.untrustedBoundary"), t("automation.untrustedBoundaryHint")],
+              ["recon_chain_enabled", t("automation.reconChain"), t("automation.reconChainHint"), true],
+              ["tool_rate_default_inject", t("automation.rateInject"), t("automation.rateInjectHint")],
+              ["scope_auto_include_subdomains", t("automation.scopeAuto"), t("automation.scopeAutoHint"), true],
+              ["report_auto_generate", t("automation.reportAuto"), t("automation.reportAutoHint")],
+              ["plan_auto_apply", t("automation.planAuto"), t("automation.planAutoHint"), true],
+            ] as const
+          ).map(([key, label, hint, risky]) => (
+            <div key={key} className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <Label htmlFor={`auto-${key}`} className="flex flex-wrap items-center gap-1 font-normal text-sm">
+                  {label}
+                  {risky ? <span className="text-warning text-xs">{t("automation.risky")}</span> : null}
+                </Label>
+                <p className="text-muted-foreground text-xs">{hint}</p>
+              </div>
+              <Switch
+                id={`auto-${key}`}
+                checked={automation[key]}
+                disabled={!loaded}
+                onCheckedChange={(v) => saveAutomation({ [key]: v })}
+              />
+            </div>
+          ))}
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <Label htmlFor="auto-dedup" className="font-normal text-sm">
+                {t("automation.dedup")}
+              </Label>
+              <p className="text-muted-foreground text-xs">{t("automation.dedupHint")}</p>
+            </div>
+            <Select
+              value={automation.intent_dedup_mode}
+              disabled={!loaded}
+              onValueChange={(v) => saveAutomation({ intent_dedup_mode: v as "off" | "soft" })}
+            >
+              <SelectTrigger id="auto-dedup" className="w-32">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="soft">{t("automation.dedupSoft")}</SelectItem>
+                <SelectItem value="off">{t("automation.dedupOff")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+
+          {(
+            [
+              ["planner_stall_rounds", t("automation.stallRounds"), t("automation.stallRoundsHint")],
+              ["idle_watchdog_heartbeats", t("automation.idleWatchdog"), t("automation.idleWatchdogHint")],
+              ["churn_intercept_threshold", t("automation.churn"), t("automation.churnHint")],
+              [
+                "knowledge_auto_promote_uses",
+                t("automation.knowledgePromote"),
+                t("automation.knowledgePromoteHint"),
+                true,
+              ],
+            ] as const
+          ).map(([key, label, hint, risky]) => (
+            <div key={key} className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <Label htmlFor={`auto-${key}`} className="flex flex-wrap items-center gap-1 font-normal text-sm">
+                  {label}
+                  {risky ? <span className="text-warning text-xs">{t("automation.risky")}</span> : null}
+                </Label>
+                <p className="text-muted-foreground text-xs">{hint}</p>
+              </div>
+              <Input
+                id={`auto-${key}`}
+                type="number"
+                min={0}
+                className="w-24 font-mono text-sm"
+                value={automation[key]}
+                disabled={!loaded}
+                onChange={(e) => setAutomation((cur) => ({ ...cur, [key]: e.target.value }))}
+                onBlur={(e) => saveAutomation({ [key]: e.target.value })}
+              />
+            </div>
+          ))}
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <Label htmlFor="auto-budget_enforce" className="font-normal text-sm">
+                {t("automation.budgetEnforce")}
+              </Label>
+              <p className="text-muted-foreground text-xs">{t("automation.budgetEnforceHint")}</p>
+            </div>
+            <Switch
+              id="auto-budget_enforce"
+              checked={automation.budget_enforce}
+              disabled={!loaded}
+              onCheckedChange={(v) => saveAutomation({ budget_enforce: v })}
+            />
+          </div>
+
+          {(
+            [
+              ["budget_task_tokens", t("automation.budgetTaskTokens"), t("automation.budgetTaskTokensHint")],
+              ["budget_task_turns", t("automation.budgetTaskTurns"), t("automation.budgetTaskTurnsHint")],
+              ["budget_intent_tokens", t("automation.budgetIntentTokens"), t("automation.budgetIntentTokensHint")],
+              ["budget_intent_turns", t("automation.budgetIntentTurns"), t("automation.budgetIntentTurnsHint")],
+            ] as const
+          ).map(([key, label, hint]) => (
+            <div key={key} className="flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <Label htmlFor={`auto-${key}`} className="font-normal text-sm">
+                  {label}
+                </Label>
+                <p className="text-muted-foreground text-xs">{hint}</p>
+              </div>
+              <Input
+                id={`auto-${key}`}
+                type="number"
+                min={0}
+                className="w-24 font-mono text-sm"
+                value={automation[key]}
+                disabled={!loaded || !automation.budget_enforce}
+                onChange={(e) => setAutomation((cur) => ({ ...cur, [key]: e.target.value }))}
+                onBlur={(e) => saveAutomation({ [key]: e.target.value })}
+              />
+            </div>
+          ))}
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <Label htmlFor="auto-tool_rag" className="font-normal text-sm">
+                {t("automation.toolRag")}
+              </Label>
+              <p className="text-muted-foreground text-xs">{t("automation.toolRagHint")}</p>
+            </div>
+            <Switch
+              id="auto-tool_rag"
+              checked={automation.tool_rag}
+              disabled={!loaded}
+              onCheckedChange={(v) => saveAutomation({ tool_rag: v })}
+            />
+          </div>
+
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0">
+              <Label htmlFor="auto-tool_rag_top_k" className="font-normal text-sm">
+                {t("automation.toolRagTopK")}
+              </Label>
+              <p className="text-muted-foreground text-xs">{t("automation.toolRagTopKHint")}</p>
+            </div>
+            <Input
+              id="auto-tool_rag_top_k"
+              type="number"
+              min={1}
+              max={64}
+              className="w-24 font-mono text-sm"
+              value={automation.tool_rag_top_k}
+              disabled={!loaded || !automation.tool_rag}
+              onChange={(e) => setAutomation((cur) => ({ ...cur, tool_rag_top_k: e.target.value }))}
+              onBlur={(e) => saveAutomation({ tool_rag_top_k: e.target.value })}
             />
           </div>
         </Section>

@@ -79,7 +79,15 @@ func assetsIn(input json.RawMessage) []string {
 				add(ip)
 			}
 		}
-		for _, ip := range ip6Like.FindAllString(text, -1) {
+		for _, m := range ip6Like.FindAllStringIndex(text, -1) {
+			ip := text[m[0]:m[1]]
+			// An address glued to a preceding identifier is a fragment, not a
+			// literal: `d[::2]` is a range expression, and reading its `::` as
+			// the unspecified host made every call using such an expression name
+			// an asset nobody excluded.
+			if m[0] > 0 && isIdentByte(text[m[0]-1]) {
+				continue
+			}
 			// Split the prefix off before parsing: net.ParseIP rejects
 			// "2001:db8::/32", so the CIDR form was dropped entirely and an
 			// excluded IPv6 range was never enforced. The bare address is a
@@ -136,6 +144,12 @@ func decodedStrings(input json.RawMessage) []string {
 	}
 	walk(v)
 	return out
+}
+
+// isIdentByte reports whether c can continue an identifier-ish token, so an
+// address beginning right after it is a fragment of that token.
+func isIdentByte(c byte) bool {
+	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 // hostOf returns the host of a URL, lowercased and without a port.

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -46,6 +47,7 @@ type manifestSnapshot struct {
 // the HTTP handlers) never take the mutex; it only orders concurrent reloads so
 // a slow write cannot replace a newer one.
 var liveManifestServer atomic.Pointer[Server]
+
 // an older database read cannot overwrite a newer one.
 type liveManifestSet struct {
 	mu   sync.Mutex
@@ -144,6 +146,192 @@ func policyFromEnv() limits.Policy {
 		p.MaxConcurrentPerTarget = v
 	}
 	return p
+}
+
+// Automation settings owned by this slice. Each is read per call, and the
+// documented default applies when the row is unset.
+const (
+	settingToolResultsAutoPersist     = "tool_results_auto_persist"     // default on
+	settingReconChainEnabled          = "recon_chain_enabled"           // default off
+	settingIntentDedupMode            = "intent_dedup_mode"             // default soft
+	settingScopeAutoIncludeSubdomains = "scope_auto_include_subdomains" // default off
+	settingToolRateDefaultInject      = "tool_rate_default_inject"      // default on
+)
+
+// wireAgentAutomation hands the agent package the settings it reads per call.
+// Called once at assembly; without it the agent keeps its shipped defaults
+// (soft dedup, no scope auto-approval, no recon chain).
+func (s *Server) wireAgentAutomation() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	pg := s.m.pg
+	agent.IntentDedupMode = func() string {
+		v, ok, err := pg.GetSetting(settingIntentDedupMode)
+		if err != nil || !ok || strings.TrimSpace(v) == "" {
+			return "soft"
+		}
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+	agent.ScopeAutoApprove = func(ctx context.Context, taskID int64, pattern, note string) bool {
+		return s.autoApproveScope(ctx, taskID, pattern, note)
+	}
+	agent.OpenWebPortObserved = s.observeOpenWebPort
+	// Tool output is framed as untrusted data unless the operator turned it off.
+	agent.UntrustedBoundaryResolver = func() bool {
+		v, ok, err := pg.GetSetting(agent.SettingUntrustedBoundary)
+		if err != nil || !ok {
+			return true
+		}
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		return err != nil || b
+	}
+}
+
+// autoApproveScope adds and approves one include rule for a subdomain of a root
+// the task already authorizes (scope_auto_include_subdomains, default off). The
+// approval is audited under a rule actor, so an automatic grant is attributable
+// rather than anonymous.
+func (s *Server) autoApproveScope(ctx context.Context, taskID int64, pattern, note string) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return false
+	}
+	if !s.m.pg.GetBool(settingScopeAutoIncludeSubdomains, false) {
+		return false
+	}
+	_, err := s.m.pg.AddPolicyRule(ctx, taskID, netpolicy.Rule{
+		Effect: "include", Pattern: pattern, Protocol: "any", Note: note, Authorized: true,
+	}, "rule:"+settingScopeAutoIncludeSubdomains)
+	if err != nil {
+		log.Printf("[scope] task %d: auto-approve %s: %v", taskID, pattern, err)
+		return false
+	}
+	return true
+}
+
+// rateDefault maps the operator's speed profile onto a manifest's throughput
+// parameter, used only when the model omitted the parameter.
+func rateDefault(profile string, unit manifest.RateUnit) string {
+	switch unit {
+	case manifest.RateRPS:
+		switch profile {
+		case pgdb.SpeedProfileStealth:
+			return "5"
+		case pgdb.SpeedProfileCareful:
+			return "25"
+		case pgdb.SpeedProfileUnbound:
+			return "200"
+		}
+		return "50"
+	case manifest.RatePPS:
+		switch profile {
+		case pgdb.SpeedProfileStealth:
+			return "100"
+		case pgdb.SpeedProfileCareful:
+			return "500"
+		case pgdb.SpeedProfileUnbound:
+			return "2000"
+		}
+		return "1000"
+	case manifest.RateThreads:
+		switch profile {
+		case pgdb.SpeedProfileStealth:
+			return "2"
+		case pgdb.SpeedProfileCareful:
+			return "10"
+		case pgdb.SpeedProfileUnbound:
+			return "50"
+		}
+		return "25"
+	}
+	return "10"
+}
+
+// reconChain dedups the HTTP ports one task already chained and runs the chain
+// asynchronously. The dedup map is bounded: past the cap it resets rather than
+// growing with every scan of a large engagement (a re-chained port costs one
+// run, an unbounded map costs the process).
+type reconChain struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+var reconChains = &reconChain{seen: map[string]bool{}}
+
+// claim reports whether this task/host/port was not chained before.
+func (c *reconChain) claim(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seen == nil {
+		c.seen = map[string]bool{}
+	}
+	if c.seen[key] {
+		return false
+	}
+	if len(c.seen) >= 4096 {
+		c.seen = map[string]bool{}
+	}
+	c.seen[key] = true
+	return true
+}
+
+// resetReconChains clears the dedup state (tests).
+func resetReconChains() {
+	reconChains = &reconChain{seen: map[string]bool{}}
+}
+
+// reconChainRun executes one chain step. A test swaps it so the chain can be
+// asserted without httpx/whatweb installed; nil = run the manifest.
+var reconChainRun func(ctx context.Context, s *Server, tool, target string) error
+
+// reconChainTools is the fixed chain: probe HTTP, then fingerprint the stack.
+var reconChainTools = []string{"httpx", "whatweb"}
+
+// observeOpenWebPort is the agent hook: an HTTP-capable port came up on a task,
+// so chain the two fingerprint runs once (recon_chain_enabled, default off).
+func (s *Server) observeOpenWebPort(ctx context.Context, taskID int64, host string, port int) {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return
+	}
+	if !s.m.pg.GetBool(settingReconChainEnabled, false) {
+		return
+	}
+	if host == "" || port <= 0 || port > 65535 {
+		return
+	}
+	scheme := "http"
+	if port == 443 || port == 8443 {
+		scheme = "https"
+	}
+	target := scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+	if !reconChains.claim(fmt.Sprintf("%d|%s", taskID, target)) {
+		return
+	}
+	go s.runReconChain(ctx, taskID, target)
+}
+
+// runReconChain runs the chain in order, under a fresh task session (the tool
+// call's own session is revoked when it returns) and one overall timeout.
+func (s *Server) runReconChain(ctx context.Context, taskID int64, target string) {
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	defer cancel()
+	runCtx = taskSessionContext(runCtx, s.m, strconv.FormatInt(taskID, 10))
+	runCtx = agent.WithRunInfo(runCtx, agent.RunInfo{TaskID: taskID})
+	for _, tool := range reconChainTools {
+		if reconChainRun != nil {
+			if err := reconChainRun(runCtx, s, tool, target); err != nil {
+				log.Printf("[recon-chain] task %d: %s %s: %v", taskID, tool, target, err)
+			}
+			continue
+		}
+		m := s.manifests().Get(tool)
+		if m == nil || !binaryPresent(m.Requires) {
+			continue
+		}
+		if _, err := s.runManifest(runCtx, manifestRun{Tool: tool, Target: target}, nil); err != nil {
+			log.Printf("[recon-chain] task %d: %s %s: %v", taskID, tool, target, err)
+		}
+	}
 }
 
 // toolManifest is the DTO the tool list and the run form both render, so the UI
@@ -327,6 +515,14 @@ func (s *Server) previewToolManifest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// manifestRun is one run_tool request: which manifest, against what, with the
+// model's (possibly empty) parameter values.
+type manifestRun struct {
+	Tool   string         `json:"tool"`
+	Target string         `json:"target"`
+	Params map[string]any `json:"params"`
+}
+
 // toolRunManifest executes one manifest-backed tool and returns the parsed
 // records plus the assets and facts its emit rules produced.
 //
@@ -358,118 +554,195 @@ func (s *Server) toolRunManifest() actool.CoreTool {
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, raw json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-			var in struct {
-				Tool   string         `json:"tool"`
-				Target string         `json:"target"`
-				Params map[string]any `json:"params"`
-			}
+			var in manifestRun
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return actool.Errorf(fmt.Sprintf("bad input: %v", err)), nil
 			}
-			params, err := paramStrings(in.Params)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("bad input: %v", err)), nil
-			}
-			m := s.manifests().Get(in.Tool)
-			if m == nil {
-				return actool.Errorf(fmt.Sprintf("unknown tool %q; call list_tools for the manifest ids", in.Tool)), nil
-			}
-			// Enforce the task boundary here, on the resolved target.
-			//
-			// The description promises this, and until now nothing did it: the
-			// guard's text scan runs over the raw tool-call arguments, which is
-			// a different question from "is this host excluded". A manifest tool
-			// names its target as a first-class field, so the answer is exact
-			// rather than inferred — this is the strongest place to check it.
-			if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
-				if checker := pgdb.NewTaskScopeChecker(s.m.Assets(), ri.TaskID); checker != nil {
-					if out, reason := checker.Judge(in.Target); out {
-						return actool.Errorf(fmt.Sprintf("out of scope: %s — %s", in.Target, reason)), nil
-					}
-				}
-			}
-			if !binaryPresent(m.Requires) {
-				return actool.Errorf(fmt.Sprintf("%s is declared but not installed in this environment (needs %s)",
-					in.Tool, strings.Join(m.Requires, ", "))), nil
-			}
-			effective, err := m.Effective(params)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-			waitStart := time.Now()
-			release, err := engagementLimits.Acquire(ctx, in.Target)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("%s not started: %v", in.Tool, err)), nil
-			}
-			defer release()
-			limitsWaitMS := time.Since(waitStart).Milliseconds()
-			// Resolve explicit proxy flags and environment from the same route.
-			ctx, direct, err := s.manifestDirectRoute(ctx, string(m.Limits.Unit))
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("select tool route: %v", err)), nil
-			}
-			proxy := execbox.ProxyURL(ctx, s.m.ProxyAddr())
-			if direct {
-				proxy = ""
-			}
-			args, err := m.Resolve(in.Target, effective, proxy)
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("%v", err)), nil
-			}
-
-			timeout := m.Command.TimeoutSeconds
-			if timeout <= 0 {
-				timeout = 300
-			}
-			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-			defer cancel()
-			if tc != nil {
-				runCtx = execbox.WithArtifacts(runCtx, execbox.ArtifactCall{Dir: tc.WorkingDir, ToolUseID: tc.ToolUseID})
-			}
-			procStart := time.Now()
-			output, ref, truncated, runErr := runManifestProcess(runCtx, m, args, timeout, proxy, s.m.ProxyCACert())
-			execDurationMS := time.Since(procStart).Milliseconds()
-			// A tool that exits non-zero may still have printed usable rows, so
-			// parse whatever arrived before deciding it failed.
-			if len(output) == 0 && runErr != nil {
-				return actool.Errorf(withArtifactRef(fmt.Sprintf("%s produced no output: %v", in.Tool, runErr), ref)), nil
-			}
-
-			result, err := m.RunReader(bytes.NewReader(output))
-			if err != nil {
-				return actool.Errorf(fmt.Sprintf("%s output could not be parsed: %v", in.Tool, err)), nil
-			}
-
-			var b strings.Builder
-			fmt.Fprintf(&b, "%s against %s: %d assets, %d facts", in.Tool, in.Target, len(result.Targets), len(result.Facts))
-			if result.Skipped > 0 {
-				fmt.Fprintf(&b, " (%d emit rules skipped: the manifest may need widening)", result.Skipped)
-			}
-			b.WriteByte('\n')
-			b.WriteString(sandboxBlindNote(m, len(result.Targets), len(result.Facts)))
-			for i, t := range result.Targets {
-				if i >= 50 {
-					fmt.Fprintf(&b, "... and %d more assets\n", len(result.Targets)-50)
-					break
-				}
-				fmt.Fprintf(&b, "  %s %s\n", t.Kind, t.Value)
-			}
-			for i, f := range result.Facts {
-				if i >= 30 {
-					fmt.Fprintf(&b, "... and %d more facts\n", len(result.Facts)-30)
-					break
-				}
-				fmt.Fprintf(&b, "  %s %v\n", f.Kind, f.Data)
-			}
-			if runErr != nil {
-				fmt.Fprintf(&b, "\nNote: %s exited non-zero (%v); the rows above were still parsed.\n", in.Tool, runErr)
-			}
-			timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
-			fmt.Fprintf(&b, "\n[telemetry: duration_ms=%d limits_wait_ms=%d truncated=%t timed_out=%t output_bytes=%d]\n",
-				execDurationMS, limitsWaitMS, truncated, timedOut, len(output))
-			return actool.Text(withArtifactRef(b.String(), ref)), nil
+			return s.runManifest(ctx, in, tc)
 		},
 	})
+}
+
+// runManifest executes one manifest tool end to end: boundary check, the
+// engagement limiter, the run's route and session, parsing, and - for a task
+// run - persistence of the parsed rows. run_tool and the recon chain both call
+// it, so a chained run gets the same boundary, limits and persistence.
+func (s *Server) runManifest(ctx context.Context, in manifestRun, tc *actool.ToolContext) (actool.Result, error) {
+	params, err := paramStrings(in.Params)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("bad input: %v", err)), nil
+	}
+	m := s.manifests().Get(in.Tool)
+	if m == nil {
+		return actool.Errorf(fmt.Sprintf("unknown tool %q; call list_tools for the manifest ids", in.Tool)), nil
+	}
+	// Enforce the task boundary here, on the resolved target.
+	//
+	// The description promises this, and until now nothing did it: the
+	// guard's text scan runs over the raw tool-call arguments, which is
+	// a different question from "is this host excluded". A manifest tool
+	// names its target as a first-class field, so the answer is exact
+	// rather than inferred — this is the strongest place to check it.
+	ri := agent.RunInfoFrom(ctx)
+	if ri.TaskID > 0 {
+		if checker := pgdb.NewTaskScopeChecker(s.m.Assets(), ri.TaskID); checker != nil {
+			if out, reason := checker.Judge(in.Target); out {
+				return actool.Errorf(fmt.Sprintf("out of scope: %s — %s", in.Target, reason)), nil
+			}
+		}
+	}
+	if !binaryPresent(m.Requires) {
+		return actool.Errorf(fmt.Sprintf("%s is declared but not installed in this environment (needs %s)",
+			in.Tool, strings.Join(m.Requires, ", "))), nil
+	}
+	// tool_rate_default_inject (default on): a manifest names the parameter that
+	// carries its throughput; when the model omitted it, fill it from the task's
+	// speed profile. An explicit value is never overridden.
+	if m.Limits.Param != "" && s.m.pg != nil && s.m.pg.GetBool(settingToolRateDefaultInject, true) {
+		if _, set := params[m.Limits.Param]; !set {
+			profile := ""
+			if ri.TaskID > 0 {
+				profile, _ = s.m.pg.TaskSpeedProfile(ri.TaskID)
+			}
+			params[m.Limits.Param] = rateDefault(profile, m.Limits.Unit)
+		}
+	}
+	effective, err := m.Effective(params)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+	waitStart := time.Now()
+	release, err := engagementLimits.Acquire(ctx, in.Target)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("%s not started: %v", in.Tool, err)), nil
+	}
+	defer release()
+	limitsWaitMS := time.Since(waitStart).Milliseconds()
+	// Resolve explicit proxy flags and environment from the same route.
+	ctx, direct, err := s.manifestDirectRoute(ctx, string(m.Limits.Unit))
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("select tool route: %v", err)), nil
+	}
+	proxy := execbox.ProxyURL(ctx, s.m.ProxyAddr())
+	if direct {
+		proxy = ""
+	}
+	args, err := m.Resolve(in.Target, effective, proxy)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("%v", err)), nil
+	}
+
+	timeout := m.Command.TimeoutSeconds
+	if timeout <= 0 {
+		timeout = 300
+	}
+	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
+	defer cancel()
+	if tc != nil {
+		runCtx = execbox.WithArtifacts(runCtx, execbox.ArtifactCall{Dir: tc.WorkingDir, ToolUseID: tc.ToolUseID})
+	}
+	procStart := time.Now()
+	output, ref, truncated, runErr := runManifestProcess(runCtx, m, args, timeout, proxy, s.m.ProxyCACert())
+	execDurationMS := time.Since(procStart).Milliseconds()
+	// A tool that exits non-zero may still have printed usable rows, so
+	// parse whatever arrived before deciding it failed.
+	if len(output) == 0 && runErr != nil {
+		return actool.Errorf(withArtifactRef(fmt.Sprintf("%s produced no output: %v", in.Tool, runErr), ref)), nil
+	}
+
+	result, err := m.RunReader(bytes.NewReader(output))
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("%s output could not be parsed: %v", in.Tool, err)), nil
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s against %s: %d assets, %d facts", in.Tool, in.Target, len(result.Targets), len(result.Facts))
+	if result.Skipped > 0 {
+		fmt.Fprintf(&b, " (%d emit rules skipped: the manifest may need widening)", result.Skipped)
+	}
+	b.WriteByte('\n')
+	b.WriteString(sandboxBlindNote(m, len(result.Targets), len(result.Facts)))
+	for i, t := range result.Targets {
+		if i >= 50 {
+			fmt.Fprintf(&b, "... and %d more assets\n", len(result.Targets)-50)
+			break
+		}
+		fmt.Fprintf(&b, "  %s %s\n", t.Kind, t.Value)
+	}
+	for i, f := range result.Facts {
+		if i >= 30 {
+			fmt.Fprintf(&b, "... and %d more facts\n", len(result.Facts)-30)
+			break
+		}
+		fmt.Fprintf(&b, "  %s %v\n", f.Kind, f.Data)
+	}
+	if runErr != nil {
+		fmt.Fprintf(&b, "\nNote: %s exited non-zero (%v); the rows above were still parsed.\n", in.Tool, runErr)
+	}
+	b.WriteString(s.persistManifestResult(ctx, ri, in.Target, result))
+	timedOut := errors.Is(runCtx.Err(), context.DeadlineExceeded)
+	fmt.Fprintf(&b, "\n[telemetry: duration_ms=%d limits_wait_ms=%d truncated=%t timed_out=%t output_bytes=%d]\n",
+		execDurationMS, limitsWaitMS, truncated, timedOut, len(output))
+	return actool.Text(withArtifactRef(b.String(), ref)), nil
+}
+
+// persistManifestResult writes a task run's parsed rows through the same
+// insert_assets/record_fact paths a model's tools use (tool_results_auto_persist,
+// default on), and says in the tool output what was written.
+func (s *Server) persistManifestResult(ctx context.Context, ri agent.RunInfo, target string, result manifest.EmitResult) string {
+	if ri.TaskID <= 0 {
+		return ""
+	}
+	if s.m == nil || s.m.pg == nil || !s.m.pg.GetBool(settingToolResultsAutoPersist, true) {
+		return "\nnot persisted: tool_results_auto_persist is off, so the rows above are the parsed result only\n"
+	}
+	ts := s.emittedToolSet(ri)
+	if ts == nil {
+		return "\nnot persisted: the task's exploration graph is not loaded in this process\n"
+	}
+	targets := make([]agent.EmittedTarget, 0, len(result.Targets))
+	for _, t := range result.Targets {
+		targets = append(targets, agent.EmittedTarget{Kind: string(t.Kind), Value: t.Value})
+	}
+	facts := make([]agent.EmittedFact, 0, len(result.Facts))
+	for _, f := range result.Facts {
+		facts = append(facts, agent.EmittedFact{Kind: string(f.Kind), Data: f.Data})
+	}
+	out, err := ts.PersistEmitted(ctx, target, targets, facts)
+	if err != nil {
+		return fmt.Sprintf("\nnot persisted: %v\n", err)
+	}
+	msg := fmt.Sprintf("\npersisted: %d asset(s), %d new fact(s)", out.Assets, out.Facts)
+	if out.FactsExisting > 0 {
+		msg += fmt.Sprintf(" (%d fact(s) already known)", out.FactsExisting)
+	}
+	if n := len(out.AssetErrors); n > 0 {
+		msg += fmt.Sprintf(", %d asset(s) rejected: %s", n, strings.Join(out.AssetErrors, "; "))
+	}
+	if n := len(out.FactErrors); n > 0 {
+		msg += fmt.Sprintf(", %d fact(s) failed: %s", n, strings.Join(out.FactErrors, "; "))
+	}
+	return msg + "\n"
+}
+
+// emittedToolSet builds the ToolSet a run's writes attach to: the task's own
+// exploration store, its asset store, and the intent as owner.
+func (s *Server) emittedToolSet(ri agent.RunInfo) *agent.ToolSet {
+	if s == nil || s.m == nil {
+		return nil
+	}
+	t, ok := s.m.Task(strconv.FormatInt(ri.TaskID, 10))
+	if !ok || t.Store == nil {
+		return nil
+	}
+	ts := agent.NewToolSet(t.Store, "run_tool")
+	ts.SetTaskID(ri.TaskID)
+	ts.SetOwnerNode(ri.IntentID)
+	ts.SetWorkDir(s.m.dir)
+	if as := s.m.Assets(); as != nil {
+		ts.SetAssetStore(as, as.Companies())
+	}
+	return ts
 }
 
 // sandboxBlindNote distinguishes an empty result from proof of target absence.

@@ -16,10 +16,12 @@ import {
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { RiskBadge } from "@/components/approval-risk";
 import { TablePagination } from "@/components/table-pagination";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
@@ -55,6 +57,14 @@ function source(row: InterceptApprovalRow) {
   if (row.decision_source) return row.decision_source;
   if (row.rule_id) return "rule";
   return row.reason?.startsWith("[\u6a21\u578b]") || row.reason?.startsWith("[Model]") ? "model" : "unknown";
+}
+
+// actorLabel renders decided_by: human:<user> keeps the user as a suffix so an
+// automatic rule actor stays distinguishable from a person.
+function actorLabel(value: string, t: Translator) {
+  const [base, ...rest] = value.split(":");
+  const label = t.has(`decidedBy.${base}`) ? t(`decidedBy.${base}`) : base;
+  return rest.length > 0 ? `${label} · ${rest.join(":")}` : label;
 }
 
 function originLabel(row: InterceptApprovalRow, t: Translator) {
@@ -376,6 +386,7 @@ export function ApprovalDetail({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
+            {current.status === "pending" ? <RiskBadge report={current.risk_score} /> : null}
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
@@ -396,6 +407,12 @@ export function ApprovalDetail({
             <dd>{fmtTime(row.created_at)}</dd>
             <dt className="text-muted-foreground">{t("decidedAt")}</dt>
             <dd>{fmtTime(current.decided_at)}</dd>
+            {current.decided_by ? (
+              <>
+                <dt className="text-muted-foreground">{t("decidedByLabel")}</dt>
+                <dd>{actorLabel(current.decided_by, t)}</dd>
+              </>
+            ) : null}
             {audit?.rule_name ? (
               <>
                 <dt className="text-muted-foreground">{t("ruleSnapshot")}</dt>
@@ -550,12 +567,12 @@ function subscribeColumns(onChange: () => void) {
     for (const query of queries) query.removeEventListener("change", onChange);
   };
 }
-function visibleColumnCount() {
+function visibleColumnCount(selectable: boolean) {
   const matches = approvalBreakpoints.map((query) => window.matchMedia(query).matches);
-  return 3 + Number(matches[0]) + Number(matches[1]) + 2 * Number(matches[2]) + 2 * Number(matches[3]);
-}
-function serverColumnCount() {
-  return 9;
+  // expand, tool, status; then # / source / (match, requested) / (params, decided, decidedBy)
+  return (
+    3 + Number(selectable) + Number(matches[0]) + Number(matches[1]) + 2 * Number(matches[2]) + 3 * Number(matches[3])
+  );
 }
 
 function ApprovalTable({
@@ -564,18 +581,34 @@ function ApprovalTable({
   decide,
   revision,
   label,
+  selectable = false,
+  selected,
+  onToggleSelected,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
   revision: number;
   label: string;
+  selectable?: boolean;
+  selected?: Set<number>;
+  onToggleSelected?: (id: number) => void;
 }) {
   const t = useTranslations("approval");
   const agentNameOf = useAgentNameByKey();
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
-  const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
+  const columns = React.useSyncExternalStore(
+    subscribeColumns,
+    () => visibleColumnCount(selectable),
+    () => 10 + Number(selectable),
+  );
   const prefix = React.useId();
+  const selectableIds = selectable ? rows.filter((row) => row.status === "pending").map((row) => row.id) : [];
+  const selectedCount = selectableIds.filter((id) => selected?.has(id)).length;
+  const allSelected = selectableIds.length > 0 && selectedCount === selectableIds.length;
+  let headerChecked: boolean | "indeterminate" = false;
+  if (allSelected) headerChecked = true;
+  else if (selectedCount > 0) headerChecked = "indeterminate";
   function toggle(id: number) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -588,6 +621,20 @@ function ApprovalTable({
     <Table className="table-fixed" aria-label={label}>
       <TableHeader>
         <TableRow>
+          {selectable ? (
+            <TableHead className="w-8">
+              <Checkbox
+                checked={headerChecked}
+                onCheckedChange={() => {
+                  for (const id of selectableIds) {
+                    const on = selected?.has(id) ?? false;
+                    if (allSelected ? on : !on) onToggleSelected?.(id);
+                  }
+                }}
+                aria-label={t("batch.selectAll")}
+              />
+            </TableHead>
+          ) : null}
           <TableHead className="w-10">
             <span className="sr-only">{t("table.expandDetail")}</span>
           </TableHead>
@@ -599,6 +646,7 @@ function ApprovalTable({
           <TableHead className="w-24">{t("table.status")}</TableHead>
           <TableHead className="hidden w-36 lg:table-cell">{t("requestedAt")}</TableHead>
           <TableHead className="hidden w-36 xl:table-cell">{t("decidedAt")}</TableHead>
+          <TableHead className="hidden w-32 xl:table-cell">{t("table.decidedBy")}</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -612,6 +660,15 @@ function ApprovalTable({
                 className="cursor-pointer"
                 onClick={() => toggle(row.id)}
               >
+                {selectable ? (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      checked={selected?.has(row.id) ?? false}
+                      onCheckedChange={() => onToggleSelected?.(row.id)}
+                      aria-label={t("batch.selectRow", { id: row.id })}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell>
                   <Button
                     variant="ghost"
@@ -648,13 +705,19 @@ function ApprovalTable({
                   <code className="block truncate text-muted-foreground text-xs">{JSON.stringify(row.tool_input)}</code>
                 </TableCell>
                 <TableCell>
-                  <StatusBadge status={row.status} />
+                  <div className="flex flex-col items-start gap-1">
+                    <StatusBadge status={row.status} />
+                    {row.status === "pending" ? <RiskBadge report={row.risk_score} /> : null}
+                  </div>
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
                   {fmtTime(row.created_at)}
                 </TableCell>
                 <TableCell className="hidden text-muted-foreground text-xs xl:table-cell">
                   {fmtTime(row.decided_at)}
+                </TableCell>
+                <TableCell className="hidden truncate text-muted-foreground text-xs xl:table-cell">
+                  {row.decided_by ? actorLabel(row.decided_by, t) : "—"}
                 </TableCell>
               </TableRow>
               {open ? (
@@ -687,11 +750,12 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [error, setError] = React.useState("");
   const [pendingError, setPendingError] = React.useState("");
   const [deciding, setDeciding] = React.useState(false);
+  const [pendingSelected, setPendingSelected] = React.useState<Set<number>>(() => new Set());
   const [revision, setRevision] = React.useState(0);
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
-  const filtered = Boolean(filter.status || filter.decision_source);
+  const filtered = Boolean(filter.status || filter.decision_source || filter.decided_by);
 
   // A task can stay mounted while the user switches between task details.
   // Reset the cursor so the new scope always starts at its newest records.
@@ -795,6 +859,37 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     }
   };
 
+  const decideSelected = async (decision: "allowed" | "denied") => {
+    if (decisionLock.current || pendingSelected.size === 0) return;
+    decisionLock.current = true;
+    setDeciding(true);
+    try {
+      const r = await api.interceptBatchDecide([...pendingSelected], decision);
+      toast.success(
+        t(decision === "allowed" ? "batch.allowed" : "batch.denied", { decided: r.decided, failed: r.failed }),
+      );
+      setPendingSelected(new Set());
+      request.current++;
+      setRevision((v) => v + 1);
+      await latestLoad.current(true);
+    } catch (e) {
+      toast.error((e as Error).message);
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      setDeciding(false);
+    }
+  };
+
+  const togglePendingSelected = (id: number) => {
+    setPendingSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
   const historyById = new Map(rows.map((row) => [row.id, row]));
   const pending: InterceptApprovalRow[] = pendingRows
     .filter((row) => !taskId || row.task_id === taskId)
@@ -870,6 +965,31 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             </SelectContent>
           </Select>
         </Field>
+        <Field className="w-full sm:w-40">
+          <FieldLabel htmlFor={`${filterID}-actor`}>{t("filter.decidedBy")}</FieldLabel>
+          <Select
+            value={filter.decided_by ?? "all"}
+            onValueChange={(value) =>
+              changeFilter({
+                ...filter,
+                decided_by: value === "all" ? undefined : (value as InterceptApprovalFilter["decided_by"]),
+              })
+            }
+          >
+            <SelectTrigger id={`${filterID}-actor`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="all">{t("filter.decidedByAll")}</SelectItem>
+                <SelectItem value="human">{t("decidedBy.human")}</SelectItem>
+                <SelectItem value="rule">{t("decidedBy.rule")}</SelectItem>
+                <SelectItem value="model">{t("decidedBy.model")}</SelectItem>
+                <SelectItem value="system">{t("decidedBy.system")}</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        </Field>
         {filtered ? (
           <Button variant="ghost" size="sm" onClick={() => changeFilter({})}>
             {t("filter.clear")}
@@ -893,12 +1013,31 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             {t("pendingSection", { count: pending.length })}{" "}
             <span className="text-muted-foreground text-xs">{t("pendingHint")}</span>
           </div>
+          {pendingSelected.size > 0 ? (
+            <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-4 py-2 text-xs">
+              <span className="font-medium">{t("batch.selected", { count: pendingSelected.size })}</span>
+              <Button size="sm" disabled={deciding} onClick={() => void decideSelected("allowed")}>
+                <CheckIcon data-icon="inline-start" />
+                {t("batch.allow")}
+              </Button>
+              <Button size="sm" variant="destructive" disabled={deciding} onClick={() => void decideSelected("denied")}>
+                <XIcon data-icon="inline-start" />
+                {t("batch.deny")}
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => setPendingSelected(new Set())}>
+                {t("batch.clear")}
+              </Button>
+            </div>
+          ) : null}
           <ApprovalTable
             rows={pending}
             busy={deciding}
             decide={decide}
             revision={revision}
             label={t("pendingTableLabel")}
+            selectable
+            selected={pendingSelected}
+            onToggleSelected={togglePendingSelected}
           />
         </section>
       ) : null}

@@ -362,13 +362,29 @@ type FindingDTO struct {
 
 	ID        string `json:"id"`
 	FindingID string `json:"finding_id,omitempty"` // standalone findings-table id — the handle for status updates
-	VulnClass string `json:"vulnclass"`
-	Name      string `json:"name,omitempty"` // Vulnerability name; when empty, the frontend falls back to displaying vulnclass
-	Severity  string `json:"severity"`       // critical | high | medium | low
-	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
-	Summary   string `json:"summary"`
-	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"` // Detailed report (Markdown); returned only by the detail endpoint, empty in list responses
+	Worker    string `json:"worker,omitempty"`     // agent key that recorded the finding; empty on legacy rows (attribution unknown)
+	// EvidenceMetadata is true when the server holds evidence artifacts for this
+	// finding: a stored evidence body, screenshot files, or bound traffic. It is
+	// record metadata, not independent verification of the finding's claim.
+	EvidenceMetadata bool   `json:"evidence_metadata,omitempty"`
+	VulnClass        string `json:"vulnclass"`
+	Name             string `json:"name,omitempty"` // Vulnerability name; when empty, the frontend falls back to displaying vulnclass
+	Severity         string `json:"severity"`       // critical | high | medium | low
+	Status           string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
+	Summary          string `json:"summary"`
+	Evidence         string `json:"evidence"`
+	Report           string `json:"report,omitempty"` // Detailed report (Markdown); returned only by the detail endpoint, empty in list responses
+
+	// VerificationState is the machine-checked S1 state, independent of the
+	// human triage Status above; verification_note explains a non-verified state.
+	VerificationStatus  string   `json:"verification_status"`
+	VerificationNote    string   `json:"verification_note,omitempty"`
+	Counterevidence     string   `json:"counterevidence,omitempty"`
+	ConfidenceRationale string   `json:"confidence_rationale,omitempty"`
+	ReportState         string   `json:"report_state"`
+	DuplicateOf         string   `json:"duplicate_of,omitempty"`
+	EvidenceQuotes      []string `json:"evidence_quotes,omitempty"`
+	PoELevel            int      `json:"poe_level"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -437,18 +453,41 @@ type findingPayload struct {
 	Evidence  json.RawMessage `json:"evidence"`
 }
 
+// findingEvidence splits a finding node's evidence into the recording agent and
+// the inline PoC text. report_finding stores {"by": <agent key>, "poc": <text>};
+// a payload written before that shape stored the text itself, so it stays inline
+// with no attribution rather than being rendered as JSON.
+func findingEvidence(raw json.RawMessage) (worker, poc string) {
+	var ev struct {
+		By  string `json:"by"`
+		Poc string `json:"poc"`
+	}
+	if err := json.Unmarshal(raw, &ev); err == nil {
+		return ev.By, ev.Poc
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return "", text
+	}
+	return "", rawString(raw)
+}
+
 func findingDTO(n *db.Node) FindingDTO {
 	var p findingPayload
 	_ = json.Unmarshal(n.Payload, &p)
+	worker, evidence := findingEvidence(p.Evidence)
 	d := FindingDTO{
-		ID:        i64s(n.ID),
-		VulnClass: p.VulnClass,
-		Name:      p.Name,
-		Severity:  p.Severity,
-		Status:    db.FindingPending,
-		Summary:   p.Summary,
-		Evidence:  rawString(p.Evidence),
-		TS:        rfc3339(n.CreatedAt),
+		ID:                 i64s(n.ID),
+		VulnClass:          p.VulnClass,
+		Name:               p.Name,
+		Severity:           p.Severity,
+		Status:             db.FindingPending,
+		Summary:            p.Summary,
+		Evidence:           evidence,
+		Worker:             worker,
+		VerificationStatus: db.VerificationUnverified,
+		ReportState:        "none",
+		TS:                 rfc3339(n.CreatedAt),
 	}
 	if n.SourceTaskID > 0 {
 		d.SourceTaskID = i64s(n.SourceTaskID)
@@ -477,6 +516,10 @@ func findingDTOsForOwner(taskID, description string, in []*db.Node, meta map[int
 			d.FindingID = i64s(m.ID)
 			d.Status = m.Status
 			d.TrafficCount = m.TrafficCount
+			if m.VerificationStatus != "" {
+				d.VerificationStatus = m.VerificationStatus
+			}
+			d.VerificationNote = m.VerificationNote
 			d.Assets = findingAssetDTOs(m.AssetIDs, assets)
 		}
 		out = append(out, d)
@@ -504,18 +547,35 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		status = db.FindingPending
 	}
 	d := FindingDTO{
-		ID:           i64s(f.ID),
-		FindingID:    i64s(f.ID),
-		TrafficCount: f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
+		ID:        i64s(f.ID),
+		FindingID: i64s(f.ID),
+		Worker:    f.Worker,
+		// Existing columns only: no text heading is trusted as provenance.
+		EvidenceMetadata: f.EvidencePath != "" || len(f.Screenshots) > 0 || f.TrafficCount > 0,
+		TrafficCount:     f.TrafficCount, EvidenceVersion: f.EvidenceVersion, ReportEvidenceVersion: f.ReportEvidenceVersion,
 		ReportStale: f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion, TrafficBindings: f.TrafficBindings,
-		VulnClass: f.VulnClass,
-		Name:      f.Name,
-		Severity:  f.Severity,
-		Status:    status,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		VulnClass:           f.VulnClass,
+		Name:                f.Name,
+		Severity:            f.Severity,
+		Status:              status,
+		Summary:             f.Summary,
+		Evidence:            f.Evidence,
+		Report:              f.Report,
+		VerificationStatus:  f.VerificationStatus,
+		VerificationNote:    f.VerificationNote,
+		Counterevidence:     f.Counterevidence,
+		ConfidenceRationale: f.ConfidenceRationale,
+		ReportState:         f.ReportState,
+		DuplicateOf:         duplicateFindingID(f.DuplicateOf),
+		EvidenceQuotes:      f.EvidenceQuotes,
+		PoELevel:            f.PoeLevel,
+		TS:                  rfc3339(f.CreatedAt),
+	}
+	if d.VerificationStatus == "" {
+		d.VerificationStatus = db.VerificationUnverified
+	}
+	if d.ReportState == "" {
+		d.ReportState = "none"
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {
@@ -526,6 +586,14 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		d.IntentID = "" // node_id is the finding node, not the intent; keep IntentID empty
 	}
 	return d
+}
+
+// duplicateFindingID renders the advisory duplicate link; 0/nil means none.
+func duplicateFindingID(id *int64) string {
+	if id == nil || *id <= 0 {
+		return ""
+	}
+	return i64s(*id)
 }
 
 // resolveFindingEvidence fills Evidence from the content-addressed file when the
@@ -750,6 +818,8 @@ type LLMProfileDTO struct {
 	// Custom session header name: when non-empty, every request carries this HTTP header, with the value set to the current session/intent id.
 	// ''=not sent. Used by gateways that do prompt caching or sticky routing based on the session-id header.
 	SessionHeaderKey string `json:"session_header_key"`
+	// User-Agent sent on model requests for this profile; '' = the shared client identity.
+	UserAgent string `json:"user_agent"`
 	// This configuration's overrides for retries (connection establishment / empty response / same-provider safety window). Each item attempts:
 	// 0=inherit global policy | -1=disable retries for this layer | >0=number of attempts; interval_ms: 0=use default exponential backoff |
 	// >0 = use this fixed interval in milliseconds instead. All 0 = fully follow the global setting, i.e. the historical behavior.
@@ -783,6 +853,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		MaxTokens:        p.MaxTokens,
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,
+		UserAgent:        p.UserAgent,
 		Retry:            p.Retry,
 		RefusalFallback:  fallback,
 	}

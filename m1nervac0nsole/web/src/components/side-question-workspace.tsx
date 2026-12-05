@@ -42,7 +42,7 @@ export function SideQuestionButton({ side }: { side: SideQuestions }) {
   );
 }
 
-function SidePanel({
+export function SidePanel({
   side,
   label,
   composerLayout,

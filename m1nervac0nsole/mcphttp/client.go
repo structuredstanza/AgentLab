@@ -29,8 +29,12 @@ import (
 	actool "github.com/structuredstanza/norma/tool"
 )
 
-const protocolVersion = "2025-06-18"
+const protocolVersion = "2025-11-25"
 const legacySSEProtocolVersion = "2024-11-05"
+
+// mcpMaxRPCBytes bounds one JSON-RPC response (a JSON body or the assembled
+// SSE data of one message): a remote server must not force an unbounded read.
+const mcpMaxRPCBytes = 8 << 20
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -215,6 +219,23 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	return c, nil
 }
 
+// readLimitedLine reads one line, delimiter included, and refuses a line longer
+// than max: a legacy SSE peer can withhold the newline and force an unbounded
+// read.
+func readLimitedLine(r *bufio.Reader, max int) (string, error) {
+	var b strings.Builder
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(frag) > max || b.Len() > max-len(frag) {
+			return "", fmt.Errorf("mcp sse line exceeds %d bytes", max)
+		}
+		b.Write(frag)
+		if err == nil || !errors.Is(err, bufio.ErrBufferFull) || len(frag) == 0 {
+			return b.String(), err
+		}
+	}
+}
+
 // readSSEEndpoint reads the POST endpoint the server announces on the SSE stream.
 // A relative endpoint resolves against the configured SSE URL. The result must stay
 // on the configured origin (scheme+host+port): the POST carries the configured
@@ -226,7 +247,7 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		return "", fmt.Errorf("mcp sse url: %w", err)
 	}
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLimitedLine(r, mcpMaxRPCBytes)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
@@ -275,7 +296,7 @@ func originPort(u *url.URL) string {
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readLimitedLine(r, mcpMaxRPCBytes)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
@@ -304,18 +325,44 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 }
 
 func (c *Client) initialize(ctx context.Context) error {
-	version := c.protocol
-	if version == "" {
-		version = protocolVersion
+	versions := []string{protocolVersion, "2025-06-18"}
+	if c.legacySSE {
+		versions = []string{c.protocol}
 	}
-	if _, err := c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": version,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "m1nervac0nsole", "version": "0.2"},
-	}); err != nil {
-		return err
+	for i, version := range versions {
+		c.mu.Lock()
+		c.protocol = version
+		c.mu.Unlock()
+		result, err := c.call(ctx, "initialize", map[string]any{
+			"protocolVersion": version,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": "m1nervac0nsole", "version": "0.2"},
+		})
+		if err != nil {
+			if i+1 < len(versions) && isUnsupportedVersion(err) {
+				continue
+			}
+			return err
+		}
+		var negotiated struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		if json.Unmarshal(result, &negotiated) == nil && negotiated.ProtocolVersion != "" {
+			c.mu.Lock()
+			c.protocol = negotiated.ProtocolVersion
+			c.mu.Unlock()
+		}
+		return c.notify(ctx, "notifications/initialized", map[string]any{})
 	}
-	return c.notify(ctx, "notifications/initialized", map[string]any{})
+	return fmt.Errorf("mcp: no supported protocol version")
+}
+
+// isUnsupportedVersion reports whether err is a server rejecting the offered
+// protocol version (the spec's JSON-RPC -32602 message, or an HTTP 400 on the
+// MCP-Protocol-Version header).
+func isUnsupportedVersion(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unsupported protocol version") || strings.Contains(msg, "unsupported_protocol_version")
 }
 
 // Tools lists the server's tools and adapts them to CoreTools.
@@ -535,8 +582,21 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		return parseSSE(resp.Body, body.ID)
 	}
+	return decodeRPC(resp.Body)
+}
+
+// decodeRPC reads one JSON-RPC response, refusing a body larger than
+// mcpMaxRPCBytes so a remote server cannot force an unbounded allocation.
+func decodeRPC(r io.Reader) (*rpcResponse, error) {
+	data, err := io.ReadAll(io.LimitReader(r, mcpMaxRPCBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("mcp: read json response: %w", err)
+	}
+	if len(data) > mcpMaxRPCBytes {
+		return nil, fmt.Errorf("mcp: json response exceeds %d bytes", mcpMaxRPCBytes)
+	}
 	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
 	return &out, nil
@@ -628,6 +688,9 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 		}
 		if strings.HasPrefix(line, "data:") {
 			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			if dataBuf.Len() > mcpMaxRPCBytes {
+				return nil, fmt.Errorf("mcp: sse payload exceeds %d bytes", mcpMaxRPCBytes)
+			}
 		}
 	}
 	if resp, ok := flush(); ok {

@@ -24,15 +24,10 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
+import { formatBytes } from "@/lib/format-bytes";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
-  return `${(n / 1024 / 1024 / 1024).toFixed(1)} GB`;
-}
 function fmtTime(ms: number): string {
   return new Date(ms).toLocaleString(getDateLocale(), {
     year: "2-digit",
@@ -226,7 +221,7 @@ export default function WorkspacePage() {
                   </button>
                 </TableCell>
                 <TableCell className="text-right font-mono text-muted-foreground text-xs">
-                  {e.dir ? "—" : fmtSize(e.size)}
+                  {e.dir ? "—" : formatBytes(e.size)}
                 </TableCell>
                 <TableCell className="text-muted-foreground text-xs">{fmtTime(e.mtime)}</TableCell>
                 <TableCell>
@@ -275,7 +270,7 @@ export default function WorkspacePage() {
                     {edit.file.path}
                   </span>
                 </SheetTitle>
-                <span className="text-muted-foreground text-xs">{fmtSize(edit.file.size)}</span>
+                <span className="text-muted-foreground text-xs">{formatBytes(edit.file.size)}</span>
               </SheetHeader>
 
               {edit.file.binary || edit.file.too_large ? (

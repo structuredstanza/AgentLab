@@ -37,6 +37,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { getDateLocale } from "@/i18n/datetime";
 import { useAgentLabels } from "@/lib/agent-i18n";
+import { KNOWLEDGE_TOOL_KEYS, TRAFFIC_TOOL_KEYS } from "@/lib/agent-tool-keys";
 import { api } from "@/lib/api";
 import type {
   Agent,
@@ -52,8 +53,7 @@ import type {
 import { cn } from "@/lib/utils";
 
 // Traffic tools are host tools gated by the global traffic capture switch: bindable, but
-// only usable when capture is on. Keep this list in sync with traffic.SeedToolMetas.
-const TRAFFIC_TOOL_KEYS = new Set(["traffic_search", "traffic_get"]);
+// only usable when capture is on. The key list is shared with the toolbox drawer.
 
 // AgentEditor is the tabbed editor for one agent, used inside the agents-page
 // drawer (and reused full-page for deep links). Tabs: Config & Prompts / MCP / Skill /
@@ -771,7 +771,8 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         <p className="mb-3 text-muted-foreground text-xs">{tr("tools.desc")}</p>
         <div className="grid gap-2">
           {tools.map((t) => {
-            const isTraffic = TRAFFIC_TOOL_KEYS.has(t.key);
+            const isTraffic = TRAFFIC_TOOL_KEYS[t.key] === true;
+            const isKnowledge = KNOWLEDGE_TOOL_KEYS[t.key] === true;
             const gated = isTraffic && !captureOn; // traffic tools need packet capture on
             return (
               <label
@@ -787,6 +788,11 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                 {isTraffic && (
                   <Badge variant="secondary" className="px-1 py-0 text-[9px]">
                     {tr("tools.trafficBadge")}
+                  </Badge>
+                )}
+                {isKnowledge && (
+                  <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                    {tr("tools.knowledgeBadge")}
                   </Badge>
                 )}
                 {!t.enabled && (

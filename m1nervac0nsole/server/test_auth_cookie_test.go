@@ -13,7 +13,9 @@ import (
 // backend sets an HttpOnly stream cookie so browser SSE GETs never need the JWT
 // in a URL. The stream cookie must authenticate nothing else: a cookie the
 // browser attaches by itself must never authorize a mutation or a general API
-// call. Bearer and ?token= keep working for every client.
+// call. ?token= stays available on the SSE routes only (a cross-origin
+// EventSource cannot send a header or carry the cookie); every other call must
+// present the bearer.
 func TestAuthCookieScope(t *testing.T) {
 	s := &Server{m: &Manager{dir: t.TempDir()}, jwtKey: []byte("cookie-ingress-test-key")}
 	h := s.Handler()
@@ -60,7 +62,7 @@ func TestAuthCookieScope(t *testing.T) {
 	} else if c := rec.Result().Cookies(); len(c) != 1 || c[0].Name != streamCookieName || c[0].Value != tok {
 		t.Fatalf("bearer call did not re-issue the stream cookie: %v", c)
 	}
-	if rec := mutation(query); rec.Code != http.StatusOK {
+	if rec := mutation(query); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("query-token mutation: status=%d body=%s", rec.Code, rec.Body.String())
 	} else if c := rec.Result().Cookies(); len(c) != 0 {
 		t.Fatalf("query-token call set cookies: %v", c)

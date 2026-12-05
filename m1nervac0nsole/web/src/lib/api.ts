@@ -32,6 +32,7 @@ import type {
   Conversation,
   ConvTokenSummary,
   CoverageAssetRefs,
+  CoverageEntry,
   CoverageGraphData,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -56,6 +57,7 @@ import type {
   InterceptDetail,
   InterceptPending,
   InterceptRule,
+  InterceptRulePack,
   JudgeConfig,
   JudgeUsage,
   KnowledgeEntry,
@@ -68,6 +70,8 @@ import type {
   KnowledgeReviewCounts,
   KnowledgeStats,
   KnowledgeUsage,
+  Lesson,
+  LessonStatus,
   LLMAuthMethod,
   LLMModelInfo,
   LLMPoolStatus,
@@ -86,6 +90,7 @@ import type {
   MemoryPreview,
   MissingSkill,
   ModelTokenStat,
+  NoiseStatus,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
@@ -112,6 +117,7 @@ import type {
   TaskCredential,
   TaskCredentialInput,
   TaskGoal,
+  TaskLessons,
   TaskLLMResolutions,
   TaskNode,
   TaskScopeRow,
@@ -127,8 +133,13 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficHARImportResult,
   TrafficHost,
+  TrafficReplayResult,
   TrafficResp,
+  TrafficRewriteRule,
+  TrafficRewriteRuleInput,
+  TrafficStreamPage,
   UsageStats,
   WorkspaceFile,
   WorkspaceListing,
@@ -288,6 +299,9 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   const p = new URLSearchParams();
   if (q.severity && q.severity !== "all") p.set("severity", q.severity);
   if (q.status && q.status !== "all") p.set("status", q.status);
+  // The backend must accept verification_status on the shared findings filter;
+  // until it does, the param is ignored and the filter has no effect.
+  if (q.verification_status && q.verification_status !== "all") p.set("verification_status", q.verification_status);
   if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
   if (q.task && q.task !== "all") p.set("task_id", q.task);
   if (q.query?.trim()) p.set("q", q.query.trim());
@@ -300,6 +314,7 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   const query = new URLSearchParams({ page: String(page), size: String(size) });
   if (filter.status) query.set("status", filter.status);
   if (filter.decision_source) query.set("decision_source", filter.decision_source);
+  if (filter.decided_by) query.set("decided_by", filter.decided_by);
   return query.toString();
 }
 
@@ -520,6 +535,20 @@ export const api = {
     }>(`/tasks/${id}/coverage`),
   // Asset coverage graph: all in-scope assets plus root domain/company nodes used for connections, including tested/in_scope.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  // Coverage ledger: one row per (target, technique, outcome) the task actually tried.
+  taskCoverageLedger: (id: string) =>
+    get<{ items: CoverageEntry[] | null }>(`/tasks/${id}/coverage-ledger`).then((r) => arr(r.items)),
+  // Auto-generated report artifact stored at task close; null when the task never produced one (404).
+  reportArtifact: async (id: string): Promise<string | null> => {
+    const r = await httpRaw(`/tasks/${id}/report/artifact`);
+    if (r.status === 404) return null;
+    if (!r.ok) throw new ApiError(`GET /tasks/${id}/report/artifact: ${r.status}`, r.status);
+    return r.text();
+  },
+  // Lessons visible to one task; PATCH moves one through candidate -> adopted/retired.
+  taskLessons: (id: string) => get<TaskLessons>(`/tasks/${id}/lessons`),
+  setLessonStatus: (id: number, status: LessonStatus) =>
+    patch<{ lesson: Lesson }>(`/lessons/${id}`, { status }).then((r) => r.lesson),
   // Global llm_usage aggregation (new token view for the dashboard): totals by profile plus buckets by day.
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- Target management (overview) ----
@@ -809,6 +838,10 @@ export const api = {
   // Vulnerability chain: the subgraph (nodes + relationships) from this vulnerability's node back to the task's initial node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
+  // One triage state for many findings; the backend caps one batch at 200 ids
+  // and reports how many rows actually changed.
+  bulkFindingStatus: (ids: string[], status: FindingStatus) =>
+    post<{ updated: number }>("/findings/bulk-status", { ids: ids.map(Number), status }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
   // Saves a vulnerability's name/category/severity level in one request (used for inline editing in the findings list); only the fields that are present are sent.
   updateFinding: (
@@ -954,6 +987,70 @@ export const api = {
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
 
+  // HAR 1.2 import: raw document text, scope-checked entry by entry against the
+  // task's policy. The task is required, so imported hosts are authorized.
+  trafficImportHAR: (taskId: number, raw: string) =>
+    http<TrafficHARImportResult>(`/traffic/har/import?task_id=${taskId}`, { method: "POST", body: raw }),
+  // HAR 1.2 export: explicit ids, or every exchange matching the page filters.
+  trafficExportHAR: async (
+    filters: {
+      host?: string;
+      method?: string;
+      q?: string;
+      body?: string;
+      path?: string;
+      status?: string;
+      respMin?: string;
+      respMax?: string;
+      sort?: string;
+      order?: string;
+    },
+    ids: string[],
+  ): Promise<Response> => {
+    const p = new URLSearchParams();
+    if (filters.host) p.set("host", filters.host);
+    if (filters.method && filters.method !== "all") p.set("method", filters.method);
+    if (filters.q) p.set("q", filters.q);
+    if (filters.body) p.set("body", filters.body);
+    if (filters.path) p.set("path", filters.path);
+    if (filters.status && filters.status !== "all") p.set("status", filters.status);
+    if (filters.respMin) p.set("resp_min", filters.respMin);
+    if (filters.respMax) p.set("resp_max", filters.respMax);
+    if (filters.sort) p.set("sort", filters.sort);
+    if (filters.order) p.set("order", filters.order);
+    if (ids.length > 0) p.set("ids", ids.join(","));
+    const r = await httpRaw(`/traffic/har/export?${p.toString()}`);
+    if (!r.ok) {
+      let message = `GET /traffic/har/export: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+      } catch {
+        // Keep the status-based fallback for an empty or non-JSON error body.
+      }
+      throw new ApiError(message, r.status);
+    }
+    return r;
+  },
+  // Replays one exchange through the recorder under the task's netpolicy
+  // session. A rejected destination comes back as a 403 scope refusal.
+  trafficReplay: (id: string, taskId: number) => post<TrafficReplayResult>(`/traffic/replay`, { id, task_id: taskId }),
+  // WebSocket transcript page; direction "" lists both sides.
+  trafficMessages: (id: string, direction = "", offset = 0, limit = 200) =>
+    get<TrafficStreamPage>(
+      `/traffic/messages?id=${encodeURIComponent(id)}&direction=${encodeURIComponent(direction)}&offset=${offset}&limit=${limit}`,
+    ),
+  trafficRewriteRules: () => get<{ rules: TrafficRewriteRule[] }>(`/traffic/rewrite-rules`),
+  trafficCreateRewriteRule: (rule: TrafficRewriteRuleInput) => post<TrafficRewriteRule>(`/traffic/rewrite-rules`, rule),
+  trafficUpdateRewriteRule: (id: number, rule: TrafficRewriteRuleInput) =>
+    patch<TrafficRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
+  trafficDeleteRewriteRule: (id: number) => del<{ deleted: number }>(`/traffic/rewrite-rules/${id}`),
+  trafficToggleRewriteRule: (id: number, enabled: boolean) =>
+    post<{ ok: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, { enabled }),
+
+  // ---- noise governor ----
+  noise: () => get<NoiseStatus>(`/noise`),
+
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
@@ -969,6 +1066,9 @@ export const api = {
   // Channels are multi-instance resources (multiple bots of the same type can be configured, each with its own filter rules), so they are grouped separately,
   // rather than being stuffed into the flat settings key-value store.
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
+  // Per-message render caps; omitted fields keep their stored value, 0 = no truncation.
+  notifyPutLimits: (limits: { summary_max_runes?: number; assets_max_shown?: number }) =>
+    put<{ summary_max_runes: number; assets_max_shown: number }>("/notify/limits", limits),
   notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
@@ -1052,6 +1152,7 @@ export const api = {
     streaming = true, // Test using the channel's real send/receive mode, so that "streaming works but non-streaming fails" does not slip through into the session.
     session_header_key = "", // Non-empty = the test request also carries this custom session header (the value is a one-time session id).
     auth_method: LLMAuthMethod = "api_key",
+    user_agent = "", // Non-empty = the test request carries this User-Agent, so the endpoint sees what the real run will send.
   ) =>
     // reply = actual model reply (truncated); a config backend that returns no characters at all is judged as failed directly
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -1066,6 +1167,7 @@ export const api = {
       profile_id,
       streaming,
       session_header_key,
+      user_agent,
     }),
   llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
   saveLLMProfile: (p: {
@@ -1088,6 +1190,7 @@ export const api = {
     max_tokens?: number; // Upper limit on output for a single reply; 0 = do not send, the server default applies
     max_tokens_field?: string; // "" = max_tokens (default) | "max_completion_tokens" (openai format only)
     session_header_key?: string; // Non-empty = send this HTTP header with every request, with the header value set to the current session id; "" = do not send
+    user_agent?: string; // HTTP User-Agent on model requests; "" = the shared client identity
     retry?: LLMRetryOverride; // This configuration's retry overrides; leave each field at 0 = follow the global retry policy
     refusal_fallback?: LLMRefusalFallbackStep[];
   }) => post<{ id: number }>("/llm/profiles", p),
@@ -1305,6 +1408,11 @@ export const api = {
   deleteInterceptRule: (id: number) => del<{ deleted: number }>(`/intercept/rules/${id}`),
   toggleInterceptRule: (id: number, enabled: boolean) =>
     post<{ ok: boolean; enabled: boolean }>(`/intercept/rules/${id}/toggle`, { enabled }),
+  interceptRulePacks: () => get<{ packs: InterceptRulePack[] }>("/intercept/rule-packs").then((r) => arr(r.packs)),
+  setInterceptRulePack: (name: string, enabled: boolean) =>
+    put<{ name: string; enabled: boolean; rules: number }>(`/intercept/rule-packs/${encodeURIComponent(name)}`, {
+      enabled,
+    }),
 
   // ---- asset intercept rules (global blocklist) ----
   assetInterceptRules: () => get<{ rules: AssetInterceptRule[] }>("/asset-intercept/rules").then((r) => arr(r.rules)),
@@ -1321,6 +1429,13 @@ export const api = {
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  // One decision for up to 100 pending requests; per-id failures are reported
+  // in results and do not stop the others.
+  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied") =>
+    post<{ decided: number; failed: number; results: { id: number; ok: boolean; error?: string }[] }>(
+      "/intercept/pending/batch-decide",
+      { ids, decision },
+    ),
   interceptExecution: (id: number, conversationId?: number) =>
     get<import("@/lib/types").InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,

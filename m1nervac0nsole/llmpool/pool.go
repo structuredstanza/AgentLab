@@ -299,8 +299,9 @@ func statusOf(err error) int {
 //
 // Never fails over on context cancellation — that's the user stopping a task or a
 // task-level timeout, and burning a backup key on it would both waste credit and
-// pollute the run's termination diagnosis. Never on 400 either: a malformed or
-// over-long request fails identically everywhere.
+// pollute the run's termination diagnosis. A 400 fails over only when it is a
+// provider content/safety refusal: a different model may accept the same
+// request. A malformed or over-long 400 fails identically everywhere.
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -312,11 +313,36 @@ func shouldFailover(ctx context.Context, err error) bool {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return false // bad or over-long request: identical everywhere
+		// A provider content/safety refusal is NOT "identical everywhere": a
+		// non-refusing fallback model may well accept the same request.
+		return isContentPolicyRefusal(err)
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
 		return true
 	case code >= 500:
 		return true
+	}
+	return false
+}
+
+// isContentPolicyRefusal reports whether a 400 is a provider content/safety
+// refusal (which a different model may not share) rather than a malformed
+// request. It matches the specific error codes providers return when they
+// decline a prompt, not loose words: OpenAI's safety_identifier parameter or
+// Gemini's safety_settings must not trigger failover.
+func isContentPolicyRefusal(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, code := range []string{
+		"cyber_policy",             // OpenAI offensive-security refusal
+		"content_policy_violation", // OpenAI moderation refusal
+		"invalid_prompt",           // OpenAI flagged-prompt refusal
+		"content_filter",           // Azure OpenAI content filter
+	} {
+		if strings.Contains(s, code) {
+			return true
+		}
 	}
 	return false
 }
@@ -330,6 +356,24 @@ func isHardFailure(err error) bool {
 		return true
 	}
 	return false
+}
+
+// RecordAttempt notes one provider call's outcome against the profile that
+// served it, using the same policy as the failover pool. The pool records its
+// own members' attempts; hosts that use a bare provider (failover off) call
+// this so the shared breaker still learns which profiles are broken.
+func RecordAttempt(reg *Registry, id int64, err error) (tripped bool) {
+	if reg == nil || id == 0 {
+		return false
+	}
+	if err == nil {
+		reg.Pass(id)
+		return false
+	}
+	if !shouldFailover(context.Background(), err) {
+		return false // malformed request / cancellation: neither a success nor a trip
+	}
+	return reg.Trip(id, trimErr(err), isHardFailure(err))
 }
 
 // trimErr shortens an error for logs/UI — provider bodies can be long.

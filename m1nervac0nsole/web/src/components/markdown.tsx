@@ -5,6 +5,24 @@ import * as React from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+// Same-origin image sources only: /api/... or /uploads/... after URL dot-segment
+// resolution. Absolute, protocol-relative, backslash and percent-encoded-slash
+// sources render as a link instead, so a message cannot make the browser issue a
+// cross-origin GET.
+const SAME_ORIGIN = "http://same-origin.invalid";
+function sameOriginImage(src?: string): string | null {
+  if (!src?.startsWith("/") || src.includes("\\")) return null;
+  try {
+    const url = new URL(src, SAME_ORIGIN);
+    // %2F/%5C are refused in the path so a proxy cannot decode a different path
+    // than the /api or /uploads prefix we checked; queries stay untouched.
+    if (url.origin !== SAME_ORIGIN || /%2f|%5c/i.test(url.pathname)) return null;
+    return /^\/(api|uploads)\//.test(url.pathname) ? src : null;
+  } catch {
+    return null;
+  }
+}
+
 // Tailwind-styled element overrides (no typography plugin in this project, so we
 // style each element). `node` is stripped — it's not a valid DOM attribute.
 const components: Components = {
@@ -19,6 +37,20 @@ const components: Components = {
   a: ({ node, ...p }) => (
     <a className="text-primary underline underline-offset-2" target="_blank" rel="noreferrer" {...p} />
   ),
+  img: ({ src, alt }) => {
+    const href = typeof src === "string" ? src : "";
+    const safe = sameOriginImage(href);
+    if (safe) {
+      // biome-ignore lint/performance/noImgElement: a message image is a runtime same-origin path; next/image cannot optimize it.
+      return <img src={safe} alt={alt ?? ""} />;
+    }
+    if (!href) return <span>{alt}</span>;
+    return (
+      <a className="text-primary underline underline-offset-2" href={href} target="_blank" rel="noreferrer">
+        {alt || href}
+      </a>
+    );
+  },
   hr: () => <hr className="my-2 border-border" />,
   blockquote: ({ node, ...p }) => (
     <blockquote className="my-1 border-border border-l-2 pl-2.5 text-muted-foreground" {...p} />

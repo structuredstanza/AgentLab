@@ -63,6 +63,10 @@ type LLMProfile struct {
 	// or sticky routing off a session-id header. "" = not sent. Maps to
 	// agent.Config.SessionHeaderKey.
 	SessionHeaderKey string `json:"session_header_key"`
+	// UserAgent is this profile's HTTP User-Agent on model requests. Trimmed,
+	// at most 256 bytes, no control characters. "" = the shared client identity
+	// (leave whatever the HTTP client sends). Maps to agent.Config.UserAgent.
+	UserAgent string `json:"user_agent,omitempty"`
 	// Cost ledger: EUR per 1M tokens (0 = unset; cost is computed only when a
 	// price is set). Set through the same profile API/SaveProfile path.
 	PriceInputPerM      float64 `json:"price_input_per_m,omitempty"`
@@ -97,12 +101,13 @@ type RefusalFallbackEntry struct {
 // profileCols is the read column list (hint variant, no api key) shared by the
 // list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
-const profileCols = `id,name,format,COALESCE(auth_method,'api_key'),COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(refusal_fallback,'[]'::jsonb),COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0)`
-const profileColsKey = `id,name,format,COALESCE(auth_method,'api_key'),COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(refusal_fallback,'[]'::jsonb),COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0)`
+const profileCols = `id,name,format,COALESCE(auth_method,'api_key'),COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(refusal_fallback,'[]'::jsonb),COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,'')`
+const profileColsKey = `id,name,format,COALESCE(auth_method,'api_key'),COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols + `,COALESCE(refusal_fallback,'[]'::jsonb),COALESCE(price_input_per_m,0),COALESCE(price_output_per_m,0),COALESCE(price_cache_read_per_m,0),COALESCE(price_cache_write_per_m,0),COALESCE(user_agent,'')`
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
-// 8th column (into) lands in APIKeyHint or APIKey depending on which list the caller used.
-func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
+// 8th column (into) lands in APIKeyHint or APIKey depending on which list the caller used;
+// withKey decrypts it. proxy is a secret column in both lists.
+func (d *DB) scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile, withKey bool) error {
 	var rawFallback []byte
 	err := sc.Scan(&p.ID, &p.Name, &p.Format, &p.AuthMethod, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
@@ -111,9 +116,18 @@ func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
 		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS,
 		&rawFallback,
-		&p.PriceInputPerM, &p.PriceOutputPerM, &p.PriceCacheReadPerM, &p.PriceCacheWritePerM)
+		&p.PriceInputPerM, &p.PriceOutputPerM, &p.PriceCacheReadPerM, &p.PriceCacheWritePerM,
+		&p.UserAgent)
 	if err != nil {
 		return err
+	}
+	if err := d.openString(colLLMProxy, &p.Proxy); err != nil {
+		return err
+	}
+	if withKey {
+		if err := d.openString(colLLMKey, into); err != nil {
+			return err
+		}
 	}
 	p.RefusalFallback = []RefusalFallbackEntry{}
 	if len(rawFallback) > 0 {
@@ -134,7 +148,7 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 	var out []*LLMProfile
 	for rows.Next() {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKeyHint, &p); err != nil {
+		if err := d.scanProfile(rows, &p.APIKeyHint, &p, false); err != nil {
 			return nil, err
 		}
 		out = append(out, &p)
@@ -145,7 +159,7 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 // ActiveProfile returns the default (active) profile with its api key, or nil.
 func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p)
+	err := d.scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE is_default LIMIT 1`), &p.APIKey, &p, true)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -156,7 +170,7 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 // Used to run a task on a specific (non-default) LLM profile.
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	var p LLMProfile
-	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
+	err := d.scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p, true)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -182,7 +196,7 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 	var out []*LLMProfile
 	for rows.Next() {
 		var p LLMProfile
-		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
+		if err := d.scanProfile(rows, &p.APIKey, &p, true); err != nil {
 			return nil, err
 		}
 		out = append(out, &p)
@@ -212,7 +226,7 @@ func (d *DB) SaveProfileWithCleanup(ctx context.Context, p *LLMProfile, cleanup 
 			return 0, err
 		}
 	}
-	id, err := saveProfile(tx, p)
+	id, err := d.saveProfile(tx, p)
 	if err != nil {
 		return 0, err
 	}
@@ -224,7 +238,7 @@ func (d *DB) SaveProfileWithCleanup(ctx context.Context, p *LLMProfile, cleanup 
 	return id, tx.Commit()
 }
 
-func saveProfile(tx *sql.Tx, p *LLMProfile) (int64, error) {
+func (d *DB) saveProfile(tx *sql.Tx, p *LLMProfile) (int64, error) {
 	// Pasted keys can carry surrounding whitespace; every reader that goes
 	// through ConfigFrom trims, so store the trimmed form or the raw value
 	// leaks into paths that assign it directly (the llm/test fallback).
@@ -241,6 +255,15 @@ func saveProfile(tx *sql.Tx, p *LLMProfile) (int64, error) {
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
+	// Encrypt both credential columns at rest; the hint stays in clear.
+	key, err := d.seal(colLLMKey, p.APIKey)
+	if err != nil {
+		return 0, fmt.Errorf("seal profile api key: %w", err)
+	}
+	proxy, err := d.seal(colLLMProxy, p.Proxy)
+	if err != nil {
+		return 0, fmt.Errorf("seal profile proxy: %w", err)
+	}
 	r := p.Retry.Clamped()
 	fallbackBytes, _ := json.Marshal(p.RefusalFallback)
 	if len(fallbackBytes) == 0 || string(fallbackBytes) == "null" {
@@ -250,36 +273,39 @@ func saveProfile(tx *sql.Tx, p *LLMProfile) (int64, error) {
 		var id int64
 		err := tx.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,auth_method,refusal_fallback)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26) RETURNING id`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+			p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, authMethod, string(fallbackBytes)).Scan(&id)
 		if err == nil {
-			_, err = saveProfilePrices(tx, id, p)
+			_, err = saveProfileExtras(tx, id, p)
 		}
 		return id, err
 	}
 	if p.APIKey == "" && authMethod == "api_key" {
 		_, err := tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22,auth_method=$23,refusal_fallback=$24 WHERE id=$25`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+			p.Name, p.Format, p.BaseURL, proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, authMethod, string(fallbackBytes), p.ID)
 		if err == nil {
-			_, err = saveProfilePrices(tx, p.ID, p)
+			_, err = saveProfileExtras(tx, p.ID, p)
 		}
 		return p.ID, err
 	}
-	_, err := tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=NULLIF($6,''),api_key_hint=NULLIF($7,''),rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,auth_method=$25,refusal_fallback=$26 WHERE id=$27`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
+	_, err = tx.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=NULLIF($6,''),api_key_hint=NULLIF($7,''),rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24,auth_method=$25,refusal_fallback=$26 WHERE id=$27`,
+		p.Name, p.Format, p.BaseURL, proxy, p.Model, key, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, authMethod, string(fallbackBytes), p.ID)
 	if err == nil {
-		_, err = saveProfilePrices(tx, p.ID, p)
+		_, err = saveProfileExtras(tx, p.ID, p)
 	}
 	return p.ID, err
 }
 
-// saveProfilePrices writes the cost-ledger columns (kept out of the three main
-// statements so the pricing surface stays one small, auditable write).
-func saveProfilePrices(tx *sql.Tx, id int64, p *LLMProfile) (sql.Result, error) {
-	return tx.Exec(`UPDATE llm_profiles SET price_input_per_m=($1),price_output_per_m=($2),price_cache_read_per_m=($3),price_cache_write_per_m=($4) WHERE id=$5`,
-		p.PriceInputPerM, p.PriceOutputPerM, p.PriceCacheReadPerM, p.PriceCacheWritePerM, id)
+// saveProfileExtras writes the columns kept out of the three main statements
+// (cost ledger and the request identity), staying one small, auditable write.
+func saveProfileExtras(tx *sql.Tx, id int64, p *LLMProfile) (sql.Result, error) {
+	if _, err := tx.Exec(`UPDATE llm_profiles SET price_input_per_m=($1),price_output_per_m=($2),price_cache_read_per_m=($3),price_cache_write_per_m=($4) WHERE id=$5`,
+		p.PriceInputPerM, p.PriceOutputPerM, p.PriceCacheReadPerM, p.PriceCacheWritePerM, id); err != nil {
+		return nil, err
+	}
+	return tx.Exec(`UPDATE llm_profiles SET user_agent=$1 WHERE id=$2`, strings.TrimSpace(p.UserAgent), id)
 }
 
 var (
@@ -942,6 +968,10 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 			return nil, err
 		}
 		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		if m.Env, err = d.openRaw(colMCPEnv, m.Env); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		out = append(out, &m)
 	}
 	if err := rows.Err(); err != nil {
@@ -1058,13 +1088,17 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	if env == "" {
 		env = "{}"
 	}
+	env, err := d.seal(colMCPEnv, env)
+	if err != nil {
+		return 0, fmt.Errorf("seal mcp env: %w", err)
+	}
 	if m.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure,timeout_seconds) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8,$9) RETURNING id`,
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.TimeoutSeconds).Scan(&id)
 		return id, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,timeout_seconds=$9 WHERE id=$10`,
+	_, err = d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8,timeout_seconds=$9 WHERE id=$10`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.TimeoutSeconds, m.ID)
 	return m.ID, err
 }

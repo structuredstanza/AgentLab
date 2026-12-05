@@ -44,6 +44,7 @@ import { PlanTab } from "./_tabs/plan-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { TaskBlockedNotice } from "./task-blocked-notice";
 
 const TAB_VALUES = [
   "sessions",
@@ -411,11 +412,7 @@ function TaskDetailInner() {
         </div>
         <p className="truncate text-muted-foreground text-xs">{task.goal}</p>
         <MemoryReviewNotice task={task} count={reviewCount} />
-        {needsOperator && task.blocked_reason ? (
-          <p className="truncate text-warning text-xs" title={task.blocked_reason}>
-            {t("blocked.reason", { reason: task.blocked_reason })}
-          </p>
-        ) : null}
+        <TaskBlockedNotice task={task} />
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">

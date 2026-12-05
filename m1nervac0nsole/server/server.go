@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/agent"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
@@ -105,6 +106,9 @@ type Server struct {
 
 	skillDir string // root directory for skill subdirectories
 	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	// scrubSecrets is set only by the binary (WithSecretScrub): tests build several
+	// servers in one process and still need the DSN on later calls.
+	scrubSecrets bool
 
 	// authMu guards the first-run setup token, the cached password hash (tokens
 	// are signed with a key derived from it — see auth.go signingKey) and the
@@ -207,8 +211,8 @@ type Server struct {
 
 	remediationWG sync.WaitGroup
 
-	side        *sideQuestionState
-	asks        askState
+	side *sideQuestionState
+	asks askState
 
 	// manifestLive is the effective tool-manifest catalog (built-ins plus stored
 	// templates), reloaded after each write; see manifest_tools.go.
@@ -239,7 +243,7 @@ type triggeredRun struct {
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string, opts ...NewOption) *Server {
 	key, err := loadOrCreateJWTKey(keyDir, dataDir)
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
@@ -252,7 +256,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		boundPools:     map[int64]boundPoolEntry{},
 		profChatPools:  map[int64]uint64{},
 		llmHealth:      newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), nativeProxy: newNativeProxy()}
+		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1), nativeProxy: newNativeProxy()}
+	for _, opt := range opts {
+		opt(s)
+	}
 	agent.ScopePending = func(taskID int64, pattern string, ruleID int64) {
 		t, ok := m.Task(strconv.FormatInt(taskID, 10))
 		if !ok {
@@ -266,6 +273,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// First-run protection: cache the password hash and, while none is set, issue
 	// the console setup token (or apply M1NERVAC0NSOLE_ADMIN_PASSWORD) before any request.
 	s.bootstrapAuth()
+	// The startup-only credentials have been read by now (DSN in NewManager, the
+	// admin/setup token above). Drop them before restoreTaskRuntimes and MCP
+	// discovery can spawn a child that would inherit them.
+	if s.scrubSecrets {
+		ScrubSecretEnv()
+	}
 	s.initSideQuestions()
 	// Circuit-breaker threshold/cooldown are hot parameters on the failure path; at startup, the global retry policy is pushed to the Registry once;
 	// afterwards, it is pushed again each time the policy is saved (saveLLMRetryPolicy).
@@ -340,6 +353,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		agent.OperatorExitConfigured = func() bool { return m.GlobalProxy() != "" }
 		domainReg := buildDomainReg(m.Assets())
 		wireTools(m.pg, domainReg) // Built-in tool table: filter by agent, override descriptions/schema, and inject default values
+		s.wireAgentAutomation()    // Per-call settings for dedup, scope auto-approval and the recon chain
 		seedPrompts(m.pg)          // Seed the built-in agent default prompt bodies into agent_prompts (only when empty)
 		// P2 cross-task orchestration tools, seeded into the tools table (bindable per agent).
 		s.seedOrchestrationTools()
@@ -380,10 +394,21 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		}()
 	}
 	go s.reconcileConcurrency()
+	if m.pg != nil {
+		go s.runUnblockProbeLoop(s.ctx) // inert unless auto_resume_probe is on
+	}
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that do not match any interception rule are handed to the model for a decision
 	return s
 }
+
+// NewOption configures New. Only the binary opts into scrubbing startup secrets:
+// tests build several servers in one process and still need the DSN on later calls.
+type NewOption func(*Server)
+
+// WithSecretScrub drops the startup-only credentials from the process environment
+// once New has read them, so spawned tool and MCP processes no longer inherit them.
+func WithSecretScrub() NewOption { return func(s *Server) { s.scrubSecrets = true } }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
 // including the side-question checkpoint publisher installed during startup.
@@ -533,6 +558,7 @@ func (s *Server) configForProfile(p *db.LLMProfile) agent.Config {
 	cfg.Stream = p.Streaming && p.AuthMethod == "api_key" && cfg.Format != agent.FormatAntigravity
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.UserAgent = p.UserAgent
 	s.applyProfileRetry(&cfg, p)
 	return cfg
 }
@@ -762,6 +788,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tokens/audit", s.listMCPAudit)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/ready", s.ready)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/system/runtime-stats", s.runtimeStats)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
@@ -784,6 +811,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/outcome", s.taskOutcome)
 	mux.HandleFunc("GET /api/tasks/{id}/lessons", s.taskLessons)
 	mux.HandleFunc("POST /api/tasks/{id}/lessons/extract", s.extractTaskLessons)
+	mux.HandleFunc("PATCH /api/lessons/{id}", s.patchLesson)
+	mux.HandleFunc("POST /api/findings/bulk-status", s.bulkFindingStatus)
+	mux.HandleFunc("GET /api/tasks/{id}/coverage-ledger", s.getCoverageLedger)
+	mux.HandleFunc("GET /api/tasks/{id}/report/artifact", s.getTaskReportArtifact)
+	mux.HandleFunc("PUT /api/notify/limits", s.notifyPutLimits)
+	mux.HandleFunc("GET /api/noise", s.getNoise)
+	mux.HandleFunc("PUT /api/noise", s.putNoise)
+	mux.HandleFunc("POST /api/tasks/{id}/reflections/derive", s.deriveTaskReflections)
 	// Knowledge base + reflection pool (owner side; promotion is the only way
 	// a task-scoped entry leaves its task)
 	mux.HandleFunc("GET /api/knowledge", s.listKnowledge)
@@ -939,6 +974,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
 	mux.HandleFunc("POST /api/traffic/ingest", s.ingestTraffic)
+	mux.HandleFunc("POST /api/traffic/har/import", s.importTrafficHAR)
+	mux.HandleFunc("GET /api/traffic/har/export", s.exportTrafficHAR)
+	mux.HandleFunc("POST /api/traffic/replay", s.replayTraffic)
+	mux.HandleFunc("GET /api/traffic/messages", s.getTrafficMessages)
+	mux.HandleFunc("GET /api/traffic/rewrite-rules", s.listTrafficRewriteRules)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules", s.createTrafficRewriteRule)
+	mux.HandleFunc("PATCH /api/traffic/rewrite-rules/{id}", s.updateTrafficRewriteRule)
+	mux.HandleFunc("POST /api/traffic/rewrite-rules/{id}/toggle", s.toggleTrafficRewriteRule)
+	mux.HandleFunc("DELETE /api/traffic/rewrite-rules/{id}", s.deleteTrafficRewriteRule)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // Aggregate call counts by tool
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -1084,6 +1128,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/pending", s.interceptListPending)
 	mux.HandleFunc("GET /api/intercept/pending/{id}", s.interceptGetOne)
 	mux.HandleFunc("POST /api/intercept/pending/{id}/decide", s.interceptDecide)
+	mux.HandleFunc("POST /api/intercept/pending/batch-decide", s.handleInterceptBatchDecide)
+	mux.HandleFunc("GET /api/intercept/rule-packs", s.interceptListRulePacks)
+	mux.HandleFunc("PUT /api/intercept/rule-packs/{name}", s.interceptSetRulePack)
 	mux.HandleFunc("GET /api/intercept/history", s.interceptHistory)
 	mux.HandleFunc("GET /api/intercept/history/{id}", s.interceptDetail)
 	mux.HandleFunc("GET /api/intercept/history/{id}/execution", s.interceptExecution)
@@ -1104,13 +1151,35 @@ func (s *Server) Handler() http.Handler {
 	// is mounted outside requireAuth rather than exempted inside it.
 	root.Handle("/mcp", cors(http.HandlerFunc(s.mcpRPC)))
 	root.Handle("/", s.webuiHandler())
-	return root
+	return securityHeaders(root)
 }
 
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "m1nervac0nsole", "version": BuildVersion})
+	body := map[string]any{"ok": true, "service": "m1nervac0nsole"}
+	// The route is auth-exempt for liveness probes; only an authenticated caller
+	// learns which build is running.
+	if s.verifyToken(extractToken(r, false)) {
+		body["version"] = BuildVersion
+	}
+	writeJSON(w, 200, body)
+}
+
+// ready reports PostgreSQL reachability for orchestrators. It is auth-exempt
+// like health and deliberately says nothing beyond ready/not ready.
+func (s *Server) ready(w http.ResponseWriter, r *http.Request) {
+	ready := false
+	if s.m != nil && s.m.pg != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		ready = s.m.pg.PingContext(ctx) == nil
+		cancel()
+	}
+	status := http.StatusServiceUnavailable
+	if ready {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, map[string]bool{"ready": ready})
 }
 
 type runtimeTrafficStats struct {
@@ -1685,6 +1754,7 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ProfileID        *int64 `json:"profile_id"`         // When testing a saved profile, pass this in: if api_key is empty, use the key it was saved with.
 		Streaming        *bool  `json:"streaming"`          // Omitted = streaming, the same default as when the profile is saved.
 		SessionHeaderKey string `json:"session_header_key"` // Non-empty = also send that custom session header during the test; the value is a one-time random session id.
+		UserAgent        string `json:"user_agent"`         // Per-profile HTTP User-Agent for the test request; empty falls back to the saved profile's value.
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1704,6 +1774,14 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	// see TestConnection). Endpoints such as opencode zen that require x-opencode-session return 400 if it is missing,
 	// so it must also be sent on the test path, otherwise "chat works, test returns 400".
 	cfg.SessionHeaderKey = req.SessionHeaderKey
+	// The test request carries the profile's User-Agent too, so the endpoint the
+	// real run will see is the endpoint the test exercises.
+	ua, uaErr := normalizeProfileUserAgent(req.UserAgent)
+	if uaErr != nil {
+		writeErr(w, 400, uaErr.Error())
+		return
+	}
+	cfg.UserAgent = ua
 	// API key resolution priority: form input > key stored in the specified profile > key from global config.
 	// The key of a saved profile is not sent back to the browser, so when testing a saved configuration the form is empty and the key must be fetched from the DB.
 	// Same applies to the session header name: when the form omits it, fall back to the value from the saved profile.
@@ -1717,6 +1795,9 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			}
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
+			}
+			if cfg.UserAgent == "" {
+				cfg.UserAgent = p.UserAgent
 			}
 		}
 	}
@@ -2003,11 +2084,33 @@ var (
 	reDomain = regexp.MustCompile(`\b((?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})(?::(\d{1,5}))?`)
 )
 
+// trimURLTail drops sentence punctuation that free text puts after a URL
+// ("Assess http://host:3000."). A closing bracket is dropped only when it has no
+// opener in the URL, so "http://[::1]" keeps its "]".
+func trimURLTail(s string) string {
+	for s != "" {
+		r, size := utf8.DecodeLastRuneInString(s)
+		switch r {
+		case '.', ',', ';', ':', '!', '?', '。', '，', '、', '；', '：', '！', '？', '”', '’':
+		case ')', ']', '}', '>':
+			open := string("([{<"[strings.IndexRune(")]}>", r)])
+			if strings.Count(s, open) >= strings.Count(s, string(r)) {
+				return s
+			}
+		default:
+			return s
+		}
+		s = s[:len(s)-size]
+	}
+	return s
+}
+
 // parseTarget extracts a target (scheme, host, port) from free text, supporting
 // full URLs, IP[:port] and domain[:port]. ok=false when nothing parseable.
 func parseTarget(text string) (scheme, host string, port int, ok bool) {
 	text = strings.TrimSpace(text)
 	if m := reURL.FindString(text); m != "" {
+		m = trimURLTail(m)
 		if u, err := url.Parse(m); err == nil && u.Hostname() != "" {
 			scheme = strings.ToLower(u.Scheme)
 			host = strings.ToLower(u.Hostname())
@@ -2404,7 +2507,11 @@ func (s *Server) findings(w http.ResponseWriter, r *http.Request) {
 		}
 		page := findingPaginationParam(q.Get("page"), 1, 0)
 		limit := findingPaginationParam(q.Get("limit"), 20, 200)
-		fs, total, err := s.m.pg.ListFindingsPage(findingFilterFromQuery(q), page, limit)
+		filter, ok := s.findingFilterOrWrite(w, q)
+		if !ok {
+			return
+		}
+		fs, total, err := s.m.pg.ListFindingsPage(filter, page, limit)
 		if err != nil {
 			writeErr(w, 500, err.Error())
 			return
@@ -2615,7 +2722,10 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 	case "all":
 		// An empty filter means no conditions are applied.
 	case "filtered", "":
-		filter = findingFilterFromQuery(q)
+		var ok bool
+		if filter, ok = s.findingFilterOrWrite(w, q); !ok {
+			return
+		}
 	default:
 		writeErr(w, 400, "bad scope: "+scope)
 		return
@@ -3618,13 +3728,24 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	count, _ := tr.Count() // global total, for the stat card
 	writeJSON(w, 200, map[string]any{
 		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
+		"proxy":     maskedProxyURL(s.m.ProxyAddr()),
 		"count":     count,   // total recorded (unfiltered)
 		"total":     matched, // rows matching the current filter (for pagination)
 		"page":      page,
 		"size":      size,
 		"exchanges": trafficDTOs(ex),
 	})
+}
+
+// maskedProxyURL hides the proxy password: the traffic page shows the exit
+// address, and the API response is no place for a stored credential.
+func maskedProxyURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil {
+		return raw
+	}
+	u.User = url.UserPassword(u.User.Username(), "REDACTED")
+	return u.String()
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's
@@ -3739,7 +3860,8 @@ func (s *Server) getTrafficExchange(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"req": req, "resp": resp})
+	ts, _ := tr.ExchangeTS(id)
+	writeJSON(w, 200, map[string]any{"id": id, "ts": ts, "req": req, "resp": resp})
 }
 
 // getTrafficBlob streams one oversized body by its sha256. Bodies past the inline
@@ -3785,7 +3907,7 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // When closed, also echo a reasonable default value back to the UI
 	}
-	return map[string]any{
+	out := map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":               s.m.LLMRecordEnabled(),
@@ -3793,12 +3915,12 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":       backend,
 		"brave_key_set":            strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // Independent exit proxy (http/https/socks5); empty = direct connection
-		"global_proxy":             s.m.GlobalProxy(),           // Global exit proxy (http/https/socks5); all target traffic goes through it; empty = direct connection
-		"python_interpreter":       strings.TrimSpace(pyStored), // User/auto-set value (empty = use runtime detection)
-		"workers":                  s.m.Workers(),               // Number of concurrent worker agents (default 3); applies to tasks started afterward
-		"task_concurrency_enabled": concOn,                      // Task concurrency limit toggle (default off)
-		"task_concurrency_limit":   concLimit,                   // Maximum number of tasks running at the same time (default 5 when enabled)
+		"web_search_proxy":         proxy,                             // Independent exit proxy (http/https/socks5); empty = direct connection
+		"global_proxy":             maskedProxyURL(s.m.GlobalProxy()), // Global exit proxy with userinfo masked; empty = direct connection
+		"python_interpreter":       strings.TrimSpace(pyStored),       // User/auto-set value (empty = use runtime detection)
+		"workers":                  s.m.Workers(),                     // Number of concurrent worker agents (default 3); applies to tasks started afterward
+		"task_concurrency_enabled": concOn,                            // Task concurrency limit toggle (default off)
+		"task_concurrency_limit":   concLimit,                         // Maximum number of tasks running at the same time (default 5 when enabled)
 		// LLM rotation (failover). Off by default; when enabled, agents using the globally active configuration, when that configuration is unavailable,
 		// automatically switch to the next configuration. bind_fallback only matters when rotation is enabled (off by default).
 		"llm_pool_enabled":             s.m.LLMPoolEnabled(),
@@ -3816,6 +3938,10 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
 	}
+	for k, v := range automationSettingsPayload(s.m.pg) {
+		out[k] = v
+	}
+	return out
 }
 
 // notifyPublicBaseURL reads the external address used for push callback links.
@@ -3889,9 +4015,27 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
 	}
-	if err := decode(r, &req); err != nil {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxJSONBodyBytes))
+	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	_ = json.Unmarshal(body, &raw) // same document; the struct decode above already validated it
+	if bad, err := applyAutomationSettings(s.m.pg, raw); err != nil {
+		code := 500
+		if bad {
+			code = 400
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	if _, ok := raw[settingNoiseProfile]; ok {
+		s.m.ApplyNoiseProfile() // the gateway paces from the stored profile; apply it now, not at restart
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -4022,12 +4166,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		changed = true
 	}
 	if req.GlobalProxy != nil {
-		// Validation failure (bad scheme/host) is a client error, not a 500.
-		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
-			writeErr(w, 400, err.Error())
-			return
+		incoming := strings.TrimSpace(*req.GlobalProxy)
+		stored := s.m.GlobalProxy()
+		// The GET masks the password; a form that echoes the masked value back
+		// means "unchanged", not "store REDACTED as the password".
+		if stored == "" || incoming != maskedProxyURL(stored) {
+			// Validation failure (bad scheme/host) is a client error, not a 500.
+			if err := s.m.SetGlobalProxy(incoming); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			changed = true // capture-off egress is baked into agents at build time → rebuild
 		}
-		changed = true // capture-off egress is baked into agents at build time → rebuild
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
 		// Fill unspecified fields from current state so a partial PUT doesn't reset them.
@@ -4360,21 +4510,18 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // Pure vulnerability (the fact is an independent KindFact and does not go into the report)
-	tid, _ := strconv.ParseInt(t.ID, 10, 64)
-	s.resolveReportEvidence(tid, findings)
-	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
-		}
+	tid, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		writeErr(w, 400, "invalid task id")
+		return
 	}
-	md := report.Markdown(report.Input{
-		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
-		Uncovered: uncoveredAssets(s.m.Assets(), t),
-	})
+	input, err := buildTaskReportInput(r.Context(), s.m.pg, s.m.assets, tid, t.Description, t.Goal, t, s.evidenceStore().ReadFindingEvidence)
+	if err != nil {
+		log.Printf("[report] task %d build failed: %v", tid, err)
+		writeErr(w, 500, "report build failed")
+		return
+	}
+	md := report.TaskMarkdown(input)
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(md))

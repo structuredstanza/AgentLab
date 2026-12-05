@@ -41,6 +41,8 @@ import { getDateLocale } from "@/i18n/datetime";
 import type { ActiveFindingRetest, Finding, FindingStatus, Severity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
+import { VerificationBadge } from "./finding-verification";
+
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 
 export const FINDING_STATUSES: FindingStatus[] = [
@@ -217,7 +219,10 @@ export function FindingsTable({
                       <span className="truncate font-medium">{f.name || f.vulnclass || t("table.unclassified")}</span>
                     )}
                     <span className="truncate text-muted-foreground text-xs">{f.summary}</span>
-                    <Badge variant="outline">{t("table.trafficEvidence", { count: f.traffic_count ?? 0 })}</Badge>
+                    <span className="flex flex-wrap items-center gap-1">
+                      <Badge variant="outline">{t("table.trafficEvidence", { count: f.traffic_count ?? 0 })}</Badge>
+                      <VerificationBadge status={f.verification_status ?? "unverified"} note={f.verification_note} />
+                    </span>
                   </div>
                 </TableCell>
                 <TableCell>

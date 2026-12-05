@@ -10,6 +10,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -86,6 +87,9 @@ type Config struct {
 	// Empty = do not send. The value is attached to the request context by transcript.WithSessionID, and is read by the RoundTripper
 	// to fill in the header, so the same shared provider can send different header values for different sessions.
 	SessionHeaderKey string
+	// UserAgent, when non-empty, is sent as the HTTP User-Agent on every model
+	// request from this configuration. Empty = the HTTP client's shared identity.
+	UserAgent string
 	// Retry is the resolved retry parameters for this configuration (profile override → global policy → built-in defaults, resolved
 	// on the server side). For the meaning of the three layers, see RetryConfig; zero value = fully fall back to the built-in defaults.
 	Retry RetryConfig
@@ -158,7 +162,7 @@ func compactionConfig(windowTokens int) *compaction.Config {
 //	M1NERVAC0NSOLE_LLM_PROXY    = proxy URL        (optional; http/https/socks5)
 //	ANTHROPIC_API_KEY / OPENAI_API_KEY         = credentials
 func FromEnv() (Config, bool) {
-	prov := os.Getenv("M1NERVAC0NSOLE_LLM_PROVIDER")
+	prov := strings.ToLower(strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_LLM_PROVIDER")))
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
 	if prov == "" {
@@ -174,13 +178,13 @@ func FromEnv() (Config, bool) {
 		}
 	}
 
-	baseURL := os.Getenv("M1NERVAC0NSOLE_LLM_BASE_URL")
-	if strings.TrimSpace(baseURL) == "" && prov == "ollama" {
-		baseURL = os.Getenv("OLLAMA_HOST")
+	baseURL := strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_LLM_BASE_URL"))
+	if baseURL == "" && prov == "ollama" {
+		baseURL = strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
 	}
 	c := Config{
 		BaseURL: baseURL,
-		Model:   os.Getenv("M1NERVAC0NSOLE_LLM_MODEL"),
+		Model:   strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_LLM_MODEL")),
 		Proxy:   strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_LLM_PROXY")),
 		Stream:  !isFalsy(os.Getenv("M1NERVAC0NSOLE_LLM_STREAM")),
 	}
@@ -337,7 +341,7 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.Format == FormatAntigravity {
 		return nil, fmt.Errorf("LLM authentication method does not match provider format")
 	}
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.Format)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, c.UserAgent, c.Format)
 	if err != nil {
 		return nil, err
 	}
@@ -451,6 +455,9 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	// userAgent, when non-empty, replaces the outgoing request's User-Agent.
+	// Empty leaves the client's shared identity untouched.
+	userAgent string
 	// format selects the reasoning rewrite for outgoing bodies; see exposeReasoning.
 	format llm.Format
 }
@@ -464,6 +471,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
+	}
+	if t.userAgent != "" {
+		req.Header.Set("User-Agent", t.userAgent)
 	}
 
 	// Rewrite before capture, so the raw snapshot below is the body actually sent.
@@ -549,7 +559,26 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey string, format llm.Format) (*http.Client, error) {
+// sameOriginRedirect is the model client's redirect policy. Model requests
+// carry credentials (API key header, Anthropic's custom credential header,
+// provider keys in bodies), so a 30x that leaves the configured origin must be
+// returned to the caller instead of being followed and replaying them at
+// another host. Same-origin redirects still work.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	origin := via[0].URL
+	if !strings.EqualFold(req.URL.Scheme, origin.Scheme) || !strings.EqualFold(req.URL.Host, origin.Host) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+func quotaAwareHTTPClient(proxy, sessionHeaderKey, userAgent string, format llm.Format) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
@@ -568,7 +597,10 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string, format llm.Format) (*h
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), format: format}}, nil
+	return &http.Client{
+		Transport:     quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: strings.TrimSpace(userAgent), format: format},
+		CheckRedirect: sameOriginRedirect,
+	}, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a

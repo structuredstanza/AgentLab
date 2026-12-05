@@ -335,3 +335,78 @@ func TestDetectRecoveryPivotAndDenialExclusion(t *testing.T) {
 		t.Fatal("expected no pivot without yield")
 	}
 }
+
+// TestDeriveTaskAllReflectionsCoversFinishedIntents is the task-wide repair the
+// derive endpoint runs: paused, killed (stopped) and terminal intents all get
+// their reflections, a still-running intent is left alone, and a second call
+// creates nothing.
+func TestDeriveTaskAllReflectionsCoversFinishedIntents(t *testing.T) {
+	d := memoryTestDB(t)
+	ctx := context.Background()
+	tk := memoryTask(t, d)
+	es := d.Exploration(tk.ExplorationID)
+
+	mk := func(summary string, uses, results []Activity, state string) int64 {
+		t.Helper()
+		id, err := es.AddIntent(map[string]any{"summary": summary}, 1, nil, "planner")
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedIntentActivity(t, es, id, uses, results)
+		if err := es.SetIntentState(id, state); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	var errUses, errResults []Activity
+	for i := range 6 {
+		errUses = append(errUses, Activity{Tool: "Bash", ToolUseID: "u" + strconv.Itoa(i), Summary: "Bash step " + strconv.Itoa(i)})
+		errResults = append(errResults, Activity{Tool: "Bash", ToolUseID: "u" + strconv.Itoa(i), IsError: i < 4, Summary: "failed step " + strconv.Itoa(i)})
+	}
+	var idleUses, idleResults []Activity
+	for i := range 8 {
+		idleUses = append(idleUses, Activity{Tool: "Read", Summary: "Read file " + strconv.Itoa(i)})
+		idleResults = append(idleResults, Activity{Tool: "Read", Summary: "content " + strconv.Itoa(i)})
+	}
+	paused := mk("paused direction", errUses, errResults, "paused")
+	stopped := mk("killed direction", idleUses, idleResults, "stopped")
+	done := mk("done direction", idleUses, idleResults, "done")
+	mk("running direction", idleUses, idleResults, "running")
+
+	intents, taskReflections, err := d.DeriveTaskAllReflections(ctx, tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intents != 3 || taskReflections != 0 {
+		t.Fatalf("created intents=%d task=%d, want 3 and 0", intents, taskReflections)
+	}
+	rows, err := d.ListReflections(ctx, tk.ID, nil, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{paused, stopped, done} {
+		found := false
+		for _, r := range rows {
+			if strings.HasPrefix(r.DedupeKey, "intent:"+strconv.FormatInt(id, 10)+":") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("intent %d (%q) got no reflection: %+v", id, map[int64]string{paused: "paused", stopped: "stopped", done: "done"}[id], rows)
+		}
+	}
+	intents, taskReflections, err = d.DeriveTaskAllReflections(ctx, tk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intents != 0 || taskReflections != 0 {
+		t.Fatalf("second derive created intents=%d task=%d, want 0 and 0", intents, taskReflections)
+	}
+	again, err := d.ListReflections(ctx, tk.ID, nil, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again) != len(rows) {
+		t.Fatalf("second derive added rows: %d -> %d", len(rows), len(again))
+	}
+}

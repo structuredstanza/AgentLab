@@ -12,6 +12,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
 	"github.com/structuredstanza/norma/agentcore"
+	"github.com/structuredstanza/norma/harness"
 	"github.com/structuredstanza/norma/llm"
 	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
@@ -173,12 +174,11 @@ func (p *Planner) SetSteerWork(fn func(intentID int64, msg string) error) { p.st
 
 // renderPlannerTodos formats the persistent planning todo for injection into the
 // wake-up prompt (empty when there are no todos yet — first wake-up).
-func renderPlannerTodos(items []actool.Todo) string {
+func renderPlannerTodos(items []actool.Todo, env dataEnvelope) string {
 	if len(items) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n[Your planning to-do list (carried across wake-ups, written by you last round)]:\n")
 	for _, it := range items {
 		mark := map[actool.TodoStatus]string{actool.TodoPending: "☐", actool.TodoInProgress: "▶", actool.TodoCompleted: "✔"}[it.Status]
 		if mark == "" {
@@ -186,8 +186,9 @@ func renderPlannerTodos(items []actool.Todo) string {
 		}
 		b.WriteString(fmt.Sprintf("  %s %s\n", mark, it.Content))
 	}
-	b.WriteString("Proceed on that basis: dispatch an intent only for a next step whose [prerequisites are complete / required facts already exist]; update the list with TodoWrite (mark steps already satisfied by a fact as completed). Do not dispatch again a step already pending or in_progress in the list.")
-	return b.String()
+	return "\n\n[Your planning to-do list (carried across wake-ups, written by you last round)]:\n" +
+		env.wrap("planner_todos", strings.TrimRight(b.String(), "\n")) +
+		"\nProceed on that basis: dispatch an intent only for a next step whose [prerequisites are complete / required facts already exist]; update the list with TodoWrite (mark steps already satisfied by a fact as completed). Do not dispatch again a step already pending or in_progress in the list."
 }
 
 // TriggerEvent describes what concretely caused this planning round to fire, so
@@ -204,6 +205,10 @@ func renderPlannerTodos(items []actool.Todo) string {
 //	            stopped (not deleted) and the reason is attached to it as a fact.
 //	"churn"   — N (>= 3) intents targeting the same asset ended exhausted (AssetID/Count):
 //	            the approach keeps failing and a variant of it is not worth re-issuing.
+//	"stagnation" — a direction (Detail) was dispatched Count (>= 3) times with no
+//	            finding produced since its first attempt (the same signal
+//	            graph_overview's stagnation_warning carries).
+//
 // IntentOutcome carries structured worker completion metadata for planner handoff.
 type IntentOutcome struct {
 	State          string
@@ -217,21 +222,27 @@ type TriggerEvent struct {
 	Kind     string
 	IntentID int64
 	Detail   string
-	Summary  string         // Dedicated to Kind=="cancelled": the intent summary captured before deletion (after a real deletion the node no longer exists and cannot be queried again)
-	Goals    []string       // Only for Kind=="goal": the goal text(s) newly added by this set_goals call (1 or more)
-	OldGoal  string         // Dedicated to Kind=="goal_edited": the goal text before modification
-	NewGoal  string         // Dedicated to Kind=="goal_edited": the goal text after modification
-	Hints    []string       // Kind=="hint" only: the hint text newly added by this add_hint call (1 or more entries)
-	AssetID  int64          // Kind=="churn" only: the asset whose intents kept ending exhausted
-	Count    int            // Kind=="churn" only: how many exhausted intents the asset accumulated
-	Outcome  *IntentOutcome // Kind=="done" only: structured worker completion metadata
+	Summary  string   // Dedicated to Kind=="cancelled": the intent summary captured before deletion (after a real deletion the node no longer exists and cannot be queried again)
+	Goals    []string // Only for Kind=="goal": the goal text(s) newly added by this set_goals call (1 or more)
+	OldGoal  string   // Dedicated to Kind=="goal_edited": the goal text before modification
+	NewGoal  string   // Dedicated to Kind=="goal_edited": the goal text after modification
+	Hints    []string // Kind=="hint" only: the hint text newly added by this add_hint call (1 or more entries)
+	// HintOrigin is the writer of the hints (Kind=="hint" only): the origin stored
+	// on the hint nodes. Empty means unknown; renderTriggers then resolves it from
+	// the active hint nodes and treats unresolved hints as operator text.
+	HintOrigin string
+	AssetID    int64          // Kind=="churn" only: the asset whose intents kept ending exhausted
+	Count      int            // Kind=="churn" only: how many exhausted intents the asset accumulated
+	Outcome    *IntentOutcome // Kind=="done" only: structured worker completion metadata
 }
 
 // renderTriggers spells out the change(s) that fired this round: for a finished
 // worker — which intent + its output conclusion; for a finding — which intent +
 // what was found. Empty for time/heartbeat wakes. Reads the store (best-effort;
-// a blank field never blocks the round).
-func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
+// a blank field never blocks the round). Worker output, finding details, intent
+// summaries and stagnation directions go inside env's frame; operator-written
+// goals and hints and the operator-typed deletion reason stay outside it.
+func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent, env dataEnvelope) string {
 	if len(evs) == 0 || ts == nil {
 		return ""
 	}
@@ -246,26 +257,35 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d goals: %s - all are new goals to reach; add exploration direction for each one that no intent covers yet.", len(ev.Goals), strings.Join(ev.Goals, "; ")))
 			}
 		case "hint":
+			origin := hintTriggerOrigin(ts, ev)
+			label, text := "[operator] ", strings.Join(ev.Hints, "; ")
+			if origin != operatorHintOrigin {
+				label = ""
+				text = "\n" + env.wrap("hints", text) + "\n"
+			}
 			if len(ev.Hints) == 1 {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added a strategic hint: %s - it is now on the exploration graph and is a constraint, not a suggestion: if it forbids or redirects an approach, review every open, queued, paused and running intent against it and use kill_work (with a reason) or steer_work on the ones that now contradict it; otherwise add exploration direction for it.", ev.Hints[0]))
+				b.WriteString(fmt.Sprintf("\n- %s%s added a strategic hint: %s - it is now on the exploration graph and is a constraint, not a suggestion: if it forbids or redirects an approach, review every open, queued, paused and running intent against it and use kill_work (with a reason) or steer_work on the ones that now contradict it; otherwise add exploration direction for it.", label, hintAuthor(origin), text))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The human (main agent) added %d strategic hints: %s - all are now on the exploration graph and are constraints, not suggestions: review every open, queued, paused and running intent against them, and use kill_work (with a reason) or steer_work on the ones that now contradict a hint; otherwise add direction for each.", len(ev.Hints), strings.Join(ev.Hints, "; ")))
+				b.WriteString(fmt.Sprintf("\n- %s%s added %d strategic hints: %s - all are now on the exploration graph and are constraints, not suggestions: review every open, queued, paused and running intent against them, and use kill_work (with a reason) or steer_work on the ones that now contradict a hint; otherwise add direction for each.", label, hintAuthor(origin), len(ev.Hints), text))
 			}
 		case "churn":
 			b.WriteString(fmt.Sprintf("\n- Asset #%d now has %d intents that ended exhausted: this approach keeps failing there. Change technique or deprioritise the asset instead of re-issuing a variant of the same direction.", ev.AssetID, ev.Count))
+		case "stagnation":
+			b.WriteString(fmt.Sprintf("\n- The direction \"%s\" has been dispatched %d times with no finding produced since its first attempt: do NOT re-dispatch the same approach again. Open a materially different direction, or judge the goal on the existing evidence instead of grinding.", env.wrap("stagnation_direction", ev.Detail), ev.Count))
 		case "goal_deleted":
 			b.WriteString(fmt.Sprintf("\n- The human deleted this goal: %s - it is removed; re-assess the remaining goals and directions (no further intents for it).", ev.Detail))
 		case "goal_edited":
 			b.WriteString(fmt.Sprintf("\n- The human changed the goal from \"%s\" to \"%s\" - adjust exploration direction to the new goal (stop dispatching the old direction if it no longer applies).", ev.OldGoal, ev.NewGoal))
 		case "finding":
-			b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) reported a finding: %s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- The worker on intent #%d reported a finding:\n%s\n%s", ev.IntentID,
+				env.wrap("intent_summary", intentSummary(ts, ev.IntentID)), env.wrap("finding", ev.Detail)))
 		case "cancelled":
-			// The intent content prefers the Summary captured at deletion time (after a real deletion the node no longer exists, so intentSummary cannot look it up).
+			// The intent content prefers the Summary captured at deletion time (after a real deletion the node no longer exists, so intentSummary cannot look it up). The deletion reason is the operator's text and stays outside.
 			sm := ev.Summary
 			if sm == "" {
 				sm = intentSummary(ts, ev.IntentID)
 			}
-			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; its content was: %s; reason: %s. It is gone and will not run; re-plan accordingly.", ev.IntentID, sm, ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- Intent #%d was deleted by the user; reason: %s. It is gone and will not run; re-plan accordingly.\n%s", ev.IntentID, ev.Detail, env.wrap("intent_summary", sm)))
 		default: // "done"
 			if ev.Outcome != nil {
 				out := ev.Outcome.DeltaSummary
@@ -279,9 +299,9 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 				if ev.Outcome.BlockerCode != "" {
 					meta += ", blocker=" + ev.Outcome.BlockerCode
 				}
-				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) ended (%s); conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), meta, out))
+				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) ended (%s); conclusion:\n%s", ev.IntentID, env.wrap("intent_summary", intentSummary(ts, ev.IntentID)), meta, env.wrap("worker_output", out)))
 			} else {
-				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) finished; its conclusion: %s", ev.IntentID, intentSummary(ts, ev.IntentID), workerOutput(ts, ev.IntentID)))
+				b.WriteString(fmt.Sprintf("\n- The worker on intent #%d (%s) finished; its conclusion:\n%s", ev.IntentID, env.wrap("intent_summary", intentSummary(ts, ev.IntentID)), env.wrap("worker_output", workerOutput(ts, ev.IntentID))))
 			}
 			if fids := factIDsYielded(ts, ev.IntentID); fids != "" {
 				b.WriteString(fmt.Sprintf("; fact ids newly produced by this intent: %s ", fids))
@@ -290,6 +310,80 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 	}
 	b.WriteString("\n(For full detail, query node_detail / get_worker_output / list_findings.)")
 	return b.String()
+}
+
+// hintAuthor names the writer of a hint for the planner from its stored origin.
+// Only the main-agent chat writes as "human"; other writers are named as what
+// they are, so an agent-written hint is not read as an operator instruction.
+func hintAuthor(origin string) string {
+	switch origin {
+	case operatorHintOrigin:
+		return "The human (main agent)"
+	case "orchestrator":
+		return "A cross-task orchestration"
+	default:
+		return "An agent (" + origin + ")"
+	}
+}
+
+// hintTriggerOrigin resolves who wrote a hint trigger's texts: the explicit
+// HintOrigin when a caller sets it, otherwise the origin add_hint stored on the
+// active hint nodes. An unresolved trigger stays operator text (the conservative
+// read), so a human hint is never framed as if it were target-derived.
+func hintTriggerOrigin(ts *db.ExplorationStore, ev TriggerEvent) string {
+	if ev.HintOrigin != "" {
+		return ev.HintOrigin
+	}
+	if ts == nil || len(ev.Hints) == 0 {
+		return operatorHintOrigin
+	}
+	nodes, err := ts.ListByKindState(db.KindHint, "active", 200)
+	if err != nil {
+		return operatorHintOrigin
+	}
+	byText := make(map[string]string, len(nodes))
+	for _, n := range nodes {
+		var p map[string]any
+		if json.Unmarshal(n.Payload, &p) != nil {
+			continue
+		}
+		text, _ := p["text"].(string)
+		origin, _ := p["origin"].(string)
+		if text != "" && origin != "" {
+			byText[text] = origin
+		}
+	}
+	for _, h := range ev.Hints {
+		if o := byText[h]; o != "" && o != operatorHintOrigin {
+			return o // one non-operator writer frames the whole batch
+		}
+	}
+	return operatorHintOrigin
+}
+
+// StagnationDirections exposes the repeated-direction signal (detectStagnation
+// in tools.go) to the engine so it can be pushed as a planner trigger instead of
+// only being readable through graph_overview. Returns nil when nothing is stale.
+func StagnationDirections(ts *db.ExplorationStore) []map[string]any {
+	if ts == nil {
+		return nil
+	}
+	intents, err := ts.ListByKind(db.KindIntent, 300)
+	if err != nil {
+		return nil
+	}
+	var done []*db.Node
+	for _, n := range intents {
+		switch n.State {
+		case "done", "blocked", "exhausted":
+			done = append(done, n)
+		}
+	}
+	findings, err := ts.ListByKind(db.KindFinding, 1000)
+	if err != nil {
+		return nil
+	}
+	return detectStagnation(done, findings)
 }
 
 // factIDsYielded lists the fact ids an intent produced this run as "#12, #15", so the
@@ -360,15 +454,17 @@ func truncOutput(s string, n int) string {
 
 // renderGraphOverview folds the pre-computed graph_overview snapshot into the
 // wake-up prompt so the planner starts each round with the full situation in
-// hand — saving the round-trip it would otherwise spend calling the tool. It is
-// the exact same JSON graph_overview would return; deeper detail is still one
-// tool call away (node_detail / list_facts / …).
-func renderGraphOverview(data map[string]any) string {
-	b, err := json.Marshal(data)
-	if err != nil {
+// hand — saving the round-trip it would otherwise spend calling the tool. It
+// carries the same fields graph_overview would return, split by origin: the
+// operator's task/goals/hints, the plain counters and structured fields, then
+// the derived data in env's frame. Deeper detail is still one tool call away
+// (node_detail / list_facts / …).
+func renderGraphOverview(data map[string]any, env dataEnvelope) string {
+	sections := renderOverviewSections(data, env)
+	if sections == "" {
 		return "" // fall back to the model calling graph_overview itself
 	}
-	return "\n\n[Situation this round (graph_overview prefetched - identical to what that tool would return; call node_detail/list_facts as needed for detail)]:\n" + string(b)
+	return "\n\n[Situation this round (graph_overview prefetched - the same fields that tool returns, split by origin; call node_detail/list_facts as needed for detail)]:" + sections
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner prompt,
@@ -417,7 +513,7 @@ const plannerMemoryGuidance = "\n\n**Operational memory (opsec and noise)**:\n" 
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + plannerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
+	return body + untrustedDataRules + artifactSpec(workDir) + plannerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
@@ -429,6 +525,9 @@ func plannerSystem(goal, dataDir, workDir string) string {
 // for time/heartbeat wakes). They are spelled out at the top of the prompt so the
 // planner looks first at the actual change (which intent, its output/finding).
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, err error) {
+	if m := budgetRoundFrom(ctx).Meter; m != nil {
+		defer m.Finish()
+	}
 	ctx = intercept.WithTaskContext(ctx, fmt.Sprint(taskID), "planner", emit)
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
@@ -459,7 +558,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// The key situation (the intent just completed + the full prefetched graph) is moved into [this turn's user input] (see input below), and the system
 	// Keep only the static planning body. move-out makes the system stable across each round, which is better for caching; the cost is that if a single round becomes longer, the situation may
 	// Compressed by compaction (planner single turns are usually short, so the risk is low). situational gets concatenated into the input below.
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	// One envelope (one fresh nonce) per user message.
+	env := newDataEnvelope()
+	situational := env.intro() + renderTriggers(ts, triggers, env) + renderGraphOverview(tsx.graphOverviewData(), env)
 	// The task-level deadline / endgame mode (injected via ctx, see taskclock.go). In the endgame turn, the task timeout
 	// planner closing words are concatenated into this turn's user input as [this turn's operating instruction] (along with situational), so that it only makes the final
 	// goal judgment and does not produce new intents.
@@ -467,12 +568,17 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n[Task wind-down (special instruction this round; overrides the normal planning flow above)]: " + resolveTaskTimeoutWrapup("planner")
 	}
+	// Remaining-budget line, and on the forced wrap-up round the budget wrap-up
+	// instruction. Empty when no budget is configured.
+	situational += plannerBudgetBlock(ctx)
 	// The working directory for this task is <workDir>/tasks/<taskID>; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + p.lessonsBlock
+	sysBody := plannerSystem(goal, p.workDir, taskDir) + frameLessonsBlock(p.lessonsBlock)
+	constraints := ""
 	if p.wantConstraints() {
-		sysBody += constraintBlock(ts) // Operational constraints (if any) are injected into the system prompt to frame the exploration boundary
+		constraints = constraintBlock(ts)
+		sysBody += constraints // Operational constraints (if any) are injected into the system prompt to frame the exploration boundary
 	}
 	system, boundary := deferredSystem(sysBody, def)
 	// The planner has no wall-clock budget of its own; when a deadline is set, clamp MaxDuration to the remaining time so that the planning round in progress
@@ -491,7 +597,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// carry this run's session credential, never the bare address.
 	proxy := runProxyURL(ctx, p.proxyAddr)
 	opts := agentcore.Options{
-		Provider:        p.prov,
+		Provider:        WithPlanningBudget(p.prov, budgetRoundFrom(ctx).Meter),
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,
@@ -514,8 +620,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BashEnv:               ProxyEnv(proxy, p.proxyCACert), // Bash subcommands go through the proxy and trust the CA by default
 		WorkingDir:            taskDir,                        // Working directory for this task: <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,     // 0 = unlimited; when a deadline is set, = remaining time until the deadline
+		MaxTurns:              p.turnCap(ctx), // 0 = unlimited (configurable in agent management), clamped by the round budget
+		MaxDuration:           maxDur,         // 0 = unlimited; when a deadline is set, = remaining time until the deadline
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// Planning to-do items shared across wake-ups, so that the serial chain persists across rounds (the session is new, but the store is not).
 		Todos: p.todoFor(ts.ID()),
@@ -524,10 +630,14 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		Settlement:   settle,
 		NonStreaming: p.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
 		MaxTokens:    p.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
+		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
+	var plannerHooks harness.HookRunner
 	if p.guard != nil {
-		opts.Hooks = p.guard.Hooks()
+		plannerHooks = p.guard.Hooks()
 	}
+	opts.Hooks = WrapPlannerBudgetHooks(plannerHooks, budgetRoundFrom(ctx))
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
 		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
@@ -549,8 +659,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		}
 	}
 	input := lead + situational + "\n\nFrom the situation above, judge the goals. When a goal is [genuinely met] (the outcome is in hand / the target vulnerability is confirmed), mark it with prove_goal one by one. **Hard floor: while a goal is unmet and there is no open or running intent (frontier_open=0 and running_intents empty), this round must produce at least one intent that advances a goal - there is no running work to wait on and nothing queued, so producing zero intents means the task stalls. Only when an open or running intent is already advancing, or the goals are met, may this round produce no new intent. If the target is unreachable or the block is environmental, the correct move is report_blocked, not a new intent; an intent paused waiting on the operator is in play and does not trigger this floor.**" +
-		renderPlannerTodos(opts.Todos.List()) +
-		reflectionsBlock(ctx, p.reflections)
+		renderPlannerTodos(opts.Todos.List(), env) +
+		wrapDerived(env, "memory", reflectionsBlock(ctx, p.reflections)) +
+		plannerGoalAnchor(goal, constraints)
 	// MaxDuration now interrupts the running tool when the wall-clock deadline is reached and enters wrap-up in place (on the live ctx), so a single stuck round no longer
 	// Bypass the teardown; no external hard ctx fallback is needed. ctx only carries pause / kill / shutdown.
 	_, _, err = captureRun(ctx, opts, input,

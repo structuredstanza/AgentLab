@@ -187,6 +187,7 @@ func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
+	s.verifyFinding(r.Context(), id)
 	writeJSON(w, 200, trafficSummary(out))
 }
 
@@ -234,6 +235,7 @@ func (s *Server) editFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
+	s.verifyFinding(r.Context(), id)
 	s.getFindingTraffic(w, r)
 }
 

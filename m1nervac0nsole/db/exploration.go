@@ -2,7 +2,9 @@ package db
 
 import (
 	"bytes"
+	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +17,81 @@ import (
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
 // it to distinguish an expected control race (HTTP 409) from a storage failure.
 var ErrIntentStateConflict = errors.New("intent state changed concurrently")
+
+// ErrIntentClaimLost marks a heartbeat or a result write rejected by the claim
+// fence: the caller's claim token is no longer the intent's current one (its
+// claim expired and another worker took the intent over, or it was already
+// settled). Nothing was written; the caller must stop working on that intent.
+var ErrIntentClaimLost = errors.New("intent claim lost")
+
+// IntentClaimTTL is how long an intent claim stays valid without a heartbeat. A
+// running intent whose last_heartbeat_at is older than this (per the database
+// clock) is considered abandoned — its worker crashed or its process is gone —
+// and may be taken over; a younger claim is live and is never taken over. It is
+// six heartbeat intervals, so a live worker loses its claim only after five
+// consecutive missed heartbeats (about 75s of lost database connectivity).
+const IntentClaimTTL = 90 * time.Second
+
+// IntentClaimHeartbeatInterval is how often a busy worker renews its claim, and
+// how often the engine looks for expired claims to take over.
+const IntentClaimHeartbeatInterval = 15 * time.Second
+
+// SettingChurnInterceptThreshold is the settings key (0 = off) that rejects a
+// new intent bound to an asset already carrying that many exhausted intents.
+const SettingChurnInterceptThreshold = "churn_intercept_threshold"
+
+// W4-A automation settings (read per run; the defaults preserve prior behaviour).
+const (
+	// SettingIntentPriorityMode selects frontier ordering: "model" (the
+	// planner's priority, today's order) or "derived".
+	SettingIntentPriorityMode = "intent_priority_mode"
+	// SettingStagnationCloseRepeats is the repeat count (0 = off) at which a
+	// direction stops being dispatchable.
+	SettingStagnationCloseRepeats = "stagnation_close_repeats"
+)
+
+// IntentPriorityDerived is the intent_priority_mode value that ranks the
+// frontier by evidence-backed priority instead of the model's number.
+const IntentPriorityDerived = "derived"
+
+// IntentPriorityMode reports the effective intent_priority_mode. Anything but
+// "derived" is "model", so an unknown value keeps today's ordering.
+func (d *DB) IntentPriorityMode() string {
+	v, ok, err := d.GetSetting(SettingIntentPriorityMode)
+	if err != nil || !ok || !strings.EqualFold(strings.TrimSpace(v), IntentPriorityDerived) {
+		return "model"
+	}
+	return IntentPriorityDerived
+}
+
+// StagnationCloseRepeats resolves stagnation_close_repeats (0 = off, clamped to
+// 0-100). An unreadable value is off, never a stricter gate the operator did not
+// ask for.
+func (d *DB) StagnationCloseRepeats() int {
+	v, ok, err := d.GetSetting(SettingStagnationCloseRepeats)
+	if err != nil || !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return min(n, 100)
+}
+
+// newClaimToken returns a fresh random claim token (63 bits, positive, never 0).
+// Zero is reserved for "no claim" so callers can use it as the not-claimed value.
+func newClaimToken() (int64, error) {
+	var b [8]byte
+	for {
+		if _, err := rand.Read(b[:]); err != nil {
+			return 0, err
+		}
+		if tok := int64(binary.BigEndian.Uint64(b[:]) >> 1); tok != 0 {
+			return tok, nil
+		}
+	}
+}
 
 // utf8Clean makes a string safe for a PostgreSQL text column. It (1) replaces
 // invalid UTF-8 byte sequences with U+FFFD and (2) strips NUL (0x00) bytes.
@@ -221,7 +298,178 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	if origin == "" {
 		origin = "planner"
 	}
+	if err := s.checkChurnGate(anchors); err != nil {
+		return 0, err
+	}
+	if err := s.checkStagnationGate(payload); err != nil {
+		return 0, err
+	}
 	return s.AddNode("intent", payload, priority, "open", origin, anchors)
+}
+
+// DirectionKey fingerprints an intent summary exactly like the planner's
+// stagnation signal (agent.normalizeDirection): case, whitespace and changing
+// digits are ignored. The close gate, the planner overview and the engine must
+// agree on what "the same direction" means, so the two implementations stay in
+// step.
+func DirectionKey(summary string) string {
+	var b strings.Builder
+	digit := false
+	for _, r := range strings.ToLower(strings.Join(strings.Fields(summary), " ")) {
+		if r >= '0' && r <= '9' {
+			if !digit {
+				b.WriteByte('#')
+			}
+			digit = true
+			continue
+		}
+		digit = false
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// StagnantDirections returns the normalised direction keys that already ended
+// minRepeats or more intents (done/blocked/exhausted) with no fact or finding
+// produced since the direction's first attempt, mapped to the repeat count.
+func (s *ExplorationStore) StagnantDirections(minRepeats int) (map[string]int, error) {
+	if minRepeats <= 0 {
+		return nil, nil
+	}
+	rows, err := s.db.Query(`SELECT id, payload FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted') ORDER BY id`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	type direction struct {
+		first   int64
+		repeats int
+	}
+	byKey := map[string]*direction{}
+	for rows.Next() {
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var payload map[string]any
+		_ = json.Unmarshal(raw, &payload)
+		summary, _ := payload["summary"].(string)
+		key := DirectionKey(summary)
+		if key == "" {
+			continue
+		}
+		d := byKey[key]
+		if d == nil {
+			d = &direction{first: id}
+			byKey[key] = d
+		}
+		d.repeats++
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var produced int64
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(id),0) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind IN ('fact','finding') AND state <> 'origin'`, s.expID).Scan(&produced); err != nil {
+		return nil, err
+	}
+	out := map[string]int{}
+	for key, d := range byKey {
+		if d.repeats >= minRepeats && produced <= d.first {
+			out[key] = d.repeats
+		}
+	}
+	return out, nil
+}
+
+// checkStagnationGate rejects a new intent whose direction already ended
+// stagnation_close_repeats intents with nothing produced (0 = off).
+func (s *ExplorationStore) checkStagnationGate(payload map[string]any) error {
+	limit := s.db.StagnationCloseRepeats()
+	if limit <= 0 {
+		return nil
+	}
+	summary, _ := payload["summary"].(string)
+	key := DirectionKey(summary)
+	if key == "" {
+		return nil
+	}
+	stagnant, err := s.StagnantDirections(limit)
+	if err != nil {
+		return fmt.Errorf("stagnation check failed: %w", err)
+	}
+	repeats, ok := stagnant[key]
+	if !ok {
+		return nil
+	}
+	return fmt.Errorf("direction %q already ended %d intents with no new fact or finding (stagnation_close_repeats=%d): change approach instead of re-issuing it", summary, repeats, limit)
+}
+
+// StopStagnantIntent closes one open intent as stopped with the reason, under a
+// state guard so a concurrent claim is never overwritten. Returns whether a row
+// was closed.
+func (s *ExplorationStore) StopStagnantIntent(id int64, reason string) (bool, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='stopped', blocked_reason=$3, content_version=content_version+1, completed_at=now()
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='open'`, id, s.expID, reason)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// ChurnInterceptThreshold resolves the churn_intercept_threshold setting
+// (0 = off). Unreadable or malformed values are treated as off, never as a
+// stricter gate the operator did not ask for.
+func (d *DB) ChurnInterceptThreshold() int {
+	v, ok, err := d.GetSetting(SettingChurnInterceptThreshold)
+	if err != nil || !ok {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// checkChurnGate rejects a new intent bound to an asset that already carries
+// churn_intercept_threshold exhausted intents. It reuses the asset-intercept
+// outcome shape: the planner gets a clear, actionable error instead of
+// re-issuing the failing approach. The gate lifts by itself once the operator
+// reruns/removes those intents (they leave 'exhausted') or turns the setting off.
+func (s *ExplorationStore) checkChurnGate(anchors []int64) error {
+	if len(anchors) == 0 {
+		return nil
+	}
+	threshold := s.db.ChurnInterceptThreshold()
+	if threshold <= 0 {
+		return nil
+	}
+	for _, assetID := range anchors {
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes n
+JOIN exploration_anchors a ON a.node_id=n.id
+WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='exhausted' AND a.asset_id=$2`, s.expID, assetID).Scan(&n); err != nil {
+			return fmt.Errorf("churn check failed: %w", err)
+		}
+		if n >= threshold {
+			return fmt.Errorf("asset #%d already has %d intents that ended exhausted (churn_intercept_threshold=%d): do not re-issue the same approach on this asset; change technique, or rerun/delete those intents to clear the block", assetID, n, threshold)
+		}
+	}
+	return nil
+}
+
+// CountIntents counts this exploration's intent nodes in every state — the total
+// the planner's zero-progress check compares across rounds.
+func (s *ExplorationStore) CountIntents() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent'`, s.expID).Scan(&n)
+	return n, err
 }
 
 // AddGoal writes a goal node (state open).
@@ -304,14 +552,21 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 	return nil
 }
 
-// SetIntentState updates an intent node's state.
 // ResetRunningIntents returns any intent left in 'running' back to 'open' so it
-// is re-claimed. Called on startup: a 'running' intent with no live worker (a
-// backend restart or crashed worker goroutine left it stuck) would otherwise spin
-// forever in the UI. Workers resume from their transcript, so reopening is safe.
+// is re-claimed. Called on startup AND periodically by the engine's claim sweep:
+// a 'running' intent with no live worker (a backend restart or crashed worker
+// goroutine left it stuck) would otherwise spin forever.
+//
+// Only an expired claim is taken over: last_heartbeat_at older than
+// IntentClaimTTL, or NULL (a legacy row claimed before the lease columns
+// existed). A live claim — including one held by another instance on the same
+// database — is left alone. The expiry check and the takeover are one atomic
+// UPDATE on the database clock, and clearing claim_token fences the previous
+// claimer out.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL, claim_token=NULL
+WHERE exploration_id=$1 AND kind='intent' AND state='running'
+  AND (last_heartbeat_at IS NULL OR last_heartbeat_at < now() - $2 * INTERVAL '1 second')`, s.expID, IntentClaimTTL.Seconds())
 	if err != nil {
 		return 0, err
 	}
@@ -1149,18 +1404,139 @@ func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
 }
 
 // Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
+// With intent_priority_mode=derived the order is the model priority plus a
+// deterministic evidence bonus (anchored to a confirmed finding, then an observed
+// fact) minus a penalty per exhausted sibling on the same asset; the stored
+// priority is never written.
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
+	q := `SELECT ` + nodeCols + ` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state='open'
-ORDER BY priority DESC, id ASC LIMIT $2`, s.expID, limit)
+ORDER BY priority DESC, id ASC`
+	args := []any{s.expID}
+	derived := s.db.IntentPriorityMode() == IntentPriorityDerived
+	if derived {
+		// Rank every open intent: a proven direction can outrank any model
+		// number, so a priority-ordered window would hide it.
+		q = `SELECT ` + nodeCols + ` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='open'
+ORDER BY id ASC`
+	} else {
+		q += ` LIMIT $2`
+		args = append(args, limit)
+	}
+	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	return scanNodes(rows)
+	nodes, err := scanNodes(rows)
+	if err != nil {
+		return nil, err
+	}
+	if derived {
+		if err := s.rankDerived(nodes); err != nil {
+			return nil, err
+		}
+		if len(nodes) > limit {
+			nodes = nodes[:limit]
+		}
+	}
+	return nodes, nil
+}
+
+// Derived priority bonuses are deliberately larger than any planner priority
+// (the model is told to use small numbers), so evidence decides the order when
+// the two disagree. Penalties are capped so an old dead asset cannot sink a
+// fresh direction forever.
+const (
+	derivedFindingBonus        = 50
+	derivedFactBonus           = 20
+	derivedExhaustedPenalty    = 5
+	derivedExhaustedPenaltyCap = 25
+)
+
+// rankDerived sorts open intents in place by effective priority.
+func (s *ExplorationStore) rankDerived(nodes []*Node) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT a.node_id, a.asset_id, n.kind, n.state, COALESCE(n.payload->>'confidence','')
+FROM exploration_anchors a
+JOIN exploration_nodes n ON n.id=a.node_id
+WHERE n.exploration_id=$1 AND n.kind IN ('intent','fact','finding')`, s.expID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	proof := map[int64]int{}     // asset id -> strongest evidence bonus anchored to it
+	exhausted := map[int64]int{} // asset id -> exhausted intents anchored to it
+	for rows.Next() {
+		var nodeID, assetID int64
+		var kind, state, confidence string
+		if err := rows.Scan(&nodeID, &assetID, &kind, &state, &confidence); err != nil {
+			return err
+		}
+		switch kind {
+		case "intent":
+			if state == "exhausted" {
+				exhausted[assetID]++
+			}
+		case "finding":
+			if state == "confirmed" && proof[assetID] < derivedFindingBonus {
+				proof[assetID] = derivedFindingBonus
+			}
+		case "fact":
+			if state == "confirmed" && confidence == "observed" && proof[assetID] < derivedFactBonus {
+				proof[assetID] = derivedFactBonus
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	// The anchor rows are keyed by node; re-read the intents' own anchors so a
+	// finding/fact bonus applies through the asset they share.
+	ownAnchors := map[int64][]int64{}
+	arows, err := s.db.Query(`SELECT a.node_id, a.asset_id FROM exploration_anchors a
+JOIN exploration_nodes n ON n.id=a.node_id
+WHERE n.exploration_id=$1 AND n.kind='intent' AND n.state='open'`, s.expID)
+	if err != nil {
+		return err
+	}
+	defer arows.Close()
+	for arows.Next() {
+		var nodeID, assetID int64
+		if err := arows.Scan(&nodeID, &assetID); err != nil {
+			return err
+		}
+		ownAnchors[nodeID] = append(ownAnchors[nodeID], assetID)
+	}
+	if err := arows.Err(); err != nil {
+		return err
+	}
+	score := make(map[int64]int, len(nodes))
+	for _, n := range nodes {
+		bonus, penalised := 0, 0
+		for _, a := range ownAnchors[n.ID] {
+			if proof[a] > bonus {
+				bonus = proof[a]
+			}
+			if exhausted[a] > penalised {
+				penalised = exhausted[a]
+			}
+		}
+		score[n.ID] = n.Priority + bonus - min(penalised, derivedExhaustedPenaltyCap/derivedExhaustedPenalty)*derivedExhaustedPenalty
+	}
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if si, sj := score[nodes[i].ID], score[nodes[j].ID]; si != sj {
+			return si > sj
+		}
+		return nodes[i].ID < nodes[j].ID
+	})
+	return nil
 }
 
 // HasActiveIntent reports whether this exploration has any intent still in play
@@ -1227,13 +1603,107 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open' ORDER BY id`, s.expID)
 
 // ClaimIntent atomically moves an open intent to running. Returns true if claimed.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
+	token, err := s.ClaimIntentToken(id, owner)
+	return token != 0, err
+}
+
+// ClaimIntentToken is ClaimIntent returning the claim's fencing token (0 when
+// the intent was not claimable). Every claim gets a fresh random token and
+// starts its lease (last_heartbeat_at) in the same statement; the claimer must
+// present the token to HeartbeatIntentClaim and to the SettleIntentClaim* writes.
+func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (int64, error) {
+	token, err := newClaimToken()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	n, _ := res.RowsAffected()
-	return n == 1, nil
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='running', owner=$1, claim_token=$4, last_heartbeat_at=now()
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil
+	}
+	return token, nil
+}
+
+// ClaimPausedIntentToken is the paused->running counterpart of ClaimIntentToken
+// (the human-message path, which never goes through 'open'). It applies the same
+// column updates as CompareAndSetIntentState(id, "paused", "running") and starts
+// a claim with a fresh token. Returns 0 when the intent is no longer paused.
+func (s *ExplorationStore) ClaimPausedIntentToken(id int64) (int64, error) {
+	token, err := newClaimToken()
+	if err != nil {
+		return 0, err
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='running', blocked_reason=NULL, content_version=content_version+1, completed_at=NULL, claim_token=$3, last_heartbeat_at=now()
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`, id, s.expID, token)
+	if err != nil {
+		return 0, err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return 0, nil
+	}
+	return token, nil
+}
+
+// HeartbeatIntentClaim renews the lease of the claim identified by token. It
+// touches the row only while token is the running intent's current claim token;
+// otherwise it returns ErrIntentClaimLost and writes nothing.
+func (s *ExplorationStore) HeartbeatIntentClaim(id, token int64) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET last_heartbeat_at=now()
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND claim_token=$3`, id, s.expID, token)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("%w: heartbeat for intent %d rejected", ErrIntentClaimLost, id)
+	}
+	return nil
+}
+
+// SettleIntentClaim is the fenced write of a worker's intent result: it moves
+// the running intent to state and releases the claim, but only while token is
+// still the intent's current claim token. A worker whose claim was taken over
+// gets ErrIntentClaimLost and nothing is written. ErrIntentStateConflict means
+// the claim is still the caller's but the intent left 'running' concurrently.
+func (s *ExplorationStore) SettleIntentClaim(id, token int64, state string) error {
+	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $5 THEN now() ELSE NULL END, claim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND claim_token=$4`, state, id, s.expID, token, terminal)
+	return s.settleIntentClaimResult(id, token, res, err)
+}
+
+// SettleIntentClaimBlocked is the fenced counterpart of SetIntentBlockedReason:
+// it settles the running intent as blocked with reason under the same token
+// check as SettleIntentClaim.
+func (s *ExplorationStore) SettleIntentClaimBlocked(id, token int64, reason string) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now(), claim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND claim_token=$4`, reason, id, s.expID, token)
+	return s.settleIntentClaimResult(id, token, res, err)
+}
+
+// settleIntentClaimResult turns a fenced settle that matched no row into the
+// explicit rejection: claim lost unless the token is still the current one.
+func (s *ExplorationStore) settleIntentClaimResult(id, token int64, res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return nil
+	}
+	var current sql.NullInt64
+	err = s.db.QueryRow(`SELECT claim_token FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).Scan(&current)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if current.Valid && current.Int64 == token {
+		return fmt.Errorf("%w: intent %d is no longer in the running state", ErrIntentStateConflict, id)
+	}
+	return fmt.Errorf("%w: result write for intent %d rejected", ErrIntentClaimLost, id)
 }
 
 // Stats returns node counts grouped by kind (for dashboard).

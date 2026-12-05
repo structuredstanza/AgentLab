@@ -229,3 +229,26 @@ func (s *Server) graduateReflection(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"entry": entry, "redactions": redactions})
 }
+
+// deriveTaskReflections serves POST /api/tasks/{id}/reflections/derive: it
+// re-derives the intent reflections of every finished or paused intent of the
+// task and the task-level reflections, repairing a task whose per-batch
+// derives never ran (a crash, an older build). Both stages are idempotent, so
+// the returned counts are the reflections CREATED and a second call returns 0.
+func (s *Server) deriveTaskReflections(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid task id")
+		return
+	}
+	intents, taskReflections, err := s.m.PG().DeriveTaskAllReflections(r.Context(), id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	if err != nil {
+		writeReflectionError(w, err, "derive")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"intents": intents, "task_reflections": taskReflections})
+}

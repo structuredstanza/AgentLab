@@ -26,7 +26,9 @@ import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
+import { EvidenceMetadata, FindingEvidence } from "../_components/finding-evidence";
 import { FindingScreenshots } from "../_components/finding-screenshots";
+import { VerificationBadge } from "../_components/finding-verification";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -151,6 +153,7 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          <VerificationBadge status={finding.verification_status ?? "unverified"} note={finding.verification_note} />
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">{t("detail.sourceTask", { id: finding.source_task_id })}</Badge>
           )}
@@ -178,19 +181,60 @@ function FindingDetailInner() {
                   </p>
                 </CardContent>
               </Card>
+              <Card>
+                <CardHeader>
+                  <CardTitle className="text-sm">{t("detail.verificationTitle")}</CardTitle>
+                </CardHeader>
+                <CardContent className="flex flex-col gap-3 text-sm">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <VerificationBadge
+                      status={finding.verification_status ?? "unverified"}
+                      note={finding.verification_note}
+                    />
+                    <span className="text-muted-foreground text-xs">
+                      {t("detail.fieldPoe")}: L{finding.poe_level ?? 0}
+                      {t(`detail.poe.${Math.min(4, Math.max(0, finding.poe_level ?? 0))}`)}
+                    </span>
+                  </div>
+                  {finding.verification_note ? (
+                    <p className="whitespace-pre-wrap text-muted-foreground text-xs">{finding.verification_note}</p>
+                  ) : null}
+                  {finding.evidence_quotes && finding.evidence_quotes.length > 0 ? (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-muted-foreground text-xs">{t("detail.evidenceQuotes")}</span>
+                      <ul className="flex flex-col gap-1">
+                        {finding.evidence_quotes.map((quote) => (
+                          <li
+                            key={quote}
+                            className="break-words rounded bg-muted px-2 py-1 font-mono text-xs [overflow-wrap:anywhere]"
+                          >
+                            {quote}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                  {finding.counterevidence ? (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-muted-foreground text-xs">{t("detail.counterevidence")}</span>
+                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{finding.counterevidence}</p>
+                    </div>
+                  ) : null}
+                  {finding.confidence_rationale ? (
+                    <div className="flex flex-col gap-1">
+                      <span className="text-muted-foreground text-xs">{t("detail.confidenceRationale")}</span>
+                      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{finding.confidence_rationale}</p>
+                    </div>
+                  ) : null}
+                </CardContent>
+              </Card>
               <FindingRetestPanel key={id} findingId={id} readOnly={finding.inherited} onCompleted={load} />
               <Card>
                 <CardHeader>
                   <CardTitle className="text-sm">{t("detail.evidence")}</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  {finding.evidence ? (
-                    <pre className="max-h-[46vh] overflow-auto whitespace-pre-wrap rounded-md bg-muted px-3 py-2 font-mono text-xs">
-                      {finding.evidence}
-                    </pre>
-                  ) : (
-                    <p className="text-muted-foreground text-sm">{t("detail.evidenceEmpty")}</p>
-                  )}
+                  <FindingEvidence evidence={finding.evidence} />
                   <div className="mt-3">
                     <FindingScreenshots items={finding.screenshots} />
                   </div>
@@ -281,6 +325,28 @@ function FindingDetailInner() {
                   )}
                 </FieldRow>
 
+                <FieldRow label={t("detail.fieldVerification")}>
+                  <VerificationBadge
+                    status={finding.verification_status ?? "unverified"}
+                    note={finding.verification_note}
+                  />
+                </FieldRow>
+
+                <FieldRow label={t("detail.fieldReportState")}>
+                  <span className="text-sm">{t(`detail.reportState.${finding.report_state ?? "none"}`)}</span>
+                </FieldRow>
+
+                {finding.duplicate_of ? (
+                  <FieldRow label={t("detail.duplicateOf")}>
+                    <Link
+                      href={`/function/findings/detail?id=${encodeURIComponent(finding.duplicate_of)}`}
+                      className="text-primary hover:underline"
+                    >
+                      #{finding.duplicate_of}
+                    </Link>
+                  </FieldRow>
+                ) : null}
+
                 {/* Vulnerability type */}
                 <FieldRow label={t("detail.fieldType")}>
                   {finding.vulnclass ? (
@@ -288,6 +354,22 @@ function FindingDetailInner() {
                   ) : (
                     <span className="text-muted-foreground">—</span>
                   )}
+                </FieldRow>
+
+                {/* Recording agent; missing attribution is shown as unknown, not as a blank */}
+                <FieldRow label={t("detail.fieldRecordedBy")}>
+                  {finding.worker ? (
+                    <code className="max-w-[16rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs">
+                      {finding.worker}
+                    </code>
+                  ) : (
+                    <span className="text-muted-foreground">{t("detail.recordedByUnknown")}</span>
+                  )}
+                </FieldRow>
+
+                {/* Server-held evidence artifacts; this is record metadata, not a verification claim */}
+                <FieldRow label={t("detail.fieldEvidenceMetadata")}>
+                  <EvidenceMetadata recorded={finding.evidence_metadata} />
                 </FieldRow>
 
                 {/* Affected assets */}

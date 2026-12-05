@@ -204,6 +204,10 @@ ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS delete_reason TEXT;
 -- a node most recently went from "has a live downstream branch" to none (NULL = hot).
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS content_version  INT    NOT NULL DEFAULT 0;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS cold_since_round BIGINT;
+-- Intent claim lease (S3c): the claimer's fencing token and its last heartbeat.
+-- A running intent whose heartbeat is older than the TTL is swept back to open.
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS claim_token BIGINT;
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS last_heartbeat_at TIMESTAMPTZ;
 -- ck_node_kind: existing installs predate the 'digest' kind — recreate to allow it.
 DO $$
 BEGIN
@@ -1133,6 +1137,10 @@ CREATE TABLE IF NOT EXISTS intercept_rules (
 DROP TRIGGER IF EXISTS trg_intercept_rules_upd ON intercept_rules;
 CREATE TRIGGER trg_intercept_rules_upd BEFORE UPDATE ON intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+-- Rule packs: a curated set of rows seeded together and switched together.
+-- '' = an operator rule (never touched by pack code).
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS pack TEXT NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS uq_intercept_rules_pack_name ON intercept_rules(pack, name) WHERE pack <> '';
 
 CREATE TABLE IF NOT EXISTS intercept_pending (
     id              BIGSERIAL PRIMARY KEY,
@@ -1158,6 +1166,8 @@ ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS audit JSONB;
 ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decision_source TEXT NOT NULL DEFAULT '';
 UPDATE intercept_pending SET decision_source=CASE WHEN rule_id IS NOT NULL THEN 'rule'
  WHEN reason LIKE U&'[\6A21\578B]%' THEN 'model' ELSE 'unknown' END WHERE decision_source='';
+-- Who decided a pending approval: human:<user> | model | rule | system ('' = legacy).
+ALTER TABLE intercept_pending ADD COLUMN IF NOT EXISTS decided_by TEXT NOT NULL DEFAULT '';
 
 -- =====================================================================
 -- L. Vulnerability finding persistence
@@ -1233,6 +1243,21 @@ CREATE TRIGGER trg_conversation_retest_delete BEFORE DELETE ON conversations
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_path TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_version BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_evidence_version BIGINT NOT NULL DEFAULT 0;
+-- Verification (S1): server-checked proof state, kept apart from the operator review status.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'unverified'
+    CHECK (verification_status IN ('unverified', 'verified', 'failed'));
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS counterevidence TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS confidence_rationale TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS report_state TEXT NOT NULL DEFAULT 'none'
+    CHECK (report_state IN ('none', 'draft', 'final', 'stale'));
+-- Probable duplicate flagged for review; never an automatic merge.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS duplicate_of BIGINT;
+-- Exact proof lines the agent quoted from a bound response body (checked verbatim
+-- after whitespace normalisation) and its self-declared proof-of-exploit level 0-4.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_quotes JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS poe_level SMALLINT NOT NULL DEFAULT 0
+    CHECK (poe_level BETWEEN 0 AND 4);
 
 CREATE TABLE IF NOT EXISTS traffic_evidence_snapshots (
     id TEXT PRIMARY KEY,
@@ -1849,3 +1874,67 @@ ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS intent_id BIGINT;
 ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS turn_index INTEGER;
 ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS parent_record_id BIGINT;
 ALTER TABLE IF EXISTS llm_records ADD COLUMN IF NOT EXISTS verifier_outcome TEXT;
+
+-- Knowledge an agent verdict quorum marked as probably wrong; flagged for review only.
+ALTER TABLE knowledge_entries ADD COLUMN IF NOT EXISTS disputed BOOLEAN NOT NULL DEFAULT false;
+
+-- Coverage ledger: what was tried against which target and how it ended, so the
+-- report can state coverage instead of implying it.
+CREATE TABLE IF NOT EXISTS coverage_ledger (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    BIGINT NOT NULL,
+    target     TEXT NOT NULL,
+    technique  TEXT NOT NULL,
+    outcome    TEXT NOT NULL CHECK (outcome IN ('tested', 'not_applicable', 'blocked', 'skipped')),
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_ledger_task ON coverage_ledger(task_id, created_at);
+
+-- Activities that could not be inserted (missing exploration row or a failed
+-- write) are kept here and replayed once the parent row accepts them. No
+-- foreign key: the row has to survive the missing exploration that caused it.
+CREATE TABLE IF NOT EXISTS activity_outbox (
+    id BIGSERIAL PRIMARY KEY,
+    exploration_id BIGINT NOT NULL,
+    payload JSONB NOT NULL,
+    last_error TEXT,
+    attempts INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS activity_outbox_exploration_idx ON activity_outbox (exploration_id, id);
+
+-- Size-only prompt telemetry per model call (no content): where the context
+-- budget goes and how much of it the provider served from cache.
+CREATE TABLE IF NOT EXISTS llm_context (
+    id BIGSERIAL PRIMARY KEY,
+    ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id TEXT,
+    worker TEXT,
+    model TEXT,
+    profile TEXT,
+    tool_count INT NOT NULL DEFAULT 0,
+    message_count INT NOT NULL DEFAULT 0,
+    system_static_bytes BIGINT NOT NULL DEFAULT 0,
+    system_dynamic_bytes BIGINT NOT NULL DEFAULT 0,
+    tools_bytes BIGINT NOT NULL DEFAULT 0,
+    messages_user_bytes BIGINT NOT NULL DEFAULT 0,
+    messages_assistant_bytes BIGINT NOT NULL DEFAULT 0,
+    messages_other_bytes BIGINT NOT NULL DEFAULT 0,
+    tool_result_bytes BIGINT NOT NULL DEFAULT 0,
+    last_message_bytes BIGINT NOT NULL DEFAULT 0,
+    input_tokens INT NOT NULL DEFAULT 0,
+    output_tokens INT NOT NULL DEFAULT 0,
+    cache_read INT NOT NULL DEFAULT 0,
+    cache_write INT NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ok'
+);
+CREATE INDEX IF NOT EXISTS idx_llm_context_ts ON llm_context(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_context_task ON llm_context(task_id);
+CREATE INDEX IF NOT EXISTS idx_llm_context_worker_model ON llm_context(worker, model);
+
+-- Per-profile User-Agent sent to the provider; '' = the shared default identity.
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+-- report_blocked may carry a structured condition the engine can re-check
+-- ({"kind":"tcp","host":...,"port":...}); NULL = only the operator can resume.
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS unblock_probe JSONB;

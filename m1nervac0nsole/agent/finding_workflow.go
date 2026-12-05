@@ -1,8 +1,10 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	actool "github.com/structuredstanza/norma/tool"
@@ -17,6 +19,79 @@ var FindingTrafficBindingEnabled func() bool
 
 func findingTrafficBindingEnabled() bool {
 	return FindingTrafficBindingEnabled != nil && FindingTrafficBindingEnabled()
+}
+
+// findingVerificationGuidance tells the reporter how to declare proof (S1).
+// The server downgrades any finding whose declaration does not hold up, so the
+// agent must never state a level or quote it cannot read in the bound body.
+const findingVerificationGuidance = "\n\n**Verification (S1)**: when you call report_finding or update_finding_report, also declare poe_level (0-4) and evidence_quotes. poe_level 1 = error, timing or response variation; 2 = structural manipulation (boolean, UNION, parser difference); 3 = actual data extracted; 4 = critical impact (admin credentials, code execution). L3 is the minimum for a verified finding. evidence_quotes must be exact lines copied from a bound proof or verification response body (read it with get_finding_traffic first), never from memory or from the report text; the server checks each quote verbatim after whitespace normalization. If you cannot quote the proof, omit the quotes: the finding then stays unverified, which is acceptable. Do not raise poe_level to get a verified status."
+
+// findingProofProperties is the S1 declaration advertised on the report paths.
+var findingProofProperties = map[string]any{
+	"poe_level": map[string]any{"type": "integer", "description": "proof-of-exploitation level 0-4: 1 error/timing/response variation, 2 structural manipulation, 3 actual data extracted, 4 critical impact. L3 is the minimum for verified; omit or 0 when not proven."},
+	"evidence_quotes": map[string]any{"type": "array", "items": map[string]any{
+		"type": "string"}, "description": "Exact lines copied from a bound proof/verification response body (read it with get_finding_traffic first), never from memory or the report text; each is checked verbatim after whitespace normalization. Omit when the proof cannot be quoted."},
+}
+
+// ParseFindingProofArgs extracts the S1 declaration from report tool arguments.
+// Absent fields mean no declaration: quotes nil and poe 0.
+func ParseFindingProofArgs(raw json.RawMessage) (quotes []string, poe int, err error) {
+	var args struct {
+		EvidenceQuotes []string `json:"evidence_quotes"`
+		PoELevel       *int     `json:"poe_level"`
+	}
+	if err = json.Unmarshal(raw, &args); err != nil {
+		return nil, 0, err
+	}
+	if args.PoELevel != nil {
+		poe = *args.PoELevel
+	}
+	if !db.ValidPoELevel(poe) {
+		return nil, 0, fmt.Errorf("poe_level must be 0-4 (got %d)", poe)
+	}
+	for _, q := range args.EvidenceQuotes {
+		if q = strings.TrimSpace(q); q != "" {
+			quotes = append(quotes, q)
+		}
+	}
+	return quotes, poe, nil
+}
+
+// decorateFindingProof adds the S1 declaration to a report tool without
+// touching an operator's existing properties or descriptions.
+func decorateFindingProof(tool actool.CoreTool) actool.CoreTool {
+	raw, err := json.Marshal(tool.InputSchema())
+	if err != nil {
+		return tool
+	}
+	var schema map[string]any
+	if json.Unmarshal(raw, &schema) != nil {
+		return tool
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if props == nil {
+		return tool
+	}
+	for name, property := range findingProofProperties {
+		if _, exists := props[name]; !exists {
+			props[name] = property
+		}
+	}
+	return DecorateTool(tool, tool.Description()+findingVerificationGuidance, schema)
+}
+
+// FindingVerifier recomputes and stores a finding's machine-checked
+// verification state once its row and bound traffic exist. The server installs
+// it; nil means no check runs (tests and hosts without evidence storage).
+var FindingVerifier func(ctx context.Context, findingID int64)
+
+// verifyRecordedFinding is the record-time hook report_finding calls after the
+// finding row commits. It never fails the report: verification is a state, not
+// a gate.
+func (t *ToolSet) verifyRecordedFinding(ctx context.Context, findingID int64) {
+	if FindingVerifier != nil && findingID > 0 {
+		FindingVerifier(ctx, findingID)
+	}
 }
 
 // Applied after ToolResolve: user descriptions and prompts remain intact, while
@@ -78,6 +153,12 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 	}
 	if guidance != "" || has["get_finding_traffic"] || has["update_finding_report"] {
 		guidance += findingIDGuidance
+	}
+	for i, tool := range out {
+		switch tool.Name() {
+		case "report_finding", "update_finding_report":
+			out[i] = decorateFindingProof(tool)
+		}
 	}
 	return out, guidance
 }

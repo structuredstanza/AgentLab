@@ -42,6 +42,9 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "execbox" {
 		return runExecbox(os.Args[2:])
 	}
+	// Keep the startup credentials out of /proc/<pid>/environ. After the execbox
+	// dispatch so the bridge/supervisor children skip the re-exec.
+	server.SealProcessEnv()
 	var (
 		addr    = flag.String("addr", "127.0.0.1:8787", "HTTP listen address (default accepts local connections only; use :8787 to serve other hosts)")
 		dataDir = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
@@ -76,7 +79,7 @@ func run() int {
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
 
-	mgr, err := server.NewManager(*dataDir, *proxy)
+	mgr, err := server.NewManager(*dataDir, *proxy, server.WithSecrets())
 	if err != nil {
 		log.Fatalf("open stores: %v", err)
 	}
@@ -102,7 +105,7 @@ func run() int {
 		skillDir = abs
 	}
 	log.Printf("[config] Skill directory: %s", skillDir)
-	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir())
+	srv := server.New(ctx, mgr, skillDir, *dataDir, config.BaseDir(), server.WithSecretScrub())
 	srv.WarnIfExposed(*addr)
 	httpSrv := &http.Server{
 		Addr:              *addr,

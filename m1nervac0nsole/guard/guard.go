@@ -128,8 +128,27 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 // model-facing tool_result carries this framing.
 func systemBlockMessage(reason string) string {
 	return "[platform control - not target defense]This call was blocked by the platform. " +
-		"Reason: " + reason + ". This operation is forbidden."
+		"Reason: " + capModelReason(reason) + ". This operation is forbidden."
 }
+
+// maxModelReasonRunes bounds the deny reason handed back to the model. A rule or
+// judge message can be arbitrarily long (a model-written reason, a pasted
+// document); the stored audit row keeps it whole, only the tool result is cut.
+const maxModelReasonRunes = 4000
+
+// capModelReason truncates s to maxModelReasonRunes runes.
+func capModelReason(s string) string {
+	r := []rune(s)
+	if len(r) <= maxModelReasonRunes {
+		return s
+	}
+	return string(r[:maxModelReasonRunes]) + "... (reason truncated)"
+}
+
+// BlockMessage is systemBlockMessage for callers outside the agent hook, such
+// as the custom-tool test endpoint, so every refusal reads the same to whoever
+// runs the call.
+func BlockMessage(reason string) string { return systemBlockMessage(reason) }
 
 // block returns a refusal for the harness to hand back as the tool result.
 func (g *Guard) block(reason string) hook.Result {

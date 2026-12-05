@@ -283,6 +283,8 @@ export function KnowledgePane({ tasks, companies }: { tasks: Task[]; companies: 
     filters.taskId || 0,
     filters.from,
     filters.to,
+    filters.unused,
+    filters.disputed,
     filters.sort === "relevance" ? "" : filters.sort,
     filters.sort === "relevance" ? "" : filters.order,
   ].filter(Boolean).length;
@@ -453,6 +455,14 @@ export function KnowledgePane({ tasks, companies }: { tasks: Task[]; companies: 
                   ))}
                 </SelectContent>
               </Select>
+              <label className="flex items-center gap-1 text-xs">
+                <Checkbox checked={filters.unused} onCheckedChange={(v) => patchFilters({ unused: v === true })} />
+                {t("filter.unused")}
+              </label>
+              <label className="flex items-center gap-1 text-xs">
+                <Checkbox checked={filters.disputed} onCheckedChange={(v) => patchFilters({ disputed: v === true })} />
+                {t("filter.disputed")}
+              </label>
               <Input
                 className="h-8 w-32 text-xs"
                 type="date"
@@ -623,6 +633,11 @@ export function KnowledgePane({ tasks, companies }: { tasks: Task[]; companies: 
                             <Badge variant="outline" className="px-1 py-0 text-[10px]">
                               {entry.kind}
                             </Badge>
+                            {entry.disputed ? (
+                              <Badge variant="destructive" className="px-1 py-0 text-[10px]">
+                                {t("disputed")}
+                              </Badge>
+                            ) : null}
                             {entry.origin_task_id ? (
                               <span className="text-[10px] text-muted-foreground">#{entry.origin_task_id}</span>
                             ) : null}

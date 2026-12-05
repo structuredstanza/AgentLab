@@ -56,6 +56,8 @@ export default function NotifyPage() {
   const [globalSaving, setGlobalSaving] = React.useState(false);
   const [baseURL, setBaseURL] = React.useState("");
   const [digestMin, setDigestMin] = React.useState("");
+  const [summaryMax, setSummaryMax] = React.useState("");
+  const [assetsMax, setAssetsMax] = React.useState("");
 
   const load = React.useCallback(() => {
     api
@@ -64,6 +66,8 @@ export default function NotifyPage() {
         setMeta(m);
         setBaseURL(m.public_base_url);
         setDigestMin(m.digest_interval_min);
+        setSummaryMax(String(m.limits.summary_max_runes));
+        setAssetsMax(String(m.limits.assets_max_shown));
       })
       .catch((e) => toast.error(t("toast.loadConfigFailed", { msg: (e as Error).message })));
     // Failures loading the channel list must be reported: a silent failure would display as "there are no channels at all"
@@ -258,6 +262,15 @@ export default function NotifyPage() {
       const n = Number(digestMin);
       if (Number.isFinite(n) && n > 0) patch.notify_digest_interval_min = n;
       await api.setSettings(patch);
+      // A blank field keeps the stored limit; 0 means no truncation.
+      const limits: { summary_max_runes?: number; assets_max_shown?: number } = {};
+      if (summaryMax.trim() !== "" && Number.isFinite(Number(summaryMax))) {
+        limits.summary_max_runes = Number(summaryMax);
+      }
+      if (assetsMax.trim() !== "" && Number.isFinite(Number(assetsMax))) {
+        limits.assets_max_shown = Number(assetsMax);
+      }
+      if (Object.keys(limits).length > 0) await api.notifyPutLimits(limits);
       toast.success(t("toast.saved"));
       load();
     } catch (e) {
@@ -347,6 +360,34 @@ export default function NotifyPage() {
               onChange={(e) => setDigestMin(e.target.value)}
             />
             <p className="text-muted-foreground text-xs">{t("global.digestHint")}</p>
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="n-summary-max">{t("global.summaryMax")}</Label>
+            <Input
+              id="n-summary-max"
+              type="number"
+              min={0}
+              max={meta?.limits.summary_max_runes_cap ?? 4000}
+              value={summaryMax}
+              onChange={(e) => setSummaryMax(e.target.value)}
+            />
+            <p className="text-muted-foreground text-xs">
+              {t("global.summaryMaxHint", { max: meta?.limits.summary_max_runes_cap ?? 4000 })}
+            </p>
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="n-assets-max">{t("global.assetsMax")}</Label>
+            <Input
+              id="n-assets-max"
+              type="number"
+              min={0}
+              max={meta?.limits.assets_max_shown_cap ?? 50}
+              value={assetsMax}
+              onChange={(e) => setAssetsMax(e.target.value)}
+            />
+            <p className="text-muted-foreground text-xs">
+              {t("global.assetsMaxHint", { max: meta?.limits.assets_max_shown_cap ?? 50 })}
+            </p>
           </div>
           <div className="sm:col-span-2">
             <Button onClick={saveGlobal} disabled={globalSaving}>

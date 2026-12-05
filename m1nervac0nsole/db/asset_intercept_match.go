@@ -3,13 +3,58 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
+
+	"golang.org/x/net/idna"
 )
 
 // Matching/enforcement layer for asset intercept rules. asset_intercept.go only handles rule storage; this file is responsible for matching the
 // Match the domain/IP/URL of the "target asset" against the enabled rules. Provided for agent tools (add_intent, IP/URL
 // Called before insert_assets issues an intent / inserts assets; if matched, the operation is rejected.
+
+// CanonicalInterceptDomain canonicalizes one side of a domain comparison: trim,
+// lower-case, drop one trailing dot, and map to IDNA ASCII (a name IDNA cannot
+// map is compared as written). A rule stored as "Example.COM." must still match
+// "example.com", and a Unicode name must meet its punycode spelling.
+func CanonicalInterceptDomain(s string) string {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+	if d == "" {
+		return ""
+	}
+	if ascii, err := idna.Lookup.ToASCII(d); err == nil && ascii != "" {
+		return ascii
+	}
+	return d
+}
+
+// CanonicalInterceptIP canonicalizes one side of an IP comparison: IPv4-mapped
+// IPv6 addresses are unmapped and any zone is dropped, so "0:0:0:0:0:0:0:1"
+// and "::1" compare equal. ok is false when s is not an IP literal.
+func CanonicalInterceptIP(s string) (string, bool) {
+	a, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return "", false
+	}
+	return a.Unmap().WithZone("").String(), true
+}
+
+// CanonicalAssetRulePattern returns the form an asset rule pattern is stored in.
+// Domain and IP patterns are canonicalized so the rule matches every equivalent
+// spelling of the target; URL patterns are kept as written.
+func CanonicalAssetRulePattern(kind, pattern string) string {
+	p := strings.TrimSpace(pattern)
+	switch kind {
+	case "exact_domain", "fuzzy_domain":
+		return CanonicalInterceptDomain(p)
+	case "exact_ip", "fuzzy_ip":
+		if c, ok := CanonicalInterceptIP(p); ok {
+			return c
+		}
+	}
+	return p
+}
 
 // AssetInterceptKindLabel returns the display label for an asset rule kind.
 func AssetInterceptKindLabel(kind string) string {
@@ -42,6 +87,11 @@ func (r AssetInterceptRule) Reason() string {
 }
 
 // matchOne checks whether a single enabled rule matches the given domain/IP/URL candidate strings, and returns the specific value that matched.
+//
+// Domains and IPs are canonicalized on BOTH sides: the candidates come from the
+// intercept layer with its own spelling, and an operator rule can be stored with
+// any equivalent one (upper case, a trailing dot, a fully expanded IPv6
+// address). Comparing raw strings let such a block rule silently fail open.
 func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) {
 	p := strings.TrimSpace(r.Pattern)
 	if p == "" {
@@ -49,14 +99,22 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 	}
 	switch r.Kind {
 	case "exact_domain":
+		want := CanonicalInterceptDomain(p)
+		if want == "" {
+			return "", false
+		}
 		for _, d := range domains {
-			if strings.EqualFold(strings.TrimSpace(d), p) {
+			if CanonicalInterceptDomain(d) == want {
 				return d, true
 			}
 		}
 	case "exact_ip":
+		want, ok := CanonicalInterceptIP(p)
+		if !ok {
+			return "", false
+		}
 		for _, ip := range ips {
-			if strings.TrimSpace(ip) == p {
+			if got, ok := CanonicalInterceptIP(ip); ok && got == want {
 				return ip, true
 			}
 		}
@@ -67,15 +125,32 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "fuzzy_domain":
-		lp := strings.ToLower(p)
+		lp := CanonicalInterceptDomain(p)
+		if lp == "" {
+			return "", false
+		}
 		for _, d := range domains {
-			if d != "" && strings.Contains(strings.ToLower(d), lp) {
+			if cd := CanonicalInterceptDomain(d); cd != "" && strings.Contains(cd, lp) {
 				return d, true
 			}
 		}
 	case "fuzzy_ip":
+		// A substring of the address as written and of its canonical form, so
+		// "0:0:0:0:0:0:0:1" and "::0001" meet a "::1" rule. A pattern that is a
+		// whole address is canonicalized too; a partial one ("10.0.") is not.
+		lp := strings.ToLower(p)
+		if c, ok := CanonicalInterceptIP(p); ok {
+			lp = c
+		}
 		for _, ip := range ips {
-			if ip != "" && strings.Contains(ip, p) {
+			raw := strings.ToLower(strings.TrimSpace(ip))
+			if raw == "" {
+				continue
+			}
+			if strings.Contains(raw, lp) {
+				return ip, true
+			}
+			if c, ok := CanonicalInterceptIP(raw); ok && strings.Contains(c, lp) {
 				return ip, true
 			}
 		}
@@ -92,7 +167,8 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			return "", false
 		}
 		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
+			// Canonical first: net.ParseIP refuses a zone-qualified address.
+			if c, ok := CanonicalInterceptIP(ip); ok && ipnet.Contains(net.ParseIP(c)) {
 				return ip, true
 			}
 		}

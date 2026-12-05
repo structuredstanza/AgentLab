@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,6 +64,7 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if t == nil {
 				return actool.Errorf("Error: task not found"), nil
 			}
+			q = askOperatorScopeNote(t.Goal, q)
 			// A late answer for exactly this question is the operator's reply to
 			// a previous attempt: hand it over before asking again.
 			if askID, answer, ok := s.asks.takeLate(taskID, ri.IntentID, q); ok {
@@ -93,6 +95,12 @@ func (s *Server) toolAskOperator() actool.CoreTool {
 			if answer, ok := s.asks.wait(wctx, ask); ok {
 				return actool.Text(askOperatorAnswer(ask.id, answer)), nil
 			}
+			// Still unanswered: free the worker slot. The intent parks as paused
+			// (waiting on the operator) instead of the model deciding what to do.
+			// A task being stopped is not a timeout and must not park anything.
+			if ctx.Err() == nil && s.engine != nil {
+				s.engine.ParkIntentForOperator(taskID, ri.IntentID)
+			}
 			return actool.Text(askOperatorPending(ask.id)), nil
 		})
 }
@@ -119,11 +127,26 @@ func (s *Server) toolReportBlocked() actool.CoreTool {
 		objSchema(map[string]any{
 			"reason":          strParam("Why the engagement cannot continue, concretely: what was tried, what came back, and why no intent can advance it."),
 			"operator_action": strParam("The decision, clarification, or existing authorized evidence needed before resuming. Do not request commands or other workarounds for the block."),
+			"unblock_probe": map[string]any{
+				"type":        "object",
+				"description": "Optional: a TCP listener whose coming up means the block is gone (auto_resume_probe must be on). Validated against this task's authorized scope before it is stored; an out-of-scope destination is refused.",
+				"properties": map[string]any{
+					"kind": strParam("Probe kind; only \"tcp\" is accepted."),
+					"host": strParam("Hostname or IP address to dial."),
+					"port": map[string]any{"type": "integer", "description": "TCP port (1-65535)."},
+				},
+				"required": []string{"kind", "host", "port"},
+			},
 		}, "reason", "operator_action"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Reason         string `json:"reason"`
 				OperatorAction string `json:"operator_action"`
+				UnblockProbe   *struct {
+					Kind string `json:"kind"`
+					Host string `json:"host"`
+					Port int    `json:"port"`
+				} `json:"unblock_probe"`
 			}
 			_ = json.Unmarshal(in, &a)
 			reason := s.redactProviderCredentials(strings.TrimSpace(a.Reason))
@@ -144,6 +167,20 @@ func (s *Server) toolReportBlocked() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
+			// An unusable or out-of-scope probe is refused before the task is
+			// parked, so a bad condition never leaves the task blocked on a
+			// probe the policy would never let the engine dial.
+			var probe *db.UnblockProbe
+			if a.UnblockProbe != nil {
+				p, ok := validUnblockProbe(a.UnblockProbe.Kind, a.UnblockProbe.Host, a.UnblockProbe.Port)
+				if !ok {
+					return actool.Errorf("Error: unblock_probe must be {kind:\"tcp\", host, port 1-65535}"), nil
+				}
+				if _, dec := s.unblockProbeAddrs(ctx, ri.TaskID, p); !dec.Allow {
+					return actool.Errorf("Error: unblock_probe refused by the task's authorized scope: " + dec.Reason), nil
+				}
+				probe = &p
+			}
 			// Stop the loops exactly like a task pause, BEFORE the block is
 			// persisted: needs_operator is not terminal, so a crash between the
 			// two writes must leave an ordinary paused task (resumable) rather
@@ -152,7 +189,7 @@ func (s *Server) toolReportBlocked() actool.CoreTool {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			// The status line shows only blocked_reason, so it must carry the action that resumes the task.
-			if err := s.m.PG().SetNeedsOperator(n, reason+" | Operator action: "+action); err != nil {
+			if err := s.m.PG().SetNeedsOperatorProbe(n, reason+" | Operator action: "+action, probe); err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			// The reason lives in PostgreSQL; the live handle carries status only,
@@ -229,24 +266,44 @@ func stageAskOperatorImage(dataDir, taskID, src string) ([]chatAttachment, error
 	if !askOperatorImageExt[ext] {
 		return nil, fmt.Errorf("image_path must be a png/jpg/jpeg/webp/gif file, got %q", filepath.Base(src))
 	}
-	st, err := os.Stat(src)
+	taskDir := filepath.Join(dataDir, "tasks", taskID)
+	if err := os.MkdirAll(taskDir, 0o700); err != nil {
+		return nil, err
+	}
+	// Confine reads to the caller's run directory: an absolute path may name
+	// anything on the host, and a symlink inside the directory may point out.
+	root, err := os.OpenRoot(taskDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel, err := taskRelativeImagePath(taskDir, src)
+	if err != nil {
+		return nil, err
+	}
+	st, err := root.Lstat(rel)
 	if err != nil {
 		return nil, fmt.Errorf("image not readable: %v", err)
+	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("image_path must not be a symlink")
+	}
+	if !st.Mode().IsRegular() {
+		return nil, fmt.Errorf("image_path must be a regular file")
 	}
 	if st.Size() > askOperatorMaxImage {
 		return nil, fmt.Errorf("image too large (%s, max 10MB)", humanBytes(st.Size()))
 	}
-	dir := filepath.Join(dataDir, "tasks", taskID, "uploads")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := root.MkdirAll("uploads", 0o700); err != nil {
 		return nil, err
 	}
 	name := fmt.Sprintf("ask-operator-%d%s", time.Now().Unix(), ext)
-	in, err := os.Open(src)
+	in, err := root.Open(rel)
 	if err != nil {
 		return nil, err
 	}
 	defer in.Close()
-	out, err := os.Create(filepath.Join(dir, name))
+	out, err := root.OpenFile(filepath.Join("uploads", name), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -255,4 +312,81 @@ func stageAskOperatorImage(dataDir, taskID, src string) ([]chatAttachment, error
 		return nil, err
 	}
 	return []chatAttachment{{Name: name, Path: "uploads/" + name, Size: st.Size()}}, nil
+}
+
+// taskRelativeImagePath turns src into a path relative to the task directory,
+// refusing anything that resolves outside it.
+func taskRelativeImagePath(taskDir, src string) (string, error) {
+	rel := src
+	if filepath.IsAbs(src) {
+		var err error
+		rel, err = filepath.Rel(taskDir, filepath.Clean(src))
+		if err != nil {
+			return "", fmt.Errorf("image_path must be inside the task workspace")
+		}
+	}
+	rel = filepath.Clean(rel)
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("image_path must be inside the task workspace")
+	}
+	return rel, nil
+}
+
+// askOperatorScopeNote tags a question that names a host outside the task goal
+// targets, so the operator sees the mismatch next to the ask. It is advisory:
+// the ask still goes through.
+func askOperatorScopeNote(goal, question string) string {
+	goalHosts := targetHostsIn(goal)
+	if len(goalHosts) == 0 {
+		return question
+	}
+	seen := map[string]bool{}
+	var notes []string
+	for _, host := range targetHostsIn(question) {
+		if seen[host] {
+			continue
+		}
+		seen[host] = true
+		inGoal := false
+		for _, g := range goalHosts {
+			if host == g || strings.HasSuffix(host, "."+g) {
+				inGoal = true
+				break
+			}
+		}
+		if !inGoal {
+			notes = append(notes, host)
+		}
+	}
+	if len(notes) == 0 {
+		return question
+	}
+	return question + "\n\n[scope note: this question names hosts outside the task goal targets: " + strings.Join(notes, ", ") + "]"
+}
+
+func targetHostsIn(text string) []string {
+	var hosts []string
+	for _, m := range reURL.FindAllString(text, -1) {
+		if u, err := url.Parse(trimURLTail(m)); err == nil && u.Hostname() != "" {
+			hosts = append(hosts, strings.ToLower(u.Hostname()))
+		}
+	}
+	for _, m := range reIPPort.FindAllStringSubmatch(text, -1) {
+		hosts = append(hosts, m[1])
+	}
+	spans := reURL.FindAllString(text, -1)
+	for _, m := range reDomain.FindAllStringSubmatch(text, -1) {
+		host := strings.ToLower(m[1])
+		skip := false
+		for _, s := range spans {
+			if strings.Contains(strings.ToLower(s), host) {
+				skip = true
+				break
+			}
+		}
+		if !skip {
+			hosts = append(hosts, host)
+		}
+	}
+	return hosts
 }

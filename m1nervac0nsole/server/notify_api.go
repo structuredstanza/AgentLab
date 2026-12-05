@@ -160,10 +160,64 @@ func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
 		"enabled":             pg.GetBool(settingNotifyEnabled, true),
 		"public_base_url":     baseURL,
 		"digest_interval_min": digest,
+		"limits": map[string]any{
+			"summary_max_runes":     settingInt(pg, settingNotifySummaryMaxRunes, notifyDefaultSummaryRunes),
+			"assets_max_shown":      settingInt(pg, settingNotifyAssetsMaxShown, notifyDefaultAssetsShown),
+			"summary_max_runes_cap": notifySummaryMaxRunesCap,
+			"assets_max_shown_cap":  notifyAssetsMaxShownCap,
+		},
 		"defaults": map[string]any{
 			"digest_interval_min": notifyDefaultDigestMinutes,
+			"summary_max_runes":   notifyDefaultSummaryRunes,
+			"assets_max_shown":    notifyDefaultAssetsShown,
 		},
 		"stats": stats,
+	})
+}
+
+// notifyPutLimits serves PUT /api/notify/limits: the per-message render caps.
+// Body {"summary_max_runes": int, "assets_max_shown": int}; an omitted field
+// keeps its stored value, 0 means no truncation, and a value outside
+// [0, cap] is a 400. A partial body is not an error (the UI may edit one field).
+func (s *Server) notifyPutLimits(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var req struct {
+		SummaryMaxRunes *int `json:"summary_max_runes"`
+		AssetsMaxShown  *int `json:"assets_max_shown"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, notifyErrBadJSON+err.Error())
+		return
+	}
+	if req.SummaryMaxRunes != nil {
+		v := *req.SummaryMaxRunes
+		if v < 0 || v > notifySummaryMaxRunesCap {
+			writeErr(w, 400, "summary_max_runes must be between 0 and 4000")
+			return
+		}
+		if err := pg.SetSetting(settingNotifySummaryMaxRunes, strconv.Itoa(v)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AssetsMaxShown != nil {
+		v := *req.AssetsMaxShown
+		if v < 0 || v > notifyAssetsMaxShownCap {
+			writeErr(w, 400, "assets_max_shown must be between 0 and 50")
+			return
+		}
+		if err := pg.SetSetting(settingNotifyAssetsMaxShown, strconv.Itoa(v)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	limits := notifyLimitsFromSettings(pg)
+	writeJSON(w, 200, map[string]any{
+		"summary_max_runes": limits.SummaryRunes,
+		"assets_max_shown":  limits.AssetsShown,
 	})
 }
 

@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/useragent"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path"
@@ -27,6 +29,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/agent"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/nativeproxy"
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/netpolicy"
 	"github.com/structuredstanza/norma/llm"
 	"github.com/structuredstanza/norma/skill"
 )
@@ -1692,22 +1695,24 @@ func skillRelPath(file string) (string, string) {
 
 // walkSkillFiles returns all files under root (relative to root), sorted,
 // including files in subdirectories (scripts/, references/, assets/, etc.).
-// walkSkillFiles returns all entries under root relative to root.
 // Directories are included with a trailing "/" so the frontend can distinguish
 // them from files and render empty folders in the tree.
-func walkSkillFiles(root string) ([]string, error) {
+func walkSkillFiles(root string) ([]string, error) { return walkSkillFilesFS(os.DirFS(root), ".") }
+
+// walkSkillFilesFS lists every entry under dir in fsys, relative to dir.
+// Walking a rooted FS does not follow a symlinked directory out of the tree.
+func walkSkillFilesFS(fsys fs.FS, dir string) ([]string, error) {
 	var entries []string
-	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+	err := fs.WalkDir(fsys, dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil // skip unreadable entries
 		}
-		rel, relErr := filepath.Rel(root, path)
-		if relErr != nil || rel == "." {
+		rel := strings.TrimPrefix(strings.TrimPrefix(p, dir), "/")
+		if rel == "" || rel == "." {
 			return nil
 		}
 		// Normalize to '/' so the frontend can round-trip these paths back through
 		// skillRelPath (which only accepts '/'), even on Windows.
-		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
 		} else {
@@ -1724,14 +1729,23 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	dirPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(dirPath); os.IsNotExist(err) {
-		writeErr(w, 404, "skill not found")
-		return
-	}
-	files, err := walkSkillFiles(dirPath)
+	root, err := os.OpenRoot(s.skillDir)
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	defer root.Close()
+	if _, err := root.Stat(name); err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "skill not found")
+		} else {
+			writeErr(w, 400, err.Error())
+		}
+		return
+	}
+	files, err := walkSkillFilesFS(root.FS(), name)
+	if err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if files == nil {
@@ -1751,13 +1765,19 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	root, err := os.OpenRoot(s.skillDir)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.Join(name, file))
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
 	}
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		writeErr(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"content": string(data), "file": file})
@@ -1784,19 +1804,28 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	skillPath := filepath.Join(s.skillDir, name)
-	if _, err := os.Stat(skillPath); os.IsNotExist(err) {
-		writeErr(w, 404, "skill not found")
+	root, err := os.OpenRoot(s.skillDir)
+	if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
-	fullPath := filepath.Join(skillPath, file)
+	defer root.Close()
+	if _, err := root.Stat(name); err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "skill not found")
+		} else {
+			writeErr(w, 400, err.Error())
+		}
+		return
+	}
+	rel := filepath.Join(name, file)
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	if err := root.MkdirAll(filepath.Dir(rel), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.WriteFile(fullPath, []byte(body.Content), 0o644); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := root.WriteFile(rel, []byte(body.Content), 0o644); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
@@ -1843,13 +1872,23 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
-		writeErr(w, 404, "not found")
+	root, err := os.OpenRoot(s.skillDir)
+	if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.RemoveAll(fullPath); err != nil {
-		writeErr(w, 500, err.Error())
+	defer root.Close()
+	rel := filepath.Join(name, file)
+	if _, err := root.Lstat(rel); err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "not found")
+		} else {
+			writeErr(w, 400, err.Error())
+		}
+		return
+	}
+	if err := root.RemoveAll(rel); err != nil {
+		writeErr(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": file})
@@ -1931,6 +1970,26 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 
 // ---------- llm profiles ----------
 
+// normalizeProfileUserAgent validates a profile's HTTP User-Agent: trimmed,
+// non-empty values are at most 256 bytes and carry no control characters, so a
+// stored value is always a legal header and can never inject a second header.
+// Empty means the shared client identity.
+func normalizeProfileUserAgent(raw string) (string, error) {
+	ua := strings.TrimSpace(raw)
+	if ua == "" {
+		return "", nil
+	}
+	if len(ua) > 256 {
+		return "", errors.New("user_agent must be at most 256 bytes")
+	}
+	for i := range len(ua) {
+		if ua[i] < 0x20 || ua[i] == 0x7f {
+			return "", errors.New("user_agent must not contain control characters")
+		}
+	}
+	return ua, nil
+}
+
 func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
 	if pg == nil {
@@ -1981,6 +2040,12 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
+	ua, err := normalizeProfileUserAgent(p.UserAgent)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	p.UserAgent = ua
 	if p.AuthMethod == "" {
 		p.AuthMethod = "api_key"
 	}
@@ -2021,13 +2086,26 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.AuthMethod != "api_key" {
-		// The native proxy owns endpoint, proxy, and session headers for subscription profiles; reject them rather than store or drop them silently.
-		if p.APIKey != "" || p.BaseURL != "" || p.Proxy != "" || p.SessionHeaderKey != "" {
-			writeErr(w, 400, "Native subscription profiles cannot set api_key, base_url, proxy, or session_header_key")
+		// The native proxy owns endpoint, proxy, session headers and the request
+		// identity for subscription profiles; reject them rather than store or
+		// drop them silently.
+		if p.APIKey != "" || p.BaseURL != "" || p.Proxy != "" || p.SessionHeaderKey != "" || p.UserAgent != "" {
+			writeErr(w, 400, "Native subscription profiles cannot set api_key, base_url, proxy, session_header_key, or user_agent")
 			return
 		}
 		p.APIKeyHint = ""
 		p.Retry = db.RetryOverride{}
+	}
+	// The profile's key and every model request leave for base_url through
+	// proxy, so neither may name a reserved destination (loopback excepted).
+	for _, endpoint := range []string{p.BaseURL, p.Proxy} {
+		if strings.TrimSpace(endpoint) == "" {
+			continue
+		}
+		if err := reservedLLMEndpoint(endpoint); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 	}
 	// Output cap: negative values are meaningless and are reset to zero (= do not send this field). The field-name switch is only useful for Chat Completions;
 	// anthropic and openai-responses each hard-code their own field names, so storing it would only mislead later readers,
@@ -2326,6 +2404,33 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, s.llmPoolStatus())
 }
 
+// reservedLLMEndpoint refuses a provider endpoint or proxy that points at a host
+// the model transport must not reach: the app's own host, private and link-local
+// ranges, or cloud metadata. Loopback stays allowed (the Ollama default and a
+// local proxy are legitimate), every other reserved destination is not. Only the
+// static host is checked; a public name that resolves into a reserved range is
+// outside what a pre-flight check can see.
+func reservedLLMEndpoint(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("endpoint %q is not a URL with a host", raw)
+	}
+	host := strings.ToLower(u.Hostname())
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i] // IPv6 zone
+	}
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return nil
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.IsLoopback() {
+		return nil
+	}
+	if dec := netpolicy.Decide(netpolicy.PurposeResearch, netpolicy.State{}, netpolicy.Destination{Host: host}, nil); !dec.Allow {
+		return fmt.Errorf("endpoint %s is refused: %s", host, dec.Reason)
+	}
+	return nil
+}
+
 // pgListModels fetches available models from the provider's API endpoint.
 // Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
 // Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
@@ -2396,6 +2501,18 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]any{"ok": true, "models": items})
 		return
+	}
+	// The request carries the key, so refuse a destination on a reserved host
+	// before anything is sent (checked before the key validation so the reason
+	// names the real problem).
+	for _, endpoint := range []string{baseURL, req.Proxy} {
+		if strings.TrimSpace(endpoint) == "" {
+			continue
+		}
+		if err := reservedLLMEndpoint(endpoint); err != nil {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
 	}
 	if apiKey == "" && provider != "ollama" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": errMgmtNoAPIKey})

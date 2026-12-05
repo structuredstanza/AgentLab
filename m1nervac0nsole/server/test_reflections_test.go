@@ -324,3 +324,63 @@ func TestGraduateReflectionHandler(t *testing.T) {
 		t.Fatalf("missing reflection status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+// TestDeriveTaskReflectionsHandler: the one-shot repair derives the finished
+// intents' reflections from rows that already exist, reports how many it
+// created, and a second call creates nothing.
+func TestDeriveTaskReflectionsHandler(t *testing.T) {
+	s, taskID, _ := reflectionServer(t)
+	tk, err := s.m.PG().GetTask(taskID)
+	if err != nil || tk == nil {
+		t.Fatalf("task %d: %v", taskID, err)
+	}
+	es := s.m.PG().Exploration(tk.ExplorationID)
+	intent, err := es.AddIntent(map[string]any{"summary": "no yield"}, 1, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 8 {
+		if _, err := es.AppendActivity(db.Activity{
+			NodeID: &intent, Kind: "tool_use", Tool: "Read", Summary: "Read file " + strconv.Itoa(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := es.AppendActivity(db.Activity{
+			NodeID: &intent, Kind: "tool_result", Tool: "Read", Summary: "content " + strconv.Itoa(i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := es.SetIntentState(intent, "stopped"); err != nil {
+		t.Fatal(err)
+	}
+
+	derive := func(pathID string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/tasks/"+pathID+"/reflections/derive", nil)
+		req.SetPathValue("id", pathID)
+		rec := httptest.NewRecorder()
+		s.deriveTaskReflections(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	code, out := derive(strconv.FormatInt(taskID, 10))
+	if code != http.StatusOK {
+		t.Fatalf("derive status=%d body=%v", code, out)
+	}
+	if out["intents"] != float64(1) || out["task_reflections"] != float64(0) {
+		t.Fatalf("first derive = %v, want intents 1 / task_reflections 0", out)
+	}
+	code, out = derive(strconv.FormatInt(taskID, 10))
+	if code != http.StatusOK || out["intents"] != float64(0) || out["task_reflections"] != float64(0) {
+		t.Fatalf("second derive = %d %v, want 200 with 0/0", code, out)
+	}
+	if code, _ := derive("999999999"); code != http.StatusNotFound {
+		t.Fatalf("missing task derive status=%d", code)
+	}
+	if code, _ := derive("abc"); code != http.StatusBadRequest {
+		t.Fatalf("invalid task derive status=%d", code)
+	}
+}

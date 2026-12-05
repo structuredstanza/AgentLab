@@ -59,6 +59,8 @@ export function knowledgeQuery(q: KnowledgeQuery = {}): string {
   setID(sp, "origin_task_id", q.origin_task_id);
   setID(sp, "company_id", q.company_id);
   setID(sp, "task_id", q.task_id);
+  if (q.unused) sp.set("unused", "1");
+  if (q.disputed) sp.set("disputed", "1");
   setIf(sp, "sort", q.sort);
   setIf(sp, "order", q.order);
   sp.set("limit", String(clampLimit(q.limit)));
@@ -96,6 +98,8 @@ export interface KnowledgeFilters {
   taskId: number;
   from: string;
   to: string;
+  unused: boolean;
+  disputed: boolean;
   sort: KnowledgeSort | "relevance";
   order: "asc" | "desc";
 }
@@ -112,6 +116,8 @@ export const EMPTY_KNOWLEDGE_FILTERS: KnowledgeFilters = {
   taskId: 0,
   from: "",
   to: "",
+  unused: false,
+  disputed: false,
   sort: "relevance",
   order: "desc",
 };
@@ -131,6 +137,8 @@ export function knowledgeQueryOf(f: KnowledgeFilters, page: number, pageSize: nu
     task_id: f.taskId || null,
     created_after: dayBound(f.from, false),
     created_before: dayBound(f.to, true),
+    unused: f.unused,
+    disputed: f.disputed,
     sort: f.sort === "relevance" ? undefined : f.sort,
     order: f.sort === "relevance" ? undefined : f.order,
     limit: pageSize,

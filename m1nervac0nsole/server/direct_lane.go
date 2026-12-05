@@ -59,8 +59,8 @@ func directLaneSnapshot(pg *db.DB, ctx context.Context, sess netpolicy.Session) 
 	if sess.Purpose != netpolicy.PurposeTesting || sess.TaskID <= 0 {
 		return nil, nil
 	}
-	var proxy string
-	if err := pg.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM settings WHERE key='global_proxy'),'')`).Scan(&proxy); err != nil {
+	proxy, _, err := pg.GetSetting("global_proxy")
+	if err != nil {
 		return nil, fmt.Errorf("direct lane exit policy: %w", err)
 	}
 	if strings.TrimSpace(proxy) != "" {
@@ -77,27 +77,20 @@ func directLaneSnapshot(pg *db.DB, ctx context.Context, sess netpolicy.Session) 
 	if err != nil {
 		return nil, err
 	}
-	rows, err := pg.QueryContext(ctx, `
-SELECT DISTINCT ON (endpoint) name, endpoint
-FROM llm_profiles, LATERAL (VALUES (base_url), (proxy)) AS endpoints(endpoint)
-WHERE COALESCE(endpoint, '') <> ''
-ORDER BY endpoint, id`)
+	profiles, err := pg.ListProfiles()
 	if err != nil {
 		return nil, fmt.Errorf("direct lane provider endpoints: %w", err)
 	}
 	var endpoints []directLaneEndpoint
-	for rows.Next() {
-		var endpoint directLaneEndpoint
-		if err := rows.Scan(&endpoint.profile, &endpoint.raw); err != nil {
-			rows.Close()
-			return nil, err
+	seen := map[string]bool{}
+	for _, p := range profiles {
+		for _, raw := range []string{p.BaseURL, p.Proxy} {
+			if raw == "" || seen[raw] {
+				continue
+			}
+			seen[raw] = true
+			endpoints = append(endpoints, directLaneEndpoint{profile: p.Name, raw: raw})
 		}
-		endpoints = append(endpoints, endpoint)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
 	}
 	deny, err := directLaneDeny(ctx, endpoints, net.DefaultResolver.LookupHost)
 	if err != nil {

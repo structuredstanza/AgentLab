@@ -294,7 +294,10 @@
   },
   "taskDetail": {
     "blocked": {
-      "reason": "Waiting on you: {reason}"
+      "reason": "Waiting on you: {reason}",
+      "parked": "Paused for operator input. This task is not complete.",
+      "goals": "{met}/{total} goals met",
+      "intents": "{count, plural, one {# intent running} other {# intents running}}"
     },
     "report": {
       "title": "Penetration Test Report (Markdown)",
@@ -304,7 +307,25 @@
       "retry": "Retry",
       "empty": "No report available",
       "copySuccess": "Markdown copied",
-      "copyError": "Copy failed. Select the text manually and copy it"
+      "copyError": "Copy failed. Select the text manually and copy it",
+      "artifactTitle": "Generated report artifact",
+      "artifactEmpty": "No report artifact was generated for this task.",
+      "artifactLoadError": "Could not load the report artifact.",
+      "download": "Download .md",
+      "coverageTitle": "Coverage ledger",
+      "coverageEmpty": "No coverage rows recorded for this task.",
+      "coverageLoadError": "Could not load the coverage ledger.",
+      "coverageTarget": "Target",
+      "coverageTechnique": "Technique",
+      "coverageOutcome": "Outcome",
+      "coverageNote": "Note",
+      "coverageTime": "Recorded",
+      "coverageOutcomeKind": {
+        "tested": "Tested",
+        "not_applicable": "Not applicable",
+        "blocked": "Blocked",
+        "skipped": "Skipped"
+      }
     },
     "findings": {
       "columnFinding": "Finding",
@@ -944,7 +965,9 @@
       "source": "Verdict source",
       "clear": "Clear filters",
       "statusAll": "All statuses",
-      "sourceAll": "All sources"
+      "sourceAll": "All sources",
+      "decidedBy": "Decided by",
+      "decidedByAll": "Any actor"
     },
     "status": {
       "pending": "Pending",
@@ -956,6 +979,31 @@
       "model": "Model verdict",
       "rule": "Rule verdict",
       "unknown": "Unknown source"
+    },
+    "risk": {
+      "level": "{level} risk · {score}",
+      "low": "Low",
+      "medium": "Medium",
+      "high": "High",
+      "noReasons": "No risk signal matched"
+    },
+    "batch": {
+      "selected": "{count} selected",
+      "selectAll": "Select every pending approval on this page",
+      "selectRow": "Select approval #{id}",
+      "allow": "Allow selected",
+      "deny": "Deny selected",
+      "clear": "Clear selection",
+      "allowed": "{decided} allowed, {failed} failed",
+      "denied": "{decided} denied, {failed} failed"
+    },
+    "decidedByLabel": "Decided by",
+    "decidedBy": {
+      "human": "Human",
+      "rule": "Rule",
+      "model": "Model",
+      "system": "System",
+      "unknown": "Unknown"
     },
     "pendingSection": "Awaiting action ({count})",
     "pendingHint": "Expand, then allow or deny",
@@ -973,7 +1021,8 @@
       "source": "Source",
       "matchRule": "Matched rule",
       "params": "Parameters",
-      "status": "Status"
+      "status": "Status",
+      "decidedBy": "Decided by"
     },
     "row": {
       "toggleAria": "Approval #{id} {action}"
@@ -1195,6 +1244,7 @@
     "tools": {
       "desc": "Select the built-in tools to bind to this agent.",
       "trafficBadge": "Traffic",
+      "knowledgeBadge": "Knowledge",
       "disabledBadge": "Disabled",
       "needCapture": "Traffic capture must be enabled",
       "none": "(no tools)"
@@ -1414,7 +1464,12 @@
       "resumed": "Intent #{id} resumed",
       "cancelled": "Intent #{id} cancelled",
       "messageSent": "Message sent to intent #{id}",
-      "actionFailed": "Action failed: {msg}"
+      "actionFailed": "Action failed: {msg}",
+      "ask": "Ask about this intent",
+      "askTitle": "Read-only Q&A",
+      "askHint": "From this intent's captured context. It never messages the worker or runs tools.",
+      "askUnavailable": "Available after this intent's first model turn",
+      "askLabel": "Intent #{id} context"
     },
     "lineage": {
       "empty": "No path to show (there are no exploration nodes linked to this finding, or the task was deleted).",
@@ -1474,6 +1529,17 @@
       "severity": "By severity",
       "time": "By time"
     },
+    "verification": {
+      "unverified": "Unverified",
+      "verified": "Verified",
+      "failed": "Verification failed",
+      "all": "Any verification",
+      "filterLabel": "Verification"
+    },
+    "bulk": {
+      "statusLabel": "Set selected status",
+      "apply": "Apply to {count}"
+    },
     "selectedCount": "{count} selected",
     "export": "Export",
     "selectAllPage": "Select all on current page",
@@ -1525,6 +1591,8 @@
       "exportFailed": "Export failed: {error}",
       "assetTreeFailed": "Failed to load asset tree: {error}",
       "marked": "Marked as \"{label}\"",
+      "bulkUpdated": "Updated {count} vulnerabilities",
+      "bulkFailed": "Bulk update failed: {error}",
       "updateFailed": "Update failed: {error}",
       "saved": "Saved",
       "saveFailed": "Save failed: {error}",
@@ -1606,12 +1674,39 @@
       "statusTitle": "Status",
       "fieldId": "Vulnerability ID",
       "fieldSeverity": "Severity",
-      "fieldStatus": "Status",
+      "fieldStatus": "Review status",
+      "fieldRecordedBy": "Recorded by",
+      "recordedByUnknown": "Not recorded",
+      "evidenceInline": "Inline evidence",
+      "fieldEvidenceMetadata": "Evidence metadata",
+      "evidenceMetadataPresent": "Recorded on server",
+      "evidenceMetadataAbsent": "None recorded",
       "fieldType": "Vulnerability type",
       "fieldAssets": "Related assets",
       "fieldTask": "Task",
       "taskDeleted": "— (task deleted)",
       "fieldTime": "Discovered at",
+      "fieldVerification": "Verification",
+      "fieldReportState": "Report state",
+      "duplicateOf": "Duplicate of",
+      "verificationTitle": "Proof verification",
+      "fieldPoe": "Proof-of-exploitation level",
+      "evidenceQuotes": "Matched proof lines",
+      "counterevidence": "Counterevidence",
+      "confidenceRationale": "Confidence rationale",
+      "poe": {
+        "0": " · no proof",
+        "1": " · error, timing or response variation",
+        "2": " · structural manipulation",
+        "3": " · actual data extracted",
+        "4": " · critical impact"
+      },
+      "reportState": {
+        "none": "Not generated",
+        "draft": "Draft",
+        "final": "Final",
+        "stale": "Stale"
+      },
       "severityChanged": "Severity changed to \"{label}\"",
       "statusChanged": "Status changed to \"{label}\""
     },
@@ -1803,6 +1898,13 @@
       "rules": "Interception rules",
       "model": "Model settings"
     },
+    "packs": {
+      "title": "Rule packs",
+      "hint": "Curated allow rules, shipped disabled. Enabling a pack allows only what its card lists; deny and ask rules still win.",
+      "toggle": "Enable {name} rule pack",
+      "ruleCount": "{count} rules",
+      "loadFailed": "Failed to load rule packs"
+    },
     "rules": {
       "priorityHint": "Matched one at a time by priority (higher number first); the first rule to match is applied",
       "add": "Add rule",
@@ -1907,6 +2009,10 @@
       "promptPlaceholder": "Leave empty to use the built-in template",
       "charCount": "{count} characters",
       "modelAndPolicy": "Judgment model and policy",
+      "modeLabel": "Judge mode",
+      "modeClosed": "Closed questions (code decides)",
+      "modeFreeform": "Freeform (model decides)",
+      "modeHint": "Closed: the model answers a fixed set of questions and the code makes the allow / ask / deny decision. Freeform: the model returns the decision itself.",
       "approvalModel": "Approval model",
       "followActive": "Follow active setting",
       "judgeTimeout": "Model judgment timeout (seconds)",
@@ -2199,6 +2305,7 @@
     "noDescription": "(no description)",
     "noBoundAgents": "(no bound agents)",
     "trafficGatedNote": "This tool depends on <b>traffic capture</b>. You must first enable traffic capture in \"System settings\" before you can bind it to an agent and enable it.",
+    "knowledgeNote": "Read-only knowledge lookup: answers ATT&CK / WSTG / CWE questions for the planner and worker. It needs no capture switch and no credential.",
     "bindAgentLabel": "Agent binding (determines which agents get this tool)",
     "bindAgentShort": "Agent binding",
     "noAgents": "(no agents)",
@@ -2987,6 +3094,10 @@
       "purgeTitle": "Delete all traffic and compact storage",
       "purgeEmptyTitle": "No traffic records currently",
       "purgeAll": "Purge all",
+      "importHar": "Import HAR",
+      "exportSelected": "Export selected",
+      "exportFiltered": "Export filtered",
+      "rewriteRules": "Rewrite rules",
       "search": "Search all (URL / method / type / status code…)",
       "method": "Method",
       "allMethods": "All methods"
@@ -3020,13 +3131,109 @@
     "detail": {
       "request": "Request",
       "response": "Response",
+      "replay": "Replay",
+      "stream": "Messages",
       "loadingMsg": "Loading message…",
       "loadFailed": "(Unable to load message)"
+    },
+    "har": {
+      "title": "Import HAR",
+      "desc": "Imports a HAR 1.2 document into the traffic store. Every entry's host is checked against the selected task's scope, so a refused entry is reported instead of stored.",
+      "taskLabel": "Owning task (required)",
+      "taskPlaceholder": "Select a task…",
+      "taskHint": "The task supplies the netpolicy session the imported hosts are authorized against.",
+      "noTasks": "No tasks exist yet; create one before importing.",
+      "tasksFailed": "Could not load the task list",
+      "fileLabel": "HAR file",
+      "fileSelected": "Selected: {name}",
+      "readFailed": "Could not read the selected file",
+      "import": "Import",
+      "importing": "Importing…",
+      "close": "Close",
+      "imported": "{count} imported",
+      "skipped": "{count} skipped",
+      "failed": "{count} failed",
+      "truncated": "The import hit its entry or size cap; the rest of the document was not read."
+    },
+    "replay": {
+      "taskLabel": "Replay under task (required)",
+      "taskPlaceholder": "Select a task…",
+      "taskHint": "The request goes through the recorder under this task's session; a destination outside its scope is refused.",
+      "run": "Replay",
+      "running": "Replaying…",
+      "failed": "Replay failed",
+      "scopeRefused": "Refused by scope: {error}",
+      "statusLabel": "Status",
+      "durationLabel": "Duration",
+      "headersLabel": "Response headers",
+      "rawLabel": "Response body",
+      "truncated": "Body truncated"
+    },
+    "stream": {
+      "directionLabel": "Direction",
+      "directionAll": "Both directions",
+      "directionC2s": "Client → server",
+      "directionS2c": "Server → client",
+      "directionC2sShort": "C2S",
+      "directionS2cShort": "S2C",
+      "count": "{count} messages",
+      "loading": "Loading messages…",
+      "empty": "No messages in this direction (or this exchange is not a WebSocket transcript).",
+      "colSeq": "Seq",
+      "colDirection": "Dir",
+      "colKind": "Kind",
+      "colType": "Type / close",
+      "colSize": "Size"
+    },
+    "rewrite": {
+      "title": "Capture rewrite rules",
+      "desc": "A rule edits a matching request before the recorder forwards it; no enabled rule means no rewriting.",
+      "disabledNote": "New rules are created disabled. Flip the switch to apply one.",
+      "markerNote": "A rewritten exchange carries X-M1nervac0nsole-Rewrite in its stored response head, so it is never mistaken for the target's answer.",
+      "add": "Add rule",
+      "loading": "Loading…",
+      "empty": "No rewrite rules",
+      "name": "Name",
+      "matchHost": "Match host",
+      "matchHostPlaceholder": "example.com (empty matches any)",
+      "matchPath": "Match path",
+      "matchPathPlaceholder": "/api/ (empty matches any)",
+      "matchHeader": "Match header",
+      "matchHeaderPlaceholder": "X-Debug: 1 (empty matches any)",
+      "setHeaders": "Set headers (JSON object)",
+      "setHeadersPlaceholder": "{\"X-Test\": \"1\"}",
+      "removeHeaders": "Remove headers (comma-separated)",
+      "removeHeadersPlaceholder": "X-Frame-Options, Content-Security-Policy",
+      "bodyFind": "Body find",
+      "bodyReplace": "Body replace",
+      "matchAll": "Matches every request",
+      "enabled": "Enabled",
+      "disabled": "Disabled",
+      "toggleAria": "Enable or disable rule {name}",
+      "edit": "Edit",
+      "delete": "Delete",
+      "cancel": "Cancel",
+      "save": "Save",
+      "saving": "Saving…",
+      "createdDisabled": "Rule created disabled",
+      "updated": "Rule updated",
+      "deleted": "Rule deleted",
+      "nameRequired": "Enter a rule name",
+      "headersInvalid": "Set headers must be a JSON object of string values",
+      "loadFailed": "Could not load rewrite rules: {error}",
+      "saveFailed": "Save failed: {error}",
+      "toggleFailed": "Could not change the rule state: {error}",
+      "deleteFailed": "Delete failed: {error}",
+      "deleteTitle": "Delete rule \"{name}\"?",
+      "deleteDesc": "The rule stops applying to new captures. Recorded traffic is not changed."
     },
     "toast": {
       "purgedWithSpace": "Purged {deleted} traffic entries, freed {space} of storage",
       "purged": "Purged {deleted} traffic entries",
-      "purgeFailed": "Purge failed: {msg}"
+      "purgeFailed": "Purge failed: {msg}",
+      "exported": "Exported {count} exchanges as HAR",
+      "exportTruncated": "The export hit a size cap; the HAR file contains only part of the selection.",
+      "exportFailed": "Export failed: {error}"
     },
     "dialog": {
       "titlePurge": "Purge all traffic records?",
@@ -3320,6 +3527,7 @@
       "proxyCleared": "Cleared the egress proxy (switched to direct connection)",
       "globalProxySaved": "Saved the global proxy",
       "globalProxyCleared": "Cleared the global proxy (switched to direct connection)",
+      "noiseSaved": "Saved the noise profile",
       "testSuccess": "Search test succeeded · {backend} returned {count} results",
       "testFailed": "Search test failed: {error}",
       "testUnknownError": "Unknown error"
@@ -3335,6 +3543,22 @@
       "desc": "Off by default. When on, the report agent that runs when a finding is recorded cross-checks existing HTTP requests/responses, links the relevant traffic, and then writes the report. <b>Inspecting packets and making extra tool calls increases token usage.</b><br></br>It can still report normally when the traffic is TCP, no packets were captured, or there is no matching traffic. This switch does not affect traffic capture, manual linking, or viewing saved evidence. It applies starting from the next round of agents, and turning it off immediately rejects new automatic links.",
       "on": "On · Increases token usage",
       "off": "Off · Manual linking still available"
+    },
+    "noise": {
+      "title": "Noise Governor",
+      "desc": "Per-host pacing on the gateway's dial path. <b>Off</b> adds no latency (the default). <b>Polite</b> and <b>Stealth</b> apply a token bucket, jitter, an in-flight cap and 429/503 backoff per host. Pacing runs once per request at the gateway, not twice with the recorder. The table shows each known host's counters since this process started.",
+      "profileLabel": "Profile",
+      "off": "Off · No added latency",
+      "polite": "Polite · Moderate pacing",
+      "stealth": "Stealth · Slowest, quietest",
+      "hostsTitle": "Per-host pacing counters",
+      "host": "Host",
+      "inflight": "In flight",
+      "sent": "Sent",
+      "deferred": "Deferred",
+      "backoffs": "Backoffs",
+      "refresh": "Refresh",
+      "hostsEmpty": "No host has been paced yet."
     },
     "globalProxy": {
       "title": "Global Proxy",
@@ -3354,6 +3578,51 @@
       "title": "Experimental Features",
       "desc": "These features are still under validation and default to off. They may change agent behavior or affect stability, so turn them on only after you understand the impact.<br></br><b>noa context compression</b>: the model compresses long conversation history directly (norma v0.4.0). When on, the four kinds of agents connected to the platform (<b>planner / worker / main agent / conversation</b>) hand off context to noa instead of using the built-in compression, and the raw compression output is kept in the task's working directory for easy review. Changes apply immediately (to runs started afterward) with no need to regenerate the agents. Turning it off restores the built-in compression immediately.",
       "noaLabel": "noa context compression"
+    },
+    "automation": {
+      "title": "Automation",
+      "desc": "Each switch is read per run; changing one affects new work without a restart. <b>Labeled risky items are off by default</b> because they can expand scope or let a model change the plan without a human agreeing first. A numeric value of 0 disables that behavior.",
+      "risky": "· off by default",
+      "toolResults": "Persist tool results",
+      "toolResultsHint": "On: parsed targets and facts from a tool run are written through the asset path.",
+      "untrustedBoundary": "Untrusted data boundary",
+      "untrustedBoundaryHint": "Frame tool output as untrusted data in agent prompts (recommended)",
+      "reconChain": "Recon chain",
+      "reconChainHint": "Chain httpx and whatweb after an open web port, bounded by the rate limiter.",
+      "rateInject": "Inject manifest rate defaults",
+      "rateInjectHint": "On: a tool manifest that omits its rate parameter gets its default injected.",
+      "scopeAuto": "Auto-include subdomains",
+      "scopeAutoHint": "Approve an include rule for a subdomain of a root the task already authorizes.",
+      "reportAuto": "Generate report at task close",
+      "reportAutoHint": "Render and store the Markdown report when the task reaches a terminal state.",
+      "planAuto": "Auto-apply clean plan drafts",
+      "planAutoHint": "Apply a non-widening plan draft without operator review.",
+      "dedup": "Intent dedup mode",
+      "dedupHint": "Soft refuses a near-duplicate intent only when it is safe to do so; off never dedups.",
+      "dedupSoft": "Soft",
+      "dedupOff": "Off",
+      "stallRounds": "Planner stall rounds",
+      "stallRoundsHint": "Consecutive zero-progress planner rounds before the stall breaker fires.",
+      "idleWatchdog": "Idle watchdog heartbeats",
+      "idleWatchdogHint": "Heartbeats with nothing in flight before the task parks for operator input.",
+      "churn": "Churn intercept threshold",
+      "churnHint": "Exhausted intents on one asset before a new approach is rejected.",
+      "knowledgePromote": "Auto-promote after uses",
+      "knowledgePromoteHint": "Promote a knowledge entry to company scope after N uses across two tasks.",
+      "budgetEnforce": "Enforce token and turn budgets",
+      "budgetEnforceHint": "Off by default. The four limits below apply only while this is on; 0 means unlimited.",
+      "budgetTaskTokens": "Task token budget",
+      "budgetTaskTokensHint": "Tokens one task may spend; 0 = unlimited.",
+      "budgetTaskTurns": "Task turn budget",
+      "budgetTaskTurnsHint": "Agent turns one task may use; 0 = unlimited.",
+      "budgetIntentTokens": "Intent token budget",
+      "budgetIntentTokensHint": "Tokens one intent may spend; 0 = unlimited.",
+      "budgetIntentTurns": "Intent turn budget",
+      "budgetIntentTurnsHint": "Agent turns one intent may use; 0 = unlimited.",
+      "toolRag": "Tool RAG projection",
+      "toolRagHint": "Off by default. Show each agent only the tool definitions relevant to the current work.",
+      "toolRagTopK": "Tools kept by tool RAG",
+      "toolRagTopKHint": "1-64 tool definitions per projection; default 12."
     },
     "webSearch": {
       "title": "Web Search",
@@ -3530,6 +3799,11 @@
         "label": "Custom session header (optional)",
         "placeholder": "e.g. x-session-id (not sent if empty)",
         "hint": "Fill in a header name and this HTTP header is sent on every request, with its value automatically set to the <b>current session's session id</b> (conv-12 for chat sessions, exp3-worker-i87 for workers, etc.). It's for gateways that use a session-id header for prompt caching / sticky routing. The same session stays stable across turns, and different sessions differ from one another. Not sent if empty."
+      },
+      "userAgent": {
+        "label": "User-Agent (optional)",
+        "placeholder": "e.g. my-client/1.0 (shared identity if empty)",
+        "hint": "Sent as the <b>User-Agent</b> on every model request from this profile. Up to 256 characters, no control characters. Leave empty to keep the client's shared identity."
       },
       "apiKey": {
         "label": "API Key",
@@ -3777,6 +4051,10 @@
       "baseUrlHint": "The address the message's \"View details\" button points to. Leave blank to omit the button.",
       "digest": "Digest interval (minutes)",
       "digestHint": "Applies only to channels in \"Digest\" mode.",
+      "summaryMax": "Summary length limit (runes)",
+      "summaryMaxHint": "0 = no truncation. Maximum {max}.",
+      "assetsMax": "Assets shown per message",
+      "assetsMaxHint": "0 = list none beyond the total. Maximum {max}.",
       "save": "Save global settings"
     },
     "tab": {
@@ -4027,8 +4305,11 @@
       "sortTitle": "Title",
       "sortUpdated": "Updated",
       "tag": "Tag",
-      "taskLens": "Task lens"
+      "taskLens": "Task lens",
+      "unused": "Never used",
+      "disputed": "Disputed"
     },
+    "disputed": "Disputed",
     "column": {
       "id": "ID",
       "title": "Entry",
@@ -4186,9 +4467,38 @@
       "stopFailed": "Could not stop: {msg}",
       "loadEarlier": "Load earlier messages"
     },
+    "lessons": {
+      "hint": "Only an adopted lesson reaches an agent prompt. Extraction writes candidates.",
+      "taskAria": "Lesson task",
+      "pickTask": "Pick a task",
+      "off": "No task",
+      "pickFirst": "Pick a task to see the lessons it may inject.",
+      "empty": "This task has no non-retired lessons.",
+      "failed": "Could not load lessons: {msg}",
+      "statusFailed": "Could not change the lesson status: {msg}",
+      "footer": "{count} lessons · injection mode: {mode}",
+      "column": {
+        "id": "ID",
+        "kind": "Kind",
+        "lesson": "Lesson",
+        "support": "Support",
+        "status": "Status"
+      },
+      "kind": {
+        "positive": "Positive",
+        "negative": "Negative",
+        "caution": "Caution"
+      },
+      "status": {
+        "candidate": "Candidate",
+        "adopted": "Adopted",
+        "retired": "Retired"
+      }
+    },
     "tab": {
       "knowledge": "Knowledge",
       "reflections": "Reflections",
+      "lessons": "Lessons",
       "preview": "Preview",
       "curator": "Curator"
     }

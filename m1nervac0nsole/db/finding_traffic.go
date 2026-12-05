@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/notify"
 )
@@ -330,6 +331,10 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	// Counterevidence is what argues against the finding, stated by the
+	// reporter rather than hidden; ConfidenceRationale is why the severity and
+	// conclusion are trusted. Both are verified by the finding workflow later.
+	Counterevidence, ConfidenceRationale string
 	// Screenshots are workspace-relative paths already validated by the caller
 	// (agent report_finding); the db layer only records them.
 	Screenshots []string
@@ -342,6 +347,9 @@ type RecordedFinding struct {
 	// Created is false when the record folded into an existing finding of the
 	// same name, so the caller can say "updated" instead of "recorded".
 	Created bool `json:"created"`
+	// DuplicateOf is the existing finding this new row looks like under the
+	// fuzzy name/class/assets rule. The row is kept (never merged) and flagged.
+	DuplicateOf int64 `json:"duplicate_of,string,omitempty"`
 }
 
 // findingPinsBlock isolates the pin list written by report_finding from the
@@ -374,6 +382,47 @@ func foldFindingEvidence(current, previous string) string {
 		return pins
 	}
 	return current + "\n\n" + pins
+}
+
+// normalizeFindingName reduces a finding name to its comparable form: case,
+// punctuation and digits dropped. "SQLi in id=1" and "SQLi (id 2)" collapse to
+// one form, which is what makes the fuzzy flag catch a re-described defect.
+func normalizeFindingName(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(s) {
+		if unicode.IsLetter(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// fuzzyDuplicateFindingTx returns the id of an existing finding in the task
+// with the same vuln class and asset set whose normalised name matches, or 0.
+// It is advisory: a read failure leaves the finding unflagged rather than
+// discarding a confirmed report.
+func fuzzyDuplicateFindingTx(tx *sql.Tx, taskID int64, name, vulnClass, assetsJSON string) int64 {
+	want := normalizeFindingName(name)
+	if taskID <= 0 || want == "" {
+		return 0
+	}
+	rows, err := tx.Query(`SELECT id, COALESCE(name,'') FROM findings
+WHERE task_id=$1 AND lower(COALESCE(vulnclass,''))=lower($2) AND asset_ids=$3::jsonb ORDER BY id`, taskID, vulnClass, assetsJSON)
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var other string
+		if rows.Scan(&id, &other) != nil {
+			return 0
+		}
+		if normalizeFindingName(other) == want {
+			return id
+		}
+	}
+	return 0
 }
 
 // ctx is passed in by the caller as the context for this transaction (rather than being obtained internally via context.Background):
@@ -437,7 +486,9 @@ WHERE task_id=$1 AND lower(name)=lower($2) AND asset_ids=$3::jsonb ORDER BY id L
 		}
 	}
 	in.Evidence = foldFindingEvidence(in.Evidence, existingEvidence)
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary,
+		"evidence":        map[string]any{"by": in.Worker, "poc": in.Evidence},
+		"counterevidence": in.Counterevidence, "confidence_rationale": in.ConfidenceRationale})
 	if existingID > 0 {
 		// evidence_version is the *traffic* evidence version: only a binding
 		// change moves it, and the archive gate reads 0 as "no proof bound".
@@ -446,7 +497,8 @@ WHERE task_id=$1 AND lower(name)=lower($2) AND asset_ids=$3::jsonb ORDER BY id L
 		// Screenshots are evidence a repeat may not carry (the planner never
 		// drives the browser), so an empty list keeps the recorded ones.
 		if _, err := tx.Exec(`UPDATE findings SET vulnclass=$2, severity=$3, summary=$4, evidence=$5, worker=$6,
-asset_ids=$7, screenshots=CASE WHEN $8::jsonb = '[]'::jsonb THEN screenshots ELSE $8::jsonb END WHERE id=$1`, existingID, in.VulnClass, in.Severity, in.Summary, in.Evidence, in.Worker, string(assetsJSON), string(shotsJSON)); err != nil {
+asset_ids=$7, screenshots=CASE WHEN $8::jsonb = '[]'::jsonb THEN screenshots ELSE $8::jsonb END,
+counterevidence=$9, confidence_rationale=$10 WHERE id=$1`, existingID, in.VulnClass, in.Severity, in.Summary, in.Evidence, in.Worker, string(assetsJSON), string(shotsJSON), in.Counterevidence, in.ConfidenceRationale); err != nil {
 			return nil, err
 		}
 		out.FindingID, out.NodeID = existingID, existingNode
@@ -491,8 +543,14 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		}
 	}
 	out.Created = true
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,screenshots)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(assetsJSON), string(shotsJSON)).Scan(&out.FindingID); err != nil {
+	// Fuzzy duplicate flag: a second row whose name only differs in case,
+	// punctuation or digits, with the same vuln class and asset set, is the same
+	// defect re-described. It is never merged (a merge would destroy whichever
+	// evidence the other reporter had); the new row is flagged so the report and
+	// the finding page can show the pair.
+	out.DuplicateOf = fuzzyDuplicateFindingTx(tx, in.TaskID, in.Name, in.VulnClass, string(assetsJSON))
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,screenshots,counterevidence,confidence_rationale,duplicate_of)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,0)) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(assetsJSON), string(shotsJSON), in.Counterevidence, in.ConfidenceRationale, out.DuplicateOf).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Register a push event within the **same transaction**: once committed, it guarantees that the vulnerability record is persisted and the push task exists.
@@ -569,7 +627,7 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
+		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END),report_state='draft' WHERE id=$1`, id, report, version)
 		if err != nil {
 			return err
 		}

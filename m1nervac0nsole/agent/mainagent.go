@@ -121,7 +121,7 @@ Answer from recorded observations. Cite the task evidence for progress and findi
 
 func mainAgentSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir) + evidenceResearchGuidance + systemPromptGuidance
+	return body + untrustedContentTail(body) + artifactSpec(workDir) + evidenceResearchGuidance + systemPromptGuidance
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -190,6 +190,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement:   wrapupSettlement("mainagent", nil),
 		NonStreaming: m.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
 		MaxTokens:    m.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
+		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
+		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
 	}
 	if m.guard != nil {
 		opts.Hooks = m.guard.Hooks()

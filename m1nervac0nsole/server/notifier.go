@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +25,11 @@ const (
 	settingNotifyPublicBaseURL = "notify_public_base_url"
 	// settingNotifyDigestMinutes is the period of digest mode, in minutes.
 	settingNotifyDigestMinutes = "notify_digest_interval_min"
+	// settingNotifySummaryMaxRunes caps one message's summary, and
+	// settingNotifyAssetsMaxShown caps how many asset names it lists. 0 means no
+	// truncation; unset keeps the defaults (120 runes / 3 assets).
+	settingNotifySummaryMaxRunes = "notify_summary_max_runes"
+	settingNotifyAssetsMaxShown  = "notify_assets_max_shown"
 )
 
 const (
@@ -64,6 +71,15 @@ const (
 	// notifySendTimeout is the timeout for a single delivery attempt. It also determines the value of the previous constant,
 	// The product of the two must not exceed notifyLease; see TestNotifyTickBudgetFitsWithinLease.
 	notifySendTimeout = 30 * time.Second
+	// Render limits and the bounds the settings API accepts for them.
+	notifyDefaultSummaryRunes = 120
+	notifyDefaultAssetsShown  = 3
+	notifySummaryMaxRunesCap  = 4000
+	notifyAssetsMaxShownCap   = 50
+	// notifyFeishuCardBytes is the conservative serialized-body cap a Feishu
+	// custom bot accepts (its hard limit is 20 KB; the margin covers JSON
+	// wrapping and signing fields).
+	notifyFeishuCardBytes = 16000
 )
 
 // notifyBackoff is the backoff sequence for failed retries, indexed by the number of attempts already made.
@@ -113,7 +129,15 @@ type notifyBucket struct {
 }
 
 func newNotifier(s *Server) *Notifier {
-	return &Notifier{s: s, pg: s.m.pg, buckets: map[int64]*notifyBucket{}}
+	n := &Notifier{s: s, pg: s.m.pg, buckets: map[int64]*notifyBucket{}}
+	// The manager's terminal hook announces queued knowledge candidates. Sending
+	// is asynchronous so a slow channel never delays a status write.
+	if s.m != nil {
+		s.m.SetTaskCloseNotice(func(text string, taskID int64) {
+			go n.taskCloseNotice(taskID, text)
+		})
+	}
+	return n
 }
 
 // Run loops until ctx ends. Started once by server.New.
@@ -138,6 +162,12 @@ func (n *Notifier) Run(ctx context.Context) {
 // If any step fails, it only logs the error and does not interrupt the loop; a failure in the notification system must never escalate into a process-level problem.
 // Each tick is independent, and the next round will naturally retry.
 func (n *Notifier) step(ctx context.Context) {
+	// Re-report trigger: a finding whose bound evidence moved past its stored
+	// report is marked stale and re-queued to the on_finding reporter. This runs
+	// before the master switch: it is report lifecycle, not push.
+	if n.s != nil {
+		n.s.refreshStaleReports(ctx, n.s.queueReportRerun)
+	}
 	if !n.enabled() {
 		return
 	}
@@ -214,8 +244,9 @@ func (n *Notifier) stepRealtime(ctx context.Context, ch *db.NotificationChannel,
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf(errDeliveryChannelKindUnregistered, ch.Kind))
 		return
 	}
+	limits := n.limits()
 	for _, dl := range deliveries {
-		msg, err := n.renderSingle(ctx, dl, baseURL)
+		msg, err := n.renderSingle(ctx, dl, baseURL, limits)
 		if err != nil {
 			// A rendering failure is a problem with the local data, so retrying will not make it better.
 			_ = n.pg.FailDeliveries(ctx, []int64{dl.ID}, err.Error())
@@ -249,11 +280,15 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), fmt.Sprintf(errDeliveryChannelKindUnregistered, ch.Kind))
 		return
 	}
-	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()))
+	msg, included, err := n.renderBatch(ctx, deliveries, baseURL, int(window.Minutes()), n.limits())
 	if err != nil {
 		_ = n.pg.FailDeliveries(ctx, deliveryIDs(deliveries), err.Error())
 		return
 	}
+	// A channel that rejects the whole request when the serialized body is over
+	// its cap needs whole-item packing, not truncation: items left out stay in
+	// the database and are delivered by the next batch.
+	msg, included = packDigestMessage(msg, included, notifyBodyCap(ch.Kind))
 	// Deliveries whose snapshot is broken and that could not be included in the message must be explicitly marked as failed. Otherwise they would remain
 	// outside of included, neither in the message nor in the failure list. When the send succeeds, their status would be
 	// missed by the later bulk mark, leaving them stuck at sending until the lease expires and they are claimed again and again.
@@ -392,12 +427,12 @@ func (n *Notifier) adapt(ch *db.NotificationChannel) (notify.Channel, map[string
 }
 
 // renderSingle renders a single vulnerability message.
-func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery, baseURL string) (notify.Message, error) {
+func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery, baseURL string, limits notifyLimits) (notify.Message, error) {
 	snap, err := parseSnapshot(dl)
 	if err != nil {
 		return notify.Message{}, err
 	}
-	item, err := n.itemFor(ctx, snap, baseURL)
+	item, err := n.itemFor(ctx, snap, baseURL, limits)
 	if err != nil {
 		return notify.Message{}, err
 	}
@@ -412,7 +447,7 @@ func (n *Notifier) renderSingle(ctx context.Context, dl *db.NotificationDelivery
 // marked as delivered. If a bad snapshot is skipped here but the skipped delivery is not removed from included,
 // the indices will be misaligned — the bad entry that should have failed gets marked as delivered, and good entries are wrongly judged as not delivered.
 // Entries that are broken are explicitly marked as failed by the caller; see stepDigest.
-func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int) (notify.Message, []*db.NotificationDelivery, error) {
+func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.NotificationDelivery, baseURL string, windowMinutes int, limits notifyLimits) (notify.Message, []*db.NotificationDelivery, error) {
 	items := make([]notify.Item, 0, len(deliveries))
 	included := make([]*db.NotificationDelivery, 0, len(deliveries))
 	for _, dl := range deliveries {
@@ -423,7 +458,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 			log.Printf("[notify] Skipped unparseable snapshot in digest batch delivery=%d: %v", dl.ID, err)
 			continue
 		}
-		item, err := n.itemFor(ctx, snap, baseURL)
+		item, err := n.itemFor(ctx, snap, baseURL, limits)
 		if err != nil {
 			return notify.Message{}, nil, err
 		}
@@ -442,7 +477,7 @@ func (n *Notifier) renderBatch(ctx context.Context, deliveries []*db.Notificatio
 }
 
 // itemFor renders an event snapshot into a pending push item, while also resolving the asset name and the detail back-link.
-func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string) (notify.Item, error) {
+func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL string, limits notifyLimits) (notify.Item, error) {
 	assets, err := n.pg.NotificationAssetNames(ctx, snap.AssetIDs)
 	if err != nil {
 		// Failing to parse the asset name must not block the push: not being able to read the name is far less costly than failing to receive the notification,
@@ -464,7 +499,7 @@ func (n *Notifier) itemFor(ctx context.Context, snap notify.Snapshot, baseURL st
 		// which reads the finding id from the query parameter id.
 		item.DetailURL = fmt.Sprintf("%s/function/findings/detail?id=%d", baseURL, snap.FindingID)
 	}
-	return item, nil
+	return applyNotifyLimits(item, limits), nil
 }
 
 // takeTokens takes **at most want** tokens from the channel's token bucket and returns the number actually obtained.
@@ -571,4 +606,126 @@ func minF(a, b float64) float64 {
 		return a
 	}
 	return b
+}
+
+// notifyLimits are the per-message render limits read from the settings.
+type notifyLimits struct {
+	SummaryRunes int
+	AssetsShown  int
+}
+
+// limits reads the render limits once per tick. 0 means "no truncation", so
+// "unset" is carried by the ok flag, not by the number.
+func (n *Notifier) limits() notifyLimits {
+	return notifyLimitsFromSettings(n.pg)
+}
+
+// notifyLimitsFromSettings reads the render limits; it is shared by the
+// delivery engine and the settings API so both report the same values.
+func notifyLimitsFromSettings(pg *db.DB) notifyLimits {
+	summary, sOK, _ := pg.GetSetting(settingNotifySummaryMaxRunes)
+	assets, aOK, _ := pg.GetSetting(settingNotifyAssetsMaxShown)
+	return notifyLimits{
+		SummaryRunes: notifyLimitValue(summary, sOK, notifyDefaultSummaryRunes, notifySummaryMaxRunesCap),
+		AssetsShown:  notifyLimitValue(assets, aOK, notifyDefaultAssetsShown, notifyAssetsMaxShownCap),
+	}
+}
+
+// notifyLimitValue resolves one stored limit: def when unset, unparseable or
+// outside [0,max].
+func notifyLimitValue(v string, ok bool, def, max int) int {
+	if !ok {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || n < 0 || n > max {
+		return def
+	}
+	return n
+}
+
+// applyNotifyLimits compresses one item to the configured summary/asset caps.
+func applyNotifyLimits(it notify.Item, lim notifyLimits) notify.Item {
+	if lim.SummaryRunes > 0 {
+		runes := []rune(it.Summary)
+		if len(runes) > lim.SummaryRunes {
+			it.Summary = string(runes[:lim.SummaryRunes]) + "…"
+		}
+	}
+	if lim.AssetsShown > 0 && len(it.Assets) > lim.AssetsShown {
+		it.Assets = it.Assets[:lim.AssetsShown]
+	}
+	return it
+}
+
+// notifyBodyCap is the serialized-request cap for a channel that rejects an
+// oversized body outright instead of truncating it. 0 means the channel packs
+// by text length itself (telegram) or has no stated cap (webhook/email).
+func notifyBodyCap(kind string) int {
+	switch kind {
+	case "feishu", "lark":
+		return notifyFeishuCardBytes
+	default:
+		return 0
+	}
+}
+
+// packDigestMessage drops whole items from the end until the serialized message
+// fits capBytes, keeping msg.Items and deliveries one-to-one. The first item is
+// always kept, so one oversized item cannot wedge the batch. capBytes<=0 is a
+// no-op.
+func packDigestMessage(msg notify.Message, deliveries []*db.NotificationDelivery, capBytes int) (notify.Message, []*db.NotificationDelivery) {
+	if capBytes <= 0 || len(msg.Items) != len(deliveries) {
+		return msg, deliveries
+	}
+	for len(msg.Items) > 1 {
+		raw, err := json.Marshal(msg)
+		if err != nil || len(raw) <= capBytes {
+			break
+		}
+		msg.Items = msg.Items[:len(msg.Items)-1]
+		deliveries = deliveries[:len(deliveries)-1]
+	}
+	return msg, deliveries
+}
+
+// taskCloseNotice sends the task-close digest ("N knowledge candidates queued")
+// through every enabled channel. A notice is not a tracked finding delivery, so
+// it bypasses the delivery ledger and the token bucket; tasks close rarely.
+func (n *Notifier) taskCloseNotice(taskID int64, text string) {
+	if n.pg == nil || text == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), notifySendTimeout)
+	defer cancel()
+	if !n.enabled() {
+		return
+	}
+	channels, err := n.pg.ListNotificationChannels(ctx)
+	if err != nil {
+		log.Printf("[notify] task-close notice: failed to read channels: %v", err)
+		return
+	}
+	msg := notify.Message{HomeURL: n.publicBaseURL()}
+	item := notify.Item{
+		Name:     text,
+		Severity: "info",
+		Summary:  fmt.Sprintf("Task #%d closed. Review the knowledge promotion queue.", taskID),
+	}
+	if base := n.publicBaseURL(); base != "" && taskID > 0 {
+		item.DetailURL = fmt.Sprintf("%s/function/tasks/detail?id=%d", base, taskID)
+	}
+	msg.Items = []notify.Item{item}
+	for _, ch := range channels {
+		if !ch.IsEnabled() {
+			continue
+		}
+		channel, cfg, ok := n.adapt(ch)
+		if !ok {
+			continue
+		}
+		if _, err := channel.Send(ctx, cfg, msg); err != nil {
+			log.Printf("[notify] task-close notice channel=%d kind=%s failed: %v", ch.ID, ch.Kind, err)
+		}
+	}
 }

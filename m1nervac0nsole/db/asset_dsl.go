@@ -218,6 +218,11 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 	}
 }
 
+const (
+	maxDSLBytes  = 4 << 10
+	maxDSLParens = 32
+)
+
 // ParseDSL parses a DSL query string into an expression tree.
 //
 // Syntax:
@@ -233,6 +238,12 @@ func (p *dslParser) parseAtom() (*astNode, error) {
 func ParseDSL(s string) (*astNode, error) {
 	if strings.TrimSpace(s) == "" {
 		return nil, nil
+	}
+	if len(s) > maxDSLBytes {
+		return nil, fmt.Errorf("DSL query exceeds %d bytes", maxDSLBytes)
+	}
+	if n := strings.Count(s, "(") + strings.Count(s, ")"); n > maxDSLParens {
+		return nil, fmt.Errorf("DSL query uses %d parentheses (max %d)", n, maxDSLParens)
 	}
 	tokens, err := tokenize(s)
 	if err != nil {

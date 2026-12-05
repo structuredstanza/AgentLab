@@ -6,12 +6,154 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	actool "github.com/structuredstanza/norma/tool"
 )
+
+// EmittedTarget and EmittedFact are one row a scan's emit rules produced, seen
+// from the tool layer: run_tool, ingest_scan_output and the bbot reader all
+// hand their parsed rows to PersistEmitted, so a scanner's findings reach the
+// asset graph without the model retyping them.
+type EmittedTarget struct{ Kind, Value string }
+
+type EmittedFact struct {
+	Kind string
+	Data map[string]string
+}
+
+// EmittedPersist reports what one PersistEmitted call wrote.
+type EmittedPersist struct {
+	Assets        int
+	AssetsSkipped int
+	AssetErrors   []string
+	Facts         int
+	FactsExisting int
+	FactErrors    []string
+}
+
+// PersistEmitted writes a scan's parsed rows through the same paths a model's
+// tools use: assets through insert_assets (gate rules, auto-scope, pending
+// scope rules, enrichment) and facts through record_fact (deduplicated against
+// facts this task already holds). inputTarget is the host that was scanned; a
+// fact does not carry one, and the recon chain needs it.
+func (t *ToolSet) PersistEmitted(ctx context.Context, inputTarget string, targets []EmittedTarget, facts []EmittedFact) (EmittedPersist, error) {
+	var out EmittedPersist
+	if t.as == nil || t.ts == nil {
+		return out, nil
+	}
+	var items []assetInputItem
+	seen := map[string]bool{}
+	for _, tg := range targets {
+		value := strings.TrimSpace(tg.Value)
+		if value == "" {
+			continue
+		}
+		var item assetInputItem
+		switch strings.ToLower(strings.TrimSpace(tg.Kind)) {
+		case "subdomain", "domain":
+			item = assetInputItem{Type: "subdomain", Domain: value}
+		case "ip":
+			item = assetInputItem{Type: "ip", IP: value}
+		case "url":
+			item = assetInputItem{Type: "service", URL: value}
+		default:
+			// cidr and anything else the asset graph does not model as a row.
+			out.AssetsSkipped++
+			continue
+		}
+		key := item.Type + "\x00" + value
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		items = append(items, item)
+	}
+	if len(items) > 0 {
+		raw, _ := json.Marshal(map[string]any{"assets": items})
+		res, err := t.insertAssets().Call(ctx, raw, nil)
+		if err != nil {
+			return out, err
+		}
+		if res.IsError {
+			return out, fmt.Errorf("%s", res.Flatten())
+		}
+		var parsed struct {
+			Results []json.RawMessage `json:"results"`
+			Errors  []struct {
+				Error string `json:"error"`
+			} `json:"errors"`
+		}
+		_ = json.Unmarshal([]byte(res.Flatten()), &parsed)
+		out.Assets = len(parsed.Results)
+		for _, e := range parsed.Errors {
+			if len(out.AssetErrors) < 5 {
+				out.AssetErrors = append(out.AssetErrors, e.Error)
+			}
+		}
+	}
+	inline := make([]factItem, 0, len(facts))
+	for _, f := range facts {
+		summary, detail := emittedFactText(f)
+		inline = append(inline, factItem{Summary: summary, Detail: detail, Source: factSourceToolOutput})
+	}
+	written, existing, errs, err := t.recordScanFacts(inline)
+	if err != nil {
+		return out, err
+	}
+	out.Facts, out.FactsExisting, out.FactErrors = written, existing, errs
+	t.noteOpenWebPorts(ctx, inputTarget, facts)
+	return out, nil
+}
+
+// emittedFactText renders one emitted fact: a summary in the tool's own labels
+// (values are target-shaped text, so they stay in the detail JSON) and the
+// detail as compact JSON.
+func emittedFactText(f EmittedFact) (summary, detail string) {
+	keys := make([]string, 0, len(f.Data))
+	for k := range f.Data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := strings.TrimSpace(f.Data[k]); v != "" {
+			parts = append(parts, k+"="+v)
+		}
+	}
+	summary = strings.TrimSpace(f.Kind + " " + strings.Join(parts, " "))
+	summary, _ = clipRunes(summary, 300)
+	b, _ := json.Marshal(f.Data)
+	return summary, string(b)
+}
+
+// noteOpenWebPorts reports the HTTP-capable open ports one emission contains to
+// the recon chain hook. The fact carries only a port, so the host comes from
+// the scanned input target.
+func (t *ToolSet) noteOpenWebPorts(ctx context.Context, inputTarget string, facts []EmittedFact) {
+	if OpenWebPortObserved == nil || t.taskID <= 0 {
+		return
+	}
+	host := scanHostOf(inputTarget)
+	if host == "" {
+		return
+	}
+	seen := map[int]bool{}
+	for _, f := range facts {
+		if !strings.EqualFold(strings.TrimSpace(f.Kind), "port") || !nmapWebService(f.Data["service"]) {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimSpace(f.Data["port"]))
+		if err != nil || port <= 0 || port > 65535 || seen[port] {
+			continue
+		}
+		seen[port] = true
+		OpenWebPortObserved(ctx, t.taskID, host, port)
+	}
+}
 
 // assetInterceptCandidates extracts domain/IP/URL candidate strings from one asset input item to be inserted, for asset interception matching.
 // The host of a URL is split out and classified, so that service/endpoint assets carrying only a URL can also be matched by domain/IP rules.
@@ -575,12 +717,8 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			if err := unmarshalArgs(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil
 			}
-			if a.Page <= 0 {
-				a.Page = 1
-			}
-			if a.PageSize <= 0 {
-				a.PageSize = 10
-			}
+			a.Page = clampLimit(a.Page, 1, 100000)
+			a.PageSize = clampLimit(a.PageSize, 10, 100)
 			offset := (a.Page - 1) * a.PageSize
 			assets, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, strings.TrimSpace(a.Type), a.PageSize, offset)
 			if err != nil {
@@ -621,9 +759,8 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			if err := unmarshalArgs(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil
 			}
-			if a.Limit <= 0 {
-				a.Limit = 10
-			}
+			a.Limit = clampLimit(a.Limit, 10, 100)
+			a.Offset = clampOffset(a.Offset)
 
 			var assets []*db.Asset
 			var err error
@@ -717,6 +854,15 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// tcp_probe: a direct dial, so a reachability check cannot be answered by
 		// a proxy that replies before it dials. Its failures feed target_liveness.
 		t.tcpProbe(), t.portScan(),
+		// ingest_scan_output: parse a scanner output file the worker itself wrote
+		// instead of reading (and pasting) the raw output.
+		t.ingestScanOutput(),
+		// record_coverage: log one coverage-ledger row (target, technique,
+		// outcome) so the report can show what was tried where.
+		t.recordCoverage(),
+		// knowledge_lookup: cite a stable ATT&CK/WSTG/CWE id when reporting a
+		// finding or coverage row.
+		t.knowledgeLookup(),
 		t.saveTaskCredential(), t.listTaskCredentials(),
 		// Look back across work: a worker can also reuse observations from other work, to avoid duplicated effort.
 		// search_all_worker_traces: no need to know the intent_id in advance; search globally by keyword for matching steps;

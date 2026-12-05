@@ -54,6 +54,11 @@ var (
 		"The user deleted the running Worker. This call was cancelled; after the Worker exits its write section, the server handles the intent according to the deletion mode the user chose: a soft delete only marks it deleted and keeps all output, while a hard delete cascades to the intent and any downstream nodes supported only by it.")
 	AbortWorkFinished = cause("work_finished", "The Worker finished normally and released its context",
 		"The Worker finished normally and the engine released its context resources in detachWork. This is not a run interruption; if it appears in an interruption message, cancellation raced with the wrap-up event.")
+	// AbortWorkClaimLost cancels a run whose intent was taken over: its heartbeat
+	// was rejected because the lease expired, so another worker owns the intent and
+	// this run's result must not be written anywhere.
+	AbortWorkClaimLost = cause("work_claim_lost", "Another worker took this intent over",
+		"This intent's claim lease expired without a heartbeat and another worker took it over. The run was cancelled; its result is discarded and nothing is written for the intent.")
 	AbortPausedRaceGuard = cause("paused_race_guard", "New run start refused while the task is paused",
 		"While the task is paused, the engine refuses to issue new execution contexts to prevent a race between claim and pause from letting a Worker keep starting; claimed intents return to frontier.")
 

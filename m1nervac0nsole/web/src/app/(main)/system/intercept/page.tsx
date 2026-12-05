@@ -6,11 +6,13 @@ import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2I
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
+import { InterceptRulePacks } from "@/components/intercept-rule-packs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -144,6 +146,7 @@ const FOLLOW_ACTIVE = "0"; // profile_id 0 = active/default settings apply
 
 const defaultJudge = (): JudgeConfig => ({
   enabled: false,
+  mode: "closed",
   profile_id: 0,
   prompt: "",
   timeout_seconds: 15,
@@ -152,7 +155,7 @@ const defaultJudge = (): JudgeConfig => ({
   ask_timeout_action: "deny",
 });
 
-function JudgeCard() {
+export function JudgeCard() {
   const t = useTranslations("interceptPage");
   const [cfg, setCfg] = React.useState<JudgeConfig>(defaultJudge());
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
@@ -310,6 +313,17 @@ function JudgeCard() {
               <p className="font-semibold text-[10px] text-muted-foreground uppercase tracking-wider">
                 {t("judge.modelAndPolicy")}
               </p>
+              <Field label={t("judge.modeLabel")}>
+                <NativeSelect
+                  aria-label={t("judge.modeLabel")}
+                  value={cfg.mode}
+                  onChange={(e) => patch({ mode: e.target.value as JudgeConfig["mode"] })}
+                >
+                  <NativeSelectOption value="closed">{t("judge.modeClosed")}</NativeSelectOption>
+                  <NativeSelectOption value="freeform">{t("judge.modeFreeform")}</NativeSelectOption>
+                </NativeSelect>
+                <p className="text-muted-foreground text-xs">{t("judge.modeHint")}</p>
+              </Field>
               <Field label={t("judge.approvalModel")}>
                 <Select value={String(cfg.profile_id || 0)} onValueChange={(v) => patch({ profile_id: Number(v) })}>
                   <SelectTrigger>
@@ -682,6 +696,8 @@ export default function InterceptPage() {
               {t("rules.add")}
             </Button>
           </div>
+
+          <InterceptRulePacks />
 
           <div className="border border-border">
             {loading ? (

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -285,6 +286,7 @@ RETURNING `+reflectionColumns,
 		in.TaskID, in.IntentID, in.Kind, in.Source, key, summary, detail, signal)
 	r, err := scanReflection(row)
 	if err == nil {
+		d.refreshDisputedFromSignal(ctx, in.Signal)
 		return r, true, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -298,6 +300,36 @@ RETURNING `+reflectionColumns,
 		return Reflection{}, false, fmt.Errorf("add reflection: %w", err)
 	}
 	return r, false, nil
+}
+
+// refreshDisputedFromSignal flags every knowledge entry a 'wrong' verdict names.
+// Best-effort: a reflection must land even when the flag query fails, and the
+// flag is advisory.
+func (d *DB) refreshDisputedFromSignal(ctx context.Context, signal map[string]any) {
+	if signal == nil || signal["verdict"] != "wrong" {
+		return
+	}
+	var about []string
+	switch v := signal["about"].(type) {
+	case []string:
+		about = v
+	case []any:
+		for _, raw := range v {
+			if s, ok := raw.(string); ok {
+				about = append(about, s)
+			}
+		}
+	}
+	for _, target := range about {
+		if len(target) < 2 || target[0] != 'K' {
+			continue
+		}
+		id, err := strconv.ParseInt(target[1:], 10, 64)
+		if err != nil || id <= 0 {
+			continue
+		}
+		_ = d.RefreshKnowledgeDispute(ctx, id)
+	}
 }
 
 // ListReflections returns the task's newest reflections, optionally filtered

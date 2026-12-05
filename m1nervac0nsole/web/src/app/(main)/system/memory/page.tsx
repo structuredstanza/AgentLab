@@ -10,6 +10,7 @@ import { api } from "@/lib/api";
 import type { Company, Task } from "@/lib/types";
 
 import { KnowledgePane } from "./_components/knowledge-pane";
+import { LessonsPane } from "./_components/lessons-pane";
 import { PreviewPane } from "./_components/preview-pane";
 import { ReflectionsPane } from "./_components/reflections-pane";
 
@@ -51,6 +52,7 @@ export default function MemoryPage() {
           <TabsList variant="line">
             <TabsTrigger value="knowledge">{t("tab.knowledge")}</TabsTrigger>
             <TabsTrigger value="reflections">{t("tab.reflections")}</TabsTrigger>
+            <TabsTrigger value="lessons">{t("tab.lessons")}</TabsTrigger>
             <TabsTrigger value="preview">{t("tab.preview")}</TabsTrigger>
             <TabsTrigger value="curator">{t("tab.curator")}</TabsTrigger>
           </TabsList>
@@ -60,6 +62,9 @@ export default function MemoryPage() {
         </TabsContent>
         <TabsContent value="reflections" className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <ReflectionsPane tasks={tasks} />
+        </TabsContent>
+        <TabsContent value="lessons" className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <LessonsPane tasks={tasks} />
         </TabsContent>
         <TabsContent value="preview" className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <PreviewPane tasks={tasks} />

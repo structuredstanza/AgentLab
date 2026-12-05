@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -471,12 +472,61 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if nodeID <= 0 {
 				return actool.Errorf("invalid finding_id"), nil
 			}
+			// The write is keyed by node id, so without this check a run could
+			// overwrite a finding that belongs to an unrelated task.
+			// A run inside a task is scoped to it; a host-side call without task
+			// context (reporter fixture, legacy callers) keeps the old semantics.
+			if ri := agent.RunInfoFrom(ctx); ri.TaskID != 0 {
+				task := s.m.ResolveTask(strconv.FormatInt(ri.TaskID, 10))
+				if task == nil {
+					return actool.Errorf("Error: task not found"), nil
+				}
+				var findingTaskID int64
+				switch err := s.m.pg.QueryRow(`SELECT COALESCE(task_id,0) FROM findings WHERE node_id=$1`, nodeID).Scan(&findingTaskID); err {
+				case nil:
+					// task_id 0 (NULL) is an ownerless legacy finding: no other
+					// task owns it, so the old task-agnostic behaviour stands.
+					if findingTaskID != 0 {
+						if _, _, allowed := findingProvenanceInTask(task, &findingTaskID); !allowed {
+							return actool.Errorf("Error: this task cannot update this finding"), nil
+						}
+					}
+				case sql.ErrNoRows:
+				default:
+					return actool.Errorf(err.Error()), nil
+				}
+			}
+			// The S1 declaration is advertised on this tool too; only a call that
+			// carries it replaces the stored one, so a plain report edit keeps it.
+			// Validate it before writing anything, so a bad poe_level changes nothing.
+			var present map[string]json.RawMessage
+			_ = json.Unmarshal(in, &present)
+			_, hasQuotes := present["evidence_quotes"]
+			_, hasPoE := present["poe_level"]
+			var quotes []string
+			var poe int
+			if hasQuotes || hasPoE {
+				var perr error
+				if quotes, poe, perr = agent.ParseFindingProofArgs(in); perr != nil {
+					return actool.Errorf(perr.Error()), nil
+				}
+			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
 				return actool.Errorf(fmt.Sprintf("finding_id=%d not found (register it with report_finding first)", nodeID)), nil
+			}
+			if hasQuotes || hasPoE {
+				var findingID int64
+				if err := s.m.pg.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&findingID); err != nil {
+					return actool.Errorf(fmt.Sprintf("finding %d report updated, but its proof could not be stored: %v", nodeID, err)), nil
+				}
+				if err := s.m.pg.SetFindingProof(ctx, findingID, quotes, poe); err != nil {
+					return actool.Errorf(fmt.Sprintf("finding %d report updated, but its proof could not be stored: %v", nodeID, err)), nil
+				}
+				s.verifyFinding(ctx, findingID)
 			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
 		})

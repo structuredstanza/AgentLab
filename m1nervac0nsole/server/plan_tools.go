@@ -313,10 +313,12 @@ func (s *Server) storePlanDraft(ctx context.Context, tool string, asked int64, p
 	if err != nil {
 		return actool.Errorf("store draft: " + err.Error()), nil
 	}
+	applied := s.autoApplyPlanDraft(ctx, t.ID, draft.ID)
 	return jsonResult(map[string]any{
 		"draft_id": draft.ID, "summary": p.Summary,
 		"goals": len(p.Goals), "intents": len(p.Intents), "hints": len(p.Hints), "scope": len(p.Scope),
 		"needs_include_approval": plan.HasInclude(p),
+		"auto_applied":           applied,
 	})
 }
 

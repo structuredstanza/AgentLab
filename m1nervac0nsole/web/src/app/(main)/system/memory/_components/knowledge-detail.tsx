@@ -202,6 +202,7 @@ export function KnowledgeDetail({
               {entry.kind}
             </Badge>
             <StatusBadge status={entry.status} />
+            {entry.disputed ? <Badge variant="destructive">{t("disputed")}</Badge> : null}
             <span className="text-[11px]">
               {t("detail.source")}: {entry.source}
             </span>

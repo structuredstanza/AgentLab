@@ -410,6 +410,51 @@ func detectRecoveryPivot(ordered []intentActivityRow, facts, findings int) (pivo
 	return pivotMatch{}, false
 }
 
+// DeriveTaskAllReflections re-derives the reflections of every finished intent
+// of the task (done/blocked/exhausted/stopped and paused) and then the
+// task-level reflections, so one call repairs a task whose per-batch derives
+// never ran or were lost. Deterministic and idempotent: the returned counts are
+// the reflections CREATED, so a second call returns 0, 0.
+func (d *DB) DeriveTaskAllReflections(ctx context.Context, taskID int64) (intentReflections, taskReflections int, err error) {
+	if taskID <= 0 {
+		return 0, 0, fmt.Errorf("derive task reflections needs a task id: %w", ErrMemoryInvalid)
+	}
+	expID, err := d.taskExplorationID(ctx, taskID)
+	if err != nil {
+		return 0, 0, err
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted','stopped','paused')
+ORDER BY id`, expID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("derive task reflections: %w", err)
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, 0, fmt.Errorf("derive task reflections: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, fmt.Errorf("derive task reflections: %w", err)
+	}
+	rows.Close()
+	for _, id := range ids {
+		n, err := d.DeriveIntentReflections(ctx, taskID, id)
+		if err != nil {
+			return intentReflections, 0, err
+		}
+		intentReflections += n
+	}
+	taskReflections, err = d.DeriveTaskReflections(ctx, taskID)
+	return intentReflections, taskReflections, err
+}
+
 // DeriveTaskReflections derives the task-level reflections from the task's
 // findings, tool usage and skill usage. Deterministic and idempotent; returns
 // the number of reflections this call created.
