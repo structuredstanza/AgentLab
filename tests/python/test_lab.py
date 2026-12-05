@@ -828,6 +828,29 @@ class GuestExportRootsTests(unittest.TestCase):
         self.assertIn('logs/postgres.log', names)
         self.assertEqual([name for name in names if 'egress/' in name or name.endswith('.key')], [])
 
+    def test_export_never_carries_private_key_material(self):
+        path = Path(__file__).resolve().parents[2] / 'deployment/guest-export.py'
+        loader = importlib.machinery.SourceFileLoader('guest_export_keys', str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / 'm1nervac0nsole'
+            (app / 'traffic/_ca').mkdir(parents=True)
+            (app / 'secret.key').write_text('at-rest key')
+            (app / 'traffic/_ca/mitmproxy-ca.pem').write_text('ca private key')
+            (app / 'traffic/_ca/mitmproxy-ca-cert.pem').write_text('ca certificate')
+            module.ROOTS = [(app, 'application')]
+            module.OPTIONAL_ROOTS = []
+            module.EXTRA_FILES = []
+            stream = io.BytesIO()
+            with mock.patch.object(module.sys, 'stdout', mock.Mock(buffer=stream)):
+                module.main()
+            names = tarfile.open(fileobj=io.BytesIO(stream.getvalue())).getnames()
+        self.assertNotIn('application/secret.key', names)
+        self.assertNotIn('application/traffic/_ca/mitmproxy-ca.pem', names)
+        self.assertIn('application/traffic/_ca/mitmproxy-ca-cert.pem', names)
+
     def test_export_copies_llm_spills_only_when_non_empty(self):
         path = Path(__file__).resolve().parents[2] / 'deployment/guest-export.py'
         loader = importlib.machinery.SourceFileLoader('guest_export_spills', str(path))

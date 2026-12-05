@@ -22,6 +22,10 @@ OPTIONAL_ROOTS = [(STATE / 'llm-spills', 'llm-spills')]
 # beside them holds the CA private key, so /state/runtime is never copied whole.
 EXTRA_FILES = [(STATE / 'runtime/logs/egress.log', 'logs/egress.log'),
                (STATE / 'runtime/logs/postgres/postgres.log', 'logs/postgres.log')]
+# Private keys that live inside an exported tree: the at-rest secret key (exports
+# carry its enc:v1: ciphertext, so shipping the key would undo that) and the
+# recorder CA private key. The CA certificate files beside it stay exported.
+KEY_MATERIAL = {('application', 'secret.key'), ('application', 'traffic/_ca/mitmproxy-ca.pem')}
 
 
 def add_stream(archive, stream, arcname):
@@ -50,7 +54,11 @@ def export_tree(archive, root, prefix, skipped, tmp):
             if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
                 skipped.append({'path': str(path), 'reason': 'non-regular file'})
                 continue
-            arcname = prefix + '/' + str(path.relative_to(root))
+            relative = str(path.relative_to(root))
+            if (prefix, relative) in KEY_MATERIAL:
+                skipped.append({'path': str(path), 'reason': 'key material'})
+                continue
+            arcname = prefix + '/' + relative
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, 'rb') as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
