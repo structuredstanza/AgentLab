@@ -11,7 +11,7 @@ so the first experiment cannot quietly become an unguarded rewrite loop.
 | loop | object | state |
 |---|---|---|
 | A. within a task | planner, worker, retester, adversarial gate | exists |
-| B. across tasks | evidence-gated lessons from closed tasks | shadow mode, PR #104 |
+| B. across tasks | evidence-gated lessons from closed tasks | adopted-only injection, default off (PR #104) |
 | C. on the harness | prompts, skills, tool guidance | **not built**; this is its contract |
 
 Loop A produces task gain. Loop B is meant to produce retained gain: a lesson
@@ -70,12 +70,20 @@ A future Loop C PR is acceptable only with:
 - `GET /api/tasks/{id}/outcome` (PR #102) records what a task produced and what
   it cost: findings by disposition and severity, retest verdicts, tokens, tool
   calls, skill misses, wall time.
-- `M1NERVAC0NSOLE_RSI_LESSONS=off|shadow|inject` (PR #104) extracts evidence-gated
-  lessons from terminal tasks and, in `inject` mode, appends a code-owned
-  data-not-instructions block after the planner and worker system prompts.
-  Status stays `candidate`.
+- `M1NERVAC0NSOLE_RSI_LESSONS=off|shadow|inject` (PR #104, default `off`)
+  extracts evidence-gated lessons from terminal tasks as `candidate` rows and,
+  in `inject` mode, appends a code-owned data-not-instructions block after the
+  planner and worker system prompts. Selection is adopted-only
+  (`TaskLessonsAdopted`); extraction never adopts. `PATCH /api/lessons/{id}` is
+  the owner gate between `candidate`, `adopted` and `retired`, and usage is
+  logged in both shadow and inject modes.
 - `GET /api/skill-gaps` (PR #106) turns the existing miss ledger into a
   capability backlog.
+- At task close `DraftKnowledgeFromFindings` turns confirmed findings into
+  task-scope `indicator` candidates, and `knowledge_auto_promote_uses` (default
+  0, off) promotes a candidate used across at least two tasks through the same
+  hygiene pipeline. `POST /api/tasks/{id}/reflections/derive` re-derives a
+  task's intent and task reflections idempotently.
 - `llm_records` records wake-phase trajectory tuple columns (`intent_id`,
   `turn_index`, `parent_record_id`, `verifier_outcome`) alongside raw wire
   bodies (spilling oversized >256 KiB responses to content-addressed
@@ -109,7 +117,9 @@ or a skill; both stay inside Loop B (data an agent may read), never Loop C.
   `ListEnvironmentKnowledge` and injected at task start whatever
   the task is about. `lead` is a route that was reasoned out but never executed:
   `knowledge_add` takes a `proof_basis`, and a `playbook` that cannot cite
-  `executed-live` or `executed-lab` is stored as a `lead`. Shortcut: keyword
+  `executed-live` or `executed-lab` is stored as a `lead`. An entry that two
+  independent tasks judged `wrong` is flagged `disputed`; the flag is advisory
+  and never retires it, so voting cannot silence memory. Shortcut: keyword
   recall only, no semantic search; upgrade to pgvector when an embedding
   provider is configured.
 - **Reflection pool** (`task_reflections`). What one task learned, per
@@ -156,13 +166,19 @@ Operational security rules, all enforced in code (`db/scrub.go`, `db/knowledge.g
    (longest-first, whole-token matchers backed by a bounded 4096-entry regex
    cache) with the origin task's scope identifiers (hosts, IPs, company names)
    replaced by `<target>`, `<ip>` and `<email>`. The response reports how many
-   redactions were made.
+   redactions were made. Promotion also runs `KnowledgeHygieneIssues`: an
+   instruction-injection marker, a target identifier, an IP or an email refuses
+   it, and the entry stays a candidate for the owner to fix.
 4. An agent can never set `adopted`; status changes stay owner actions, as for
    lessons. Agent writes are also refused if they collide with an
    operator-owned or `retired` title.
 5. Per-task caps (`MaxKnowledgePerTask = 100` machine-written knowledge entries,
    `MaxReflectionsPerTask = 300` reflections) and field length caps bound noise.
    Overflow is an error, not a silent drop.
+6. A `wrong` verdict recorded by two independent tasks about the same entry sets
+   its advisory `disputed` flag (`RefreshKnowledgeDispute`). The flag never
+   retires or hides the entry, so no agent - or target text steering one - can
+   silence memory by voting.
 
 Flag: `M1NERVAC0NSOLE_MEMORY=off|inject` (default `inject`), read per task-bundle build.
 Deleting a task deletes its task-scoped knowledge and reflections.
@@ -174,7 +190,14 @@ exact block a task or a given intent would be injected with
 lists one task's candidates ordered by what their origin intent produced, with
 the redaction count a promotion would make and the nearest adopted entry, and a
 finished task with candidates shows "N to review" on the tasks list and detail
-page so the owner is told without opening the page.
+page so the owner is told without opening the page. The Knowledge browser can
+filter `disputed` entries and adopted entries with no `knowledge_usage` row, so
+a never-used entry is visible rather than assumed useful. Lessons are reviewed
+the same way: extraction writes `candidate`, only adopted rows reach a prompt,
+and `PATCH /api/lessons/{id}` changes one.
+`POST /api/tasks/{id}/reflections/derive` re-derives a task's intent and task
+reflections.
+
 `knowledge_usage` records which entries were read back - start-of-task block,
 per-round block, or an agent's `recall`, including a body pulled by id - so a
 dead entry is distinguishable from a load-bearing one; it is best-effort
@@ -188,7 +211,10 @@ next to its target and never hides it, so no agent can silence a warning. The
 five tools (`memory_search`, `memory_read`, `memory_propose`,
 `reflection_search`, `task_digest`) are bound to that agent alone, and its
 writes are task-scoped candidates, generalised like any other agent write.
-Promotion stays the owner's.
+Promotion stays the owner's unless the operator opts into
+`knowledge_auto_promote_uses`, which promotes only a candidate already used
+across the configured number of tasks (never a fresh one) and still runs the
+hygiene pipeline.
 
 ## Credits
 

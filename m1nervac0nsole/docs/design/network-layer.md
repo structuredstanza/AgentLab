@@ -22,8 +22,8 @@ Recorded HTTP always uses the gateway. The backend wraps the installed execbox c
 | Package | Responsibility |
 |---|---|
 | `netpolicy/` | `Session`, `Destination`, `Decision`, `Rule`, `State`, `Authorizer`, `Store`, `Issuer`, `ProxyURL`. The decision point: policy stage (name/CIDR/protocol/port) and DNS stage (resolved addresses). |
-| `gateway/` | `mproxy.OriginTransport`: authorization before dial, address pinning, uTLS Chrome handshake with strict verification, selective identity masking, per-session pooling, exit selection, synthetic failures tagged with `X-M1nervac0nsole-Gateway`. |
-| `traffic/` | The recording proxy. Terminates client TLS, parses HTTP/1.1 and h2, runs addons, stores exchanges. `OpenWithTransport(dir, addr, originTransport)`; a nil transport is the unguarded path and production never uses it. |
+| `gateway/` | `mproxy.OriginTransport`: authorization before dial, address pinning, uTLS Chrome handshake with strict verification, selective identity masking, per-session pooling, exit selection, the per-host noise governor (`Pacer`), synthetic failures tagged with `X-M1nervac0nsole-Gateway`. |
+| `traffic/` | The recording proxy. Terminates client TLS, parses HTTP/1.1 and h2, runs addons, stores exchanges, and provides HAR 1.2 import/export, scoped replay (`ReplayRecorded`), capture rewrite rules and WebSocket transcript paging. `OpenWithTransport(dir, addr, originTransport)`; a nil transport is the unguarded path and production never uses it. |
 | `execbox/` | Privileged supervisor. Per session: network namespace, veth, relay/resolver access and optional scoped direct packet rules, cgroup v2 limits, mount namespace, uid drop, `PREFIX`/`PATH` for installs, atomic publish into the persistent toolbox bin. |
 | `third_party/go-mitmproxy/` | Pinned v1.9.2 copy with the `OriginTransport` hook (see its `PATCH`). The only vendored patch in the tree. |
 
@@ -34,12 +34,13 @@ Recorded HTTP always uses the gateway. The backend wraps the installed execbox c
 3. `Dial` reads the session from `Proxy-Authorization`, asks `netpolicy` about the authority, resolves it, re-checks every resolved address, pins one, and applies the exit.
 4. `Handshake` runs a Chrome uTLS profile with strict verification unless the session holds an explicit certificate exception for that authority.
 5. `RoundTrip` re-checks the destination, strips gateway credentials and hop-by-hop headers, preserves duplicate headers, `Accept`, `Cookie` and `Authorization`, and uses `http2.Transport` or `http.Transport` according to the negotiated ALPN.
-6. The recorder stores the exchange. A gateway-produced failure is stored with its stage, never as the target's answer.
+6. After authorization and before dialling or reusing an upstream connection, `RoundTrip` takes one pacing slot for the destination host from the gateway's noise governor (`gateway/pace.go`, `Pacer.Acquire`); the recorder never paces, so an exchange is delayed at most once. The `noise_profile` setting (`off`, the default; `polite` at 5 requests/s and 4 in flight; `stealth` at 1 request/s and 1 in flight, with longer jitter) supplies the per-host token bucket, in-flight cap and jitter, and a `429`/`503` response extends that host's backoff by its `Retry-After`, or by the profile default when the header is absent, up to the profile cap of 60 s. With `off`, the hook adds no latency.
+7. The recorder stores the exchange. A gateway-produced failure is stored with its stage, never as the target's answer.
 
 ### Identity and route selection
 
 - Origin TLS on the recorded path uses Chrome uTLS. Header masking replaces only missing or recognized tool-default User-Agent values; deliberate custom UAs and credentials are preserved. Stealth uses `navigation`: eligible bodyless GET/HEAD requests receive navigation headers without overwriting caller choices. Careful, Standard and Unbound use `ua` masking on recorded traffic. Enrichment uses recorded gateway sessions with navigation masking.
-- Profiles provide speed guidance, not enforced rate or thread ceilings. Only tool-run concurrency is bounded by default: 16 global and 16 per target.
+- Speed profiles provide guidance, not enforced rate or thread ceilings. Only tool-run concurrency is bounded by default: 16 global and 16 per target. Per-host pacing is enforced separately by the gateway when `noise_profile` is `polite` or `stealth`; `off` is the default and `stealth` speeds nothing else up.
 - Interactive HTTP retains recorder proxy environment settings, even when its process has a direct lane. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit **both** proxy environment and proxy argv only after a lane snapshot is available. Execution refuses if that selected lane disappears; it does not silently fall back to an unscoped route. Raw tools can use scoped direct sockets regardless of their HTTP proxy environment.
 - The Nmap manifest offers `scan=sS` (default SYN), `sT` (TCP connect), or `sU` (UDP) and supplies `--privileged -Pn -n`. `--privileged` tells Nmap to use the granted raw capability despite uid 1000; it does not grant root. `-Pn` avoids off-port discovery probes. For equivalent Bash commands, include `--privileged -Pn`; use backend `port_scan`/`tcp_probe` when no lane is available.
 - The separate masking-egress proxy, its package, subcommand and environment settings are retired.
@@ -71,6 +72,9 @@ The backend polls every second, with one combined one-second deadline for policy
 - `Proxy-Authorization` is never stored: the session credential would otherwise be captured in plaintext.
 - Research provenance is separate from engagement evidence; a public advisory read is not target evidence.
 - `evidence/` pins a finding's blob independently of the disposable traffic store.
+- Traffic tooling crosses the same boundary. Replay (`POST /api/traffic/replay`, `traffic.ReplayRecorded`) re-sends a recorded request through the task's recorder session, so the gateway authorizes it and the recorder stores the new exchange; it needs a task and refuses when no recorder session exists. It refuses a preview-only capture, a request body over 8 MiB, a `CONNECT` or non-token method, and a stored URL that is not absolute `http(s)` or still carries userinfo; the response body is capped at 2 MiB and reported as truncated.
+- HAR import (`POST /api/traffic/har/import`) requires `task_id` and scope-checks every entry's URL against that task before storing it; a refused or malformed entry is skipped and reported. A new entry gets a deterministic `har-<sha256>` id, while an exchange exported with its original id keeps it on round-trip. A document is capped at 32 MiB and 2000 entries. Export caps at 1000 entries, 20 MiB of raw bytes and 31 MiB of JSON. `GET /api/traffic/messages` pages a WebSocket exchange's stored transcript, optionally one direction (`c2s` or `s2c`).
+- Capture rewrite rules are operator-only and global. An enabled rule edits matching requests before the recorder forwards them; every edited exchange's stored response head carries an `X-M1nervac0nsole-Rewrite` line, so it cannot be mistaken for what the target answered, and a new rule is created disabled.
 - Direct traffic bypasses gateway identity masking and HTTP recording. Preserve execution artifacts and pinned pcap evidence; replay safe HTTP through the recorder when inspectable request/response evidence is needed.
 
 ## Isolation model
@@ -100,6 +104,16 @@ DELETE /api/tasks/{id}/policy/cert-exceptions/{eid}
 
 A task with no authorized rule is blocked by design. Approve at least one destination before expecting target traffic: in the console, the task's scope-rule card lists every rule with Approve / Revoke (`GET /api/tasks/{id}/scope/rules` carries `authorized`, `protocol` and `ports`).
 
+```sh
+# Noise governor and traffic tooling (admin API)
+GET    /api/noise
+PUT    /api/noise                      # {"profile":"off"|"polite"|"stealth"}
+POST   /api/traffic/replay             # {"id":"<exchange id>","task_id":<id>}
+POST   /api/traffic/har/import?task_id=<id>
+GET    /api/traffic/har/export?ids=<id,id>
+GET    /api/traffic/messages?id=<exchange id>&direction=c2s|s2c
+```
+
 ## Browser roles
 
 - **Testing**: native Chromium over CDP (`browser_*`), task-bound, with live view, upload/download, dialogs and operator takeover. An unbound chat has none.
@@ -117,3 +131,4 @@ A task with no authorized rule is blocked by design. Approve at least one destin
 - A task's Chromium holds its own session, issued at launch and revoked when the browser closes or is evicted.
 - Origin certificates are verified strictly; the exception is per session and per authority, and is recorded.
 - Raw TCP/UDP/DNS from an approved raw tool is governed by the session packet rules, not by the gateway.
+- The noise governor paces only requests that pass through the recorder and gateway. Direct-lane traffic and a tool that ignores its proxy environment are not paced; the governor is not a security boundary.

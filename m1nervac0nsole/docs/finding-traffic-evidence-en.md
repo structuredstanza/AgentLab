@@ -12,6 +12,8 @@ Once the feature is on, the default flow is: save the finding → automatically 
 
 It stays compatible with existing callers. You can still bind explicitly and immediately via `report_finding`'s `traffic_refs` / `evidence_hint_id`. Binding is optional. For a non-HTTP vulnerability such as TCP, when nothing has been collected yet, or when you cannot find the exact record, you may omit the references and still report and write the report normally. We recommend leaving other verifiable evidence — command output, logs, and so on — and explaining why you did not bind; no new required input field is added. Every ID you submit must be valid and its body intact. If even one fails, the entire binding operation for this call is rolled back. If an explicit bind-while-reporting fails, the whole report is rolled back. Appending the same snapshot again does not add a binding and does not overwrite the description.
 
+Every finding also carries two states independent of the human triage `status`: a machine-checked `verification_status` (`unverified`, `verified` or `failed`) with a `verification_note`, and a `report_state` (`none`, `draft`, `final` or `stale`). Triaging a finding describes what a person decided; verification says whether its declared proof holds against the bound evidence; report state says whether the stored report still matches that evidence.
+
 ## Agent ID scheme and report version
 
 New optional parameters were added to `report_finding`, and the array order is the initial evidence order:
@@ -21,11 +23,15 @@ New optional parameters were added to `report_finding`, and the array order is t
   "traffic_refs": [
     {"traffic_id": "real traffic ID", "role": "baseline", "note": "normal account request"},
     {"traffic_id": "another real traffic ID", "role": "proof", "note": "reproduction request"}
-  ]
+  ],
+  "evidence_quotes": ["admin_password=hunter22"],
+  "poe_level": 3
 }
 ```
 
 The roles are `baseline` (normal control), `proof` (vulnerability proof), `verification` (supplementary verification), and `supporting` (supporting evidence, the default). First cross-check against real records with `traffic_search` / `traffic_get`. Use the domain and the timestamp only to narrow down candidates, and do not assume task attribution.
+
+`evidence_quotes` and `poe_level` are the optional S1 declaration: an array of exact lines and a proof-of-exploitation level from 0 to 4 (1 error, timing or response variation; 2 structural manipulation; 3 actual data extracted; 4 critical impact). `report_finding` and `update_finding_report` both accept them, and a level outside 0-4 is an error. `update_finding_report` validates the declaration before it writes anything; `report_finding` records the finding first, so a bad declaration fails after registration and never prevents it. `update_finding_report` replaces the stored declaration only when the call carries `evidence_quotes` or `poe_level`, so a plain report edit keeps it.
 
 The prompt draws on [CyberStrikeAI's vulnerability-reporting tool guidance](https://github.com/RuoJi6/CyberStrikeAI/blob/54d56774b8bd285817d16d48b70a4a5e6e0963f7/internal/app/vulnerability_tools.go), combined with this project's optional-binding convention, but without adding a rule that makes a reason-for-not-binding mandatory. You must not guess IDs, and you should not probe repeatedly just to fill in evidence.
 
@@ -39,7 +45,30 @@ With automatic binding on, `add_hint` / `add_task_hint` can store `traffic_refs`
 
 When an existing vulnerability is missing a binding, you can supplement it with `bind_finding_traffic(finding_id, traffic_refs)` without registering it again. `list_findings` / `list_task_findings` / `node_detail` / `get_task_node_detail` return explicit `finding_id` and `finding_node_id`, and the old `id` keeps its exploration-node meaning.
 
-At startup, only optional properties are added to the old tool schema; the original default traffic-tool binding is extended to the report Agent as well, and the supplementary binding tool is, by default, left to the report Agent. Custom binding lists, prompts, descriptions, and the enabled state are preserved as-is. Guidance is added all at once after the final tool assembly is done. The reporting role is responsible for handing over evidence already in hand, and the report Agent is responsible for cross-checking, binding, and writing the report. When a platform conversation has no task context, it must hand off to the task Agent as a structured hint and must not report directly. Before judging a task complete, it must first hand over the evidence already in hand, and it is not forced to wait when there is no traffic to bind. A failed `report_finding` does not trigger the report Agent.
+At startup, only optional properties are added to the old tool schema; the original default traffic-tool binding is extended to the report Agent as well, and the supplementary binding tool is, by default, left to the report Agent. Custom binding lists, prompts, descriptions, and the enabled state are preserved as-is. Guidance is added all at once after the final tool assembly is done. The reporting role is responsible for handing over evidence already in hand, and the report Agent is responsible for cross-checking, binding, and writing the report. When a platform conversation has no task context, it must hand off to the task Agent as a structured hint and must not report directly. Before judging a task complete, it must first hand over the evidence already i…
+
+## Machine-checked verification (S1)
+
+`findings.verification_status` (`unverified`, `verified`, `failed`) and `verification_note` are recomputed from the declared proof and the bound response bodies, independently of the triage `status`. The check lives in `db/finding_verification.go` (`VerifyFinding`, `assessFindingProof`) and runs after `report_finding` commits (`agent.FindingVerifier`, installed by `server/finding_workflow.go`), after a binding is added or changed (the `bind_finding_traffic` tool or the traffic API's `POST`/`PATCH`/`DELETE`/`PUT /order`), and after `update_finding_report` stores a new declaration. It is a state, not a gate: a failed check never rolls back the finding, the binding, or the report.
+
+`report_finding` always writes the declaration it parsed, so a re-report that omits `evidence_quotes` and `poe_level` clears the stored proof and returns the finding to `unverified`; it cannot inherit a stale `verified` state. `update_finding_report` keeps the declaration unless the call carries one.
+
+Only bindings with role `proof` or `verification` are read. A finding becomes `verified` when `poe_level` is at least 3 and every supplied quote of eight or more runes (after whitespace normalization) appears verbatim, case-sensitively, in one of those response bodies. A checked quote that is absent from every body makes it `failed`, and the note names the quote. Otherwise it stays `unverified`, with the reason recorded: no proof traffic bound, POE below L3, no quotes, quote too short, an unreadable or non-text body, or a quote not found within the 4 MiB read cap of a truncated body. A body is decoded once from its declared `Content-Encoding` (`gzip` or `deflate`); an unsupported or stacked coding is unreadable rather than compared as raw bytes.
+
+A completed retest feeds the same field in the transaction that seals it (`db/finding_retests.go`, `FinishFindingRetest`). `reproduced` sets `verified` and notes the retest id; `fixed` and `inconclusive` only append a note, and `fixed` also changes the triage status. Neither clears the original proof.
+
+Finding list and detail responses carry `verification_status`, `verification_note`, `evidence_quotes` and `poe_level` (`server/dto.go`). The list, grouping, asset tree, and export share one filter parser, so `verification_status=verified|failed|unverified` is accepted there and any other value is a `400` (`server/findings_groups.go`). The detail page shows the badge, the level, and every quote.
+
+## Report state
+
+`findings.report_state` is `none`, `draft`, `final` or `stale`, and `report_evidence_version` records the evidence version a stored report adopted.
+
+- `none` is the default for a finding that has never had a report written.
+- Writing a report sets `draft` and records the adopted version. A call that passes no `evidence_version` adopts nothing: it records `0` when the finding has no evidence and `-1` otherwise, so it is not treated as covering a later evidence version (`db/finding_traffic.go`, `SetFindingReportVersionByNodeID`).
+- With `report_auto_generate` on (the default), task close writes `tasks/<id>/report.md` atomically and marks every finding of the task `final`, adopting its current evidence version (`server/report_artifact.go`, `MarkTaskReportGenerated`). The report renders coverage, proof strength, verification, counter-evidence, duplicate links and each finding's report state, and warns where the text predates the evidence. `GET /api/tasks/{id}/report/artifact` serves the stored Markdown and returns `404` when the task never produced one.
+- The notifier tick calls `MarkStaleReports` (at most 50 per pass) before the notification master switch: a finding whose `evidence_version` is greater than `report_evidence_version` while `draft` or `final` becomes `stale`. Each newly stale finding is queued once per enabled `on_finding` trigger with a message that its evidence changed; the stored report text is never rewritten (`server/report_artifact.go`, `db/findings.go`).
+
+Finding list and detail responses include `report_state`, and the detail page labels it. When `duplicate_of` is set, the same response carries the id and the task report renders a `Duplicate of` line.
 
 ## API
 
@@ -59,9 +88,9 @@ A version/ordering set conflict or a write while archiving is in progress return
 
 ## Storage and migration
 
-At startup an idempotent migration is run against PostgreSQL. It newly adds the `traffic_evidence_snapshots` and `finding_traffic_bindings` tables and the `findings.evidence_version` / `report_evidence_version` columns (default `0`). It does not guess supplementary bindings from past text.
+At startup an idempotent migration is run against PostgreSQL. It newly adds the `traffic_evidence_snapshots` and `finding_traffic_bindings` tables and the `findings.evidence_version` / `report_evidence_version` columns (default `0`), plus the verification and report-lifecycle columns: `verification_status` (default `unverified`), `verification_note`, `counterevidence`, `confidence_rationale`, `report_state` (default `none`), `duplicate_of`, `evidence_quotes` (JSONB, default `[]`) and `poe_level` (0-4, default `0`). It does not guess supplementary bindings from past text.
 
-A snapshot stores the original traffic ID, the capture time, the URL, the method, the status, the request/response headers, the body length, and the SHA-256. The body is stored by hash at `<data>/evidence/blobs/<first two characters>/<hash>.bin`, kept separate from the cleanup-subject `data/traffic`, so that several vulnerabilities can share a snapshot/body. A snapshot offers no interface for updating its content, and if verification does not match, reading and exporting fail.
+A snapshot stores the original traffic ID, the capture time, the URL, the method, the status, the request/response headers, the body length, and the SHA-256. The body is stored by hash at `<data>/evidence/blobs/<first two characters>/<hash>.bin`, kept separate from the cleanup-subject `data/traffic`, so that several vulnerabilities can share a snapshot/body. A snapshot offers no interface for updating its content, and if its stored hash no longer matches the body, reading and exporting fail.
 
 Under the original traffic write lock, the full body is read, including large body blobs and old directory records. The file is persisted and verified first, then a single PostgreSQL transaction records the exploration node, the intent relationship, the vulnerability, the snapshot, and the binding, and only after the commit is the planner notified. On failure, unreferenced files may remain, but no partially recorded business record is created.
 
@@ -93,7 +122,7 @@ Each test package has its own freshly created PostgreSQL test database, specifie
 ```sh
 # Set M1NERVAC0NSOLE_PG_DSN to the relevant isolated test database before running each package. If the explicit setting fails, it must raise an error.
 go test ./<package> -count=1
-go test -race -p 1 ./evidence ./db ./agent ./server -run 'TestEvidence|TestFindingTraffic|TestFindingEvidence|TestReportFindingAtomicContract|TestTaskArchive'
+go test -race -p 1 ./evidence ./db ./agent ./report ./server -run 'TestEvidence|TestFindingTraffic|TestFindingEvidence|TestParseFindingProofArgs|TestVerifyFinding|TestRetestResultUpdatesVerification|TestMarkStaleReports|TestRefreshStaleReports|TestUpdateFindingReportStoresProof|TestReportFindingAtomicContract|TestTaskArchive'
 ```
 
 Frontend verification includes `npx tsc --noEmit`, a Biome check of the affected files, a Webpack build, and a `NEXT_EXPORT=1` static export. Use a separate cache directory so that a running dev server is not overwritten.

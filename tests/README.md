@@ -6,8 +6,8 @@
 tests/run.sh            # all (go, proxy, python, web)
 tests/run.sh go         # m1nervac0nsole Go vet + tests (-p 1)
 tests/run.sh proxy      # host provider-proxy tests (deployment/cliproxy/run-tests.sh)
-tests/run.sh python     # deployment/lab/verification suites (stdlib unittest, 238 tests)
-tests/run.sh web        # Next.js UI (Vitest, 34 test files)
+tests/run.sh python     # deployment/lab/verification suites (stdlib unittest, 266 tests)
+tests/run.sh web        # Next.js UI (Vitest, 48 test files)
 ```
 
 Additional standalone checks outside `tests/run.sh`:
@@ -43,7 +43,7 @@ Go requires white-box test files (`package db`, `package server`, ...) to reside
 | `m1nervac0nsole/tests/go/manifest` | 4 | 19 | Tool manifest parsing, emission, golden fixtures, live builtin manifests |
 | `m1nervac0nsole/tests/go/scope` | 1 | 3 | Engagement scope: exclusion rules, enforcement |
 | `m1nervac0nsole/tests/go/nativeproxy` | 1 | 11 | Native provider-proxy client |
-| `m1nervac0nsole/tests/go/config` | 1 | 1 | Config loading and env overrides |
+| `m1nervac0nsole/tests/go/config` | 1 | 3 | Config loading and env overrides |
 | `m1nervac0nsole/tests/go/useragent` | 1 | 1 | Outbound request identity header source walk |
 
 Fixtures for the manifest goldens live in `m1nervac0nsole/tests/go/manifest/testdata/golden` and sample fixtures live in `m1nervac0nsole/tests/fixtures/`.
@@ -52,45 +52,47 @@ Fixtures for the manifest goldens live in `m1nervac0nsole/tests/go/manifest/test
 
 | Area | Files | Tests |
 |---|---|---|
-| `server/` | 156 | 567 |
-| `db/` | 78 | 310 |
-| `agent/` | 55 | 178 |
-| `third_party/norma/` | 41 | 161 |
-| `traffic/` | 22 | 94 |
+| `server/` | 180 | 641 |
+| `db/` | 92 | 352 |
+| `agent/` | 70 | 230 |
+| `third_party/norma/` | 43 | 164 |
+| `traffic/` | 27 | 106 |
 | `execbox/` | 8 | 78 |
 | `notify/` | 11 | 75 |
 | `browser/` | 10 | 60 |
-| `gateway/` | 3 | 32 |
-| `llmpool/` | 3 | 25 |
+| `intercept/` | 17 | 47 |
+| `gateway/` | 4 | 40 |
+| `llmpool/` | 4 | 27 |
 | `third_party/go-mitmproxy/` | 11 | 26 |
-| `intercept/` | 8 | 25 |
 | `enrich/` | 5 | 23 |
-| `llmrec/` | 6 | 21 |
+| `llmrec/` | 7 | 23 |
 | `netpolicy/` | 3 | 17 |
+| `limits/` | 3 | 16 |
 | `evidence/` | 6 | 14 |
-| `limits/` | 2 | 14 |
 | `sidequestion/` | 3 | 14 |
-| `guard/` | 5 | 11 |
+| `guard/` | 6 | 13 |
+| `knowledge/` | 1 | 11 |
+| `report/` | 4 | 10 |
+| `mcphttp/` | 6 | 9 |
 | `plan/` | 1 | 8 |
 | `internal/` | 1 | 6 |
 | `manifest/` | 2 | 6 |
-| `mcphttp/` | 5 | 6 |
-| `report/` | 2 | 6 |
 | `useragent/` | 1 | 4 |
 | `cmd/m1nervac0nsole/` | 2 | 3 |
 | `nativeproxy/` | 1 | 1 |
 
-### `tests/python/` -- stdlib `unittest` suites (238 tests total)
+### `tests/python/` -- stdlib `unittest` suites (266 tests total)
 
-Run with `tests/run.sh python` or `python3 -m unittest discover -s tests/python -p 'test_*.py'`. All six suites synthesize fixtures in temporary directories and touch no live deployment state.
+Run with `tests/run.sh python` or `python3 -m unittest discover -s tests/python -p 'test_*.py'`. All seven suites synthesize fixtures in temporary directories and touch no live deployment state.
 
 | File | Tests | What it covers |
 |---|---|---|
 | [`test_export_traces.py`](python/test_export_traces.py) | 97 | Trace export: legacy/SDK/native v2 parsing, spill recovery, tool schema & history checks, reasoning provenance & sidecar, hardened redaction, split OpenAI deltas, atomic `.tmp` staging, DPO/ORPO contrastive pairs (`--pairs`), replay caps & `replay_manifest.json` |
-| [`test_lab.py`](python/test_lab.py) | 57 | Host control plane: tar archive safety, native proxy unit rendering/migration, shared-state VM guard, split `guest_dist_stale` / `dist_assets_stale` freshness, `image-build`, `resize-state`, stream rotation, `export` flags (`--pairs`, `--verify-learning`, auto `spill_dir`), `prune`, failed-export cleanup, `host-events`, `execute()` hardening |
-| [`test_guest_start.py`](python/test_guest_start.py) | 43 | Guest supervisor: atomic `SKILL_MANIFEST` sync (`sync_skills`), cleanup on diagnostics failure, OpenVPN supervision, `app_env` allowlist (`M1NERVAC0NSOLE_LLM_SPILL_DIR`), capture ring sizing & reserve floor, `execbox` serve/probe gate, `sample_resources` |
+| [`test_lab.py`](python/test_lab.py) | 79 | Host control plane: tar archive safety, native proxy unit rendering/migration, shared-state VM guard, split `guest_dist_stale` / `dist_assets_stale` freshness, `image-build --load`, guarded `restart`, `export-timer`, `resize-state`, stream rotation, `export` flags (`--pairs`, `--if-due`, `--verify-learning`, auto `spill_dir`), key-material export exclusion, `prune`, failed-export cleanup, `host-events`, `execute()` hardening |
+| [`test_guest_start.py`](python/test_guest_start.py) | 44 | Guest supervisor: atomic `SKILL_MANIFEST` sync (`sync_skills`), cleanup on diagnostics failure, OpenVPN supervision, `app_env` allowlist (`M1NERVAC0NSOLE_LLM_SPILL_DIR`, `NORMA_RIPGREP_NO_INSTALL`), capture ring sizing & reserve floor, `execbox` serve/probe gate, `sample_resources` |
 | [`test_verify_completeness.py`](python/test_verify_completeness.py) | 21 | Tier-1 completeness verifier: exit codes, keylog check mapping, byte completeness across `plain`/`sse`/`big`/`ws` and `collected`/`retained`/`exported`/`consumed`, WebSocket frame/close transcript checks, ungranted-port refusal, credential isolation |
 | [`test_verify_capture.py`](python/test_verify_capture.py) | 15 | Tier-2 live-guest capture verifier: prerequisite checks (`tshark`, login, settings, marker), default loopback `403` policy refusal vs `--task-id` `200`/`blocked`, `refusal not recorded` failure, export integrity assertions |
+| [`test_install_sh.py`](python/test_install_sh.py) | 5 | `install.sh` config escaping: script parse, env round-trip with shell-metacharacter passwords, JSON/sed-safe values, numeric port validation |
 | [`test_verify_learning.py`](python/test_verify_learning.py) | 5 | Tier-3 learning eval gate: prerequisite exit `2`, full verified gate (`train.jsonl`, `pairs.jsonl`, `replay_manifest.json`, knowledge, metrics), secret leak/invalid tool JSON/provenance checks, target identifier & prompt-injection checks, replay dominance & metric regression checks |
 
 ### `deployment/cliproxy/` -- host provider proxy tests (93 tests across 19 files)
@@ -101,7 +103,7 @@ The provider proxy patches a pinned upstream CLIProxyAPI tag (`v8.0.47`), so [`d
 
 Runs via `node --test deployment/test_extension_capture.mjs` (executed by CI's `deployment-scripts` job) using `node:vm` against `m1nervac0nsole/extension/background.js`.
 
-### `m1nervac0nsole/web/` -- Next.js UI (34 test files)
+### `m1nervac0nsole/web/` -- Next.js UI (48 test files)
 
 Vitest + jsdom + Testing Library under `m1nervac0nsole/web/tests/`. Run via `tests/run.sh web` (or `cd m1nervac0nsole/web && npm run test -- --run`).
 

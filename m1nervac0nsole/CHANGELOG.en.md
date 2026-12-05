@@ -45,6 +45,7 @@ This document records the changes in this edition. The format follows [Keep a Ch
 
 - `lab image-build --load`, `lab restart` (refuses while tasks are active unless `--force`), `lab export --if-due N`; `--verify-learning` also gates candidate knowledge. `lab start` reports capture-setting drift instead of forcing the settings (`--reset-capture-settings` restores the old behaviour).
 - `lab export-timer install|remove|status [--if-due N]` installs a daily systemd user timer running `lab export --if-due N --verify-learning`.
+- `lab export` no longer copies key material: the guest export skips the at-rest `secret.key` and the recorder CA private key (`traffic/_ca/mitmproxy-ca.pem`), so exports carry `enc:v1:` ciphertext without the key; the CA certificate is still exported.
 
 ### Orchestrator, harness, telemetry and infrastructure hardening
 

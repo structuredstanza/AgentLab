@@ -21,11 +21,12 @@ The application can run without the AgentLab VM. The VM/capture layer is a separ
 | Area | Capabilities |
 | --- | --- |
 | Engagements | Planner/worker orchestration, task scope, goals, findings, pause/resume, draft plan validation, Markdown reporting and operator handoff when blocked |
-| Operator control | Tool interception, allow/deny/ask rules, approval history, notifications (`webhook`/`telegram`/`email`), human-in-the-loop conversations and tool-free side questions |
-| Evidence | Asset and exploration graphs, findings, task reports, tool output, HTTP traffic, browser/extension capture and LLM wake/spill records |
-| Memory | Knowledge and reflection management (including same-intent `recovery-pivot` reflections), search, editing, promotion/demotion, graduation and prompt-injection preview |
+| Operator control | Tool interception, allow/deny/ask rules (with `readonly-platform`/`passive-recon` rule packs, a closed-question judge and risk-scored batch decisions), approval history, notifications (`webhook`/`telegram`/`email`), human-in-the-loop conversations, a per-host noise governor and tool-free side questions |
+| Evidence | Asset and exploration graphs, findings (verification status, counter-evidence, coverage ledger), task reports, tool output, HTTP traffic (HAR import/export, replay, rewrite rules, stream viewer), browser/extension capture and LLM wake/spill records |
+| Memory | Knowledge and reflection management (including same-intent `recovery-pivot` reflections), search, editing, promotion/demotion, graduation, prompt-injection preview and an embedded MITRE ATT&CK/WSTG/CWE lookup |
 | Curator | A persistent chat workspace for reading sources and proposing task-private knowledge; every write proposal requires approval |
-| Providers | Configurable model profiles, OpenAI-compatible transports, failover health pooling and optional native provider-proxy integrations |
+| Providers | Configurable model profiles, OpenAI-compatible transports, failover health pooling, optional native provider-proxy integrations and per-profile User-Agent |
+| Data at rest | LLM keys, task credentials, MCP env, notification config, secret settings and custom tool commands stored as AES-256-GCM `enc:v1:` ciphertext under a local `secret.key` |
 | Research lab | Optional microsandbox VM, VPN-backed runs, packet/process/resource capture, curated SFT/DPO training exports and headless pre-promotion verification |
 
 Existing m1nervac0nsole module paths, environment variables, binary/database names, the `m1nervac0nsole_token` cookie and forensic markers remain compatibility contracts; the rebrand does not migrate those identifiers. The single operator account is `minerva`.
@@ -53,15 +54,17 @@ Screenshots show the current interface using existing local demo fixtures, not a
 flowchart LR
     UI[Operator console] --> API[Go API and task manager]
     API --> Agents[Planner and workers]
-    Agents --> Tools[Tools and traffic recording]
-    API <--> DB[(PostgreSQL)]
-    Agents <--> DB
+    Agents --> Rules[Intercept rules, judge and scope guard]
+    Rules --> Tools[Tools in execbox]
     Tools --> Evidence[Evidence and reports]
+    Tools --> Rec[Recording proxy and gateway]
+    API <--> DB[(PostgreSQL<br/>secrets as enc:v1 ciphertext)]
+    Agents <--> DB
 ```
 
-The browser is a static application embedded into the Go binary. PostgreSQL owns task, graph, finding, reflection and memory state; HTTP capture uses a separate file tree and SQLite index. Provider recording and evidence retention are separate from disposable traffic capture.
+The browser is a static application embedded into the Go binary. PostgreSQL owns task, graph, finding, reflection and memory state; HTTP capture uses a separate file tree and SQLite index. Provider recording and evidence retention are separate from disposable traffic capture. Credential columns are AES-256-GCM ciphertext (`enc:v1:`) keyed by `<data dir>/secret.key` (or `M1NERVAC0NSOLE_SECRET_KEY_FILE`); the key is a local file, never a database row.
 
-Recorded HTTP follows the session recorder -> gateway path: Chrome uTLS and selective tool-default User-Agent masking, with `navigation` headers for Stealth and `ua` masking for Careful/Standard/Unbound. Profiles are guidance, not request-rate ceilings; tool-run concurrency defaults to 16 globally and per target. Revoking a session drops only that session's pooled origin connections via `gateway.DropSession` without disturbing other live sessions. Enrichment uses recorded gateway sessions with navigation masking.
+Recorded HTTP follows the session recorder -> gateway path: Chrome uTLS and selective tool-default User-Agent masking, with `navigation` headers for Stealth and `ua` masking for Careful/Standard/Unbound. Profiles are guidance, not request-rate ceilings; tool-run concurrency defaults to 16 globally and per target. An optional `noise_profile` governor (off by default) paces proxied requests per origin host with a token bucket, jitter, an in-flight cap and `Retry-After` backoff inside the gateway dial path (`gateway/pace.go`, `server/noise.go`). Revoking a session drops only that session's pooled origin connections via `gateway.DropSession` without disturbing other live sessions. Enrichment uses recorded gateway sessions with navigation masking.
 
 All testing subprocesses, including SDK/Bash, scripts and manifests, use the backend-wrapped execbox client (with a 32 MiB `MaxRunOnceMemoryBytes` output cap and execution telemetry). With live `tun0` and no operator global proxy, they can receive a scoped IPv4 direct lane; research/install stay relay-only. Interactive HTTP keeps recorder proxy settings. Standard/Unbound bulk-HTTP manifests declaring `RateRPS` omit proxy environment and argv only after a lane snapshot is available, and refuse execution if it disappears. Raw tools can use the lane regardless of HTTP proxy settings.
 
@@ -79,7 +82,7 @@ Direct traffic has no gateway masking or HTTP recording. Preserve execution arti
 | --- | --- |
 | [`m1nervac0nsole/`](m1nervac0nsole/) | Console application, backend packages, frontend, agent tools and application documentation |
 | [`lab`](lab) | Host CLI for the optional research VM (builds, asset/binary staleness, lifecycle, exports, pruning) |
-| [`deployment/`](deployment/) | Guest image (`Dockerfile`, `Dockerfile.toolchain`, `image-capabilities.txt`), VM spec (`sandbox.yaml`), guest supervision/export (`guest-start.py`, `guest-export.py`), host provider proxy (`cliproxy/`, `build-cliproxy.sh`, `m1nervac0nsole-cliproxy.service`), trace/DPO export (`export_traces.py`), verification gates (`verify_capture.py`, `verify_completeness.py`, `verify_learning.py`), fixtures and extension capture tests (`test_extension_capture.mjs`) |
+| [`deployment/`](deployment/) | Guest image (`Dockerfile`, `Dockerfile.toolchain`, `image-capabilities.txt`), VM spec (`sandbox.yaml`), guest supervision/export (`guest-start.py`, `guest-export.py`), host provider proxy (`cliproxy/`, `build-cliproxy.sh`, `m1nervac0nsole-cliproxy.service`), trace/DPO export (`export_traces.py`), verification gates (`verify_capture.py`, `verify_completeness.py`, `verify_learning.py`), fixtures, extension capture tests (`test_extension_capture.mjs`) and the scheduled export units (`agentlab-export.service`, `agentlab-export.timer`) |
 | [`tests/`](tests/) | Umbrella runner (`tests/run.sh`) and Python suites (`tests/python/`) |
 | [`.github/workflows/`](.github/workflows/) | CI workflows |
 
@@ -88,6 +91,7 @@ Inside [`m1nervac0nsole/`](m1nervac0nsole/), the Go workspace spans:
 - **Core orchestration & API**: `cmd/m1nervac0nsole/`, `server/`, `agent/`, `config/`, `db/`, `plan/`, `report/`, `notify/`, `sidequestion/`
 - **Network, isolation & safety**: `traffic/`, `intercept/`, `guard/`, `scope/`, `netpolicy/`, `gateway/`, `execbox/`, `enrich/`, `evidence/`, `limits/`, `useragent/`
 - **Tools, browser & LLM transport**: `manifest/`, `browser/`, `extension/`, `llmpool/`, `llmrec/`, `nativeproxy/`, `mcphttp/`
+- **Reference knowledge**: `knowledge/` (embedded MITRE ATT&CK, WSTG and CWE pack served read-only by `knowledge_lookup`) with its generator in `scripts/knowledge/`
 - **Vendored SDKs, UI, tests & assets**: `third_party/norma/`, `third_party/go-mitmproxy/`, `web/`, `internal/testlock/`, `tests/` (black-box Go suites in `tests/go/`), `skills/`, `docs/`, `scripts/`, `screenshots/`
 
 ## Relationship to upstream ARTEX
@@ -115,11 +119,14 @@ flowchart LR
     subgraph GUEST [Sandbox guest]
         C
         P[Recording proxy 127.0.0.1:8788<br/>SQLite index + file tree]
-        GW[Gateway<br/>authorize - resolve and pin -<br/>uTLS - selective masking]
+        GW[Gateway<br/>authorize - resolve and pin -<br/>uTLS - masking - noise pacing]
         NP[netpolicy session rules<br/>operator-approved scope]
+        EX[execbox supervisor<br/>one unprivileged netns per run]
         T[Testing tools<br/>uid 1000, private netns]
         CAP[tcpdump ring]
     end
+    C -->|execbox socket| EX
+    EX -->|spawns each tool process| T
     T -->|proxy env: every HTTP client| P
     P --> GW
     GW <--> NP
@@ -136,7 +143,7 @@ The host also runs a native provider proxy (`deployment/cliproxy/`) on its own :
 
 ### Run the application
 
-Start with the [application guide](m1nervac0nsole/README.md) for configuration, source builds and local development. The source toolchain is Go **1.26.3**, Node.js **22** and PostgreSQL **16**; npm dependencies require Node.js **22.22.2 or newer**.
+Start with the [application guide](m1nervac0nsole/README.md) for configuration, source builds and local development. The source toolchain is Go **1.26.10**, Node.js **22** and PostgreSQL **16**; npm dependencies require Node.js **22.22.2 or newer**.
 
 - Go and frontend commands run inside `m1nervac0nsole/`, not the repository root.
 - A deployable binary must include the static frontend and the `embedui` build tag. A plain `go build` does not ship the console UI.
@@ -154,16 +161,19 @@ After provisioning, run these commands from the repository root:
 ```sh
 ./lab build                         # Build the embedded UI, binary, skills and guest scripts
 ./lab image-build                   # Build and capability-check the configured image as a candidate
+./lab image-build --load            # ...and load the candidate into microsandbox
 ./lab start                         # Start the VM and capture services
 ./lab start --vpn /path/to/lab.ovpn  # ...or start through an OpenVPN profile (one start, not both)
+./lab restart                       # Stop then start; refuses while an unfinished task exists (--force overrides)
 ./lab status
 ./lab exec -- python3 -c 'print("guest execution")'
 ./lab export [--pairs] [--verify-learning]  # Export recorded data, optional pairs, and learning check
+./lab export-timer install          # Daily systemd user timer: export only when tasks closed (--if-due N)
 ./lab prune <export-id>             # Delete only what a verified export contains
 ./lab stop                          # Graceful shutdown and capture finalization
 ```
 
-`lab` separates compiled binary staleness (`guest_dist_stale`, which excludes `m1nervac0nsole/skills` and guest Python scripts) from runtime asset staleness (`dist_assets_stale`), so skill or script edits sync into `deployment/guest-dist/` without forcing a full binary rebuild. `lab start` refreshes the host-built application through a read-only `/dist` mount (while `guest-export.py` streams `/state` captures, online SQLite backups, and logs during `./lab export`). Change source and rebuild/restart; do not manually replace guest binaries. Use `./lab --help` for the command interface. A lab-provisioned UI is published on `http://127.0.0.1:8787`; credentials are local deployment state, not a public default login.
+`lab` separates compiled binary staleness (`guest_dist_stale`, which excludes `m1nervac0nsole/skills` and guest Python scripts) from runtime asset staleness (`dist_assets_stale`), so skill or script edits sync into `deployment/guest-dist/` without forcing a full binary rebuild. `lab start` refreshes the host-built application through a read-only `/dist` mount (while `guest-export.py` streams `/state` captures, online SQLite backups, and logs during `./lab export`). Change source and rebuild/restart; do not manually replace guest binaries. `./lab restart` is `stop` then `start` and refuses while the guest API reports a task that is not done, failed or timed out (`--force` overrides); `./lab export-timer install [--if-due N]` installs a daily systemd user timer that runs `export --if-due N --verify-learning` only after enough tasks closed (default five), and `remove`/`status` manage it. Use `./lab --help` for the command interface. A lab-provisioned UI is published on `http://127.0.0.1:8787`; credentials are local deployment state, not a public default login.
 
 To turn raw LLM snapshots into redacted training data and DPO/ORPO contrastive pairs, run [`deployment/export_traces.py`](deployment/export_traces.py) (with optional `--pairs` -> `pairs.jsonl`, `--max-per-task`, `--max-per-prompt`, `--anchor-ratio` / `--anchors-file` -> `replay_manifest.json`, and `--spill-dir` to recover `>256 KiB` spilled responses).
 
@@ -179,7 +189,7 @@ The optional lab records configured model requests/responses, tool activity, ins
 
 Important boundaries:
 
-- **Raw captures and exports are sensitive.** Prompts, credentials, target data, OAuth callback material and provider capabilities can appear in recordings, and an export is credential-bearing by design so it stays faithful to the database it captured. Keep runtime state and raw exports private, and redact before sharing.
+- **Raw captures and exports are sensitive.** Prompts, credentials, target data, OAuth callback material and provider capabilities can appear in recordings. An export is credential-bearing by design so it stays faithful to the database it captured: database dumps carry `enc:v1:` ciphertext, and exports deliberately omit the at-rest key (`secret.key`) and the recorder CA's private key, so the ciphertext stays locked. Keep runtime state and raw exports private, and redact before sharing.
 - **Redaction is heuristic.** Training exports are not guaranteed free of secrets or personal data. Review and minimize them before sharing or training.
 - **Only exposed reasoning is available.** Provider summaries and opaque replay state are not hidden chain-of-thought. Encrypted TLS in a packet capture is decryptable only with the keylog the capture session writes beside it, and that keylog travels with the export.
 - **Capture is not tamper-proof.** Online file/packet copies are not atomic machine checkpoints; guest root can affect guest-side recordings. Export hashes detect later changes, not the authenticity of the original run.
@@ -194,8 +204,8 @@ From the repository root, [`tests/run.sh`](tests/run.sh) runs all or selected su
 
 - **Go (`go`)**: `go vet ./...` and serial `go test -p 1 ./...` inside `m1nervac0nsole/`. Database-backed Go tests silently skip without `M1NERVAC0NSOLE_PG_DSN`; use a disposable test database, never a live engagement database.
 - **Provider proxy (`proxy`)**: `deployment/cliproxy/run-tests.sh`.
-- **Python (`python`)**: 6 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 238 tests).
-- **Web (`web`)**: Vitest suite under `m1nervac0nsole/web/tests/` (149 tests across 34 files).
+- **Python (`python`)**: 7 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_install_sh.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 266 tests).
+- **Web (`web`)**: Vitest suite under `m1nervac0nsole/web/tests/` (188 tests across 48 files).
 
 ## Contributing and security
 

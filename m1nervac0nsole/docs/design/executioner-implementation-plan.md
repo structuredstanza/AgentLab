@@ -1,6 +1,7 @@
 <!-- Design record (2026-11-13). Plans A, B, D and E shipped; Plan C closed by its gate. -->
 
 <!-- Superseded in part (2026-11-14): the Playwright MCP browser that Plan B enabled is retired. The testing browser is the native Chromium driver (`browser/`, `server/browser_registry.go`) and the research browser is Obscura (`obscura mcp --stealth`); the Playwright MCP and CLI launchers are no longer installed in either image. Every Playwright MCP reference below describes the retired path. -->
+<!-- Status 2026-12-05: Plan C is moot, replaced by the native driver (live view, upload/download, dialogs and operator takeover); Plan E4 shipped as the read-only `POST /mcp` surface in `server/mcp_server.go` (`list_assets`, `get_asset`, `list_findings`, `list_scope`, `get_remediation_report`). Current behaviour: `docs/design/network-layer.md` and `docs/system-reference.md`. -->
 
 # Implementation plans: features pulled from Executioner
 

@@ -1,4 +1,5 @@
 <!-- Design record (2026-11-11). Shipped. -->
+<!-- Status 2026-12-05: the paths below are pre-rebrand (`artex-global/`, module `github.com/Autumn-27/artex`); the package is now `m1nervac0nsole/` under `github.com/structuredstanza/AgentLab`. The memory lifecycle has since gained lesson status control, disputed knowledge, auto-drafted knowledge candidates and the never-used filter; `docs/system-reference.md` section 9 describes current behaviour. The embedded taxonomy pack is separate (`knowledge/README.md`). -->
 
 # Knowledge base + reflection pool (spec v1)
 

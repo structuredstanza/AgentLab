@@ -1,4 +1,5 @@
 <!-- Design record (2026-11-12). Shipped. -->
+<!-- Status 2026-12-05: this record predates the embedded knowledge pack, lesson status control, disputed knowledge, auto-drafted candidates and the never-used knowledge filter. `docs/system-reference.md` section 9 and `knowledge/README.md` describe current behaviour. -->
 
 # Memory layer refactor - design v2 (after adversarial review)
 

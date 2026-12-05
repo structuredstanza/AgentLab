@@ -1,4 +1,5 @@
 <!-- Design record (2026-11-11). Shipped. -->
+<!-- Status 2026-12-05: the visual outcomes remain current. The compatibility boundary below applied to this rebrand pass only; a later identifier cutover renamed environment variables and module/package paths to the `M1NERVAC0NSOLE_*` / `m1nervac0nsole` forms. `docs/system-reference.md` describes the system as it is. -->
 
 # m1nervac0nsole: UI refactor and rebrand plan
 

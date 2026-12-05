@@ -8,7 +8,7 @@ A side-question answer is generated from a snapshot of the agent context taken a
 
 ## Implementation scope
 
-Go, norma v0.3.7, Next.js, and the existing Markdown, ResizablePanel, Drawer, and AlertDialog components are used as they are. The norma source was not modified and no new dependency was added for side questions. Promotion of Planners, Workers inherited from other tasks, and tool-style subtasks is outside this scope.
+Go, norma v0.4.6, Next.js, and the existing Markdown, ResizablePanel, Drawer, and AlertDialog components are used as they are. The norma source was not modified and no new dependency was added for side questions. Promotion of Planners, Workers inherited from other tasks, and tool-style subtasks is outside this scope.
 
 ```mermaid
 flowchart LR
@@ -59,7 +59,7 @@ Behavior and return values per request are as follows:
 - `GET /api/side-questions/{requestID}/events` sends `snapshot` SSE events. `id` is an increasing sequence number, and `data` is the full cumulative request object. When a clear occurs, it sends `cleared`.
 - `POST /api/side-questions/{requestID}/cancel` explicitly cancels a request. The terminal status can be read from the record or from SSE.
 
-A question may be at most 4000 characters. The service returns 409 if there is no snapshot, if the model configuration has changed, if the same parent session is already being processed, or if the idempotency ID conflicts. It returns 429 if the global concurrency limit is reached. Each SSE connection first sends the full cumulative state, so a client does not depend on text fragments it received earlier. The frontend merges responses by request ID and sequence number, and it discards earlier callbacks when the parent session is switched or cleared.
+A question may be at most 4000 characters. The service returns 409 if there is no snapshot, if the model configuration has changed, if the same parent session is already being processed, if the idempotency ID conflicts, if the parent task is archived or being deleted, or if the intent-scoped parent (`/api/tasks/{id}/intents/{iid}`) names an intent that is stopped (a deleted Worker). It returns 429 if the global concurrency limit is reached. Each SSE connection first sends the full cumulative state, so a client does not depend on text fragments it received earlier. The frontend merges responses by request ID and sequence number, and it discards earlier callbacks when the parent session is switched or cleared.
 
 ## Validation and references
 

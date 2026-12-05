@@ -1,6 +1,6 @@
 <!-- Design record (2026-11-13). Browser gate closed; Plan C closed. -->
 
-<!-- Superseded in part (2026-11-14): the Playwright MCP browser and the recorder-to-masker chain described below are retired. The testing browser is the native Chromium driver (`browser/`, `server/browser_registry.go`), the research browser is Obscura (`obscura mcp --stealth`), and the recording proxy owns the origin transport itself (`gateway/`). The masking proxy survives only for asset-enrichment probes and is pending retirement. -->
+<!-- Superseded in part (2026-11-14; masking proxy retired 2026-12-05): the Playwright MCP browser and the recorder-to-masker chain described below are retired. The testing browser is the native Chromium driver (`browser/`, `server/browser_registry.go`), the research browser is Obscura (`obscura mcp --stealth`), and the recording proxy owns the origin transport itself (`gateway/`). Asset enrichment now uses recorded gateway sessions with navigation masking; the current path is `docs/design/network-layer.md`. -->
 
 # Open items: what is left and how to close each
 
