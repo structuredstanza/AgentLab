@@ -5,7 +5,7 @@
 AgentLab is a private two-layer monorepo at `/mnt/Research/AgentLab`:
 
 - **Root layer** -- the lab/capture environment: `lab` (stdlib Python CLI driving a microsandbox VM), `deployment/` (guest image, host provider proxy, export + verification scripts), and local-only runtime state (`state/`, `exports/`, `proxy-state/`, `secrets/`).
-- **`m1nervac0nsole/`** -- the application under development: m1nervac0nsole, the m1nervac0nsole-based autonomous LLM multi-agent penetration-testing console. Go backend (`module github.com/structuredstanza/AgentLab/m1nervac0nsole`, `go 1.26.3`) + Next.js 16 frontend statically exported and embedded into the single binary. PostgreSQL is the system of record. The rebrand is presentation-only: m1nervac0nsole environment, authentication, database, binary and forensic identifiers remain compatibility contracts.
+- **`m1nervac0nsole/`** -- the application under development: m1nervac0nsole, the m1nervac0nsole-based autonomous LLM multi-agent penetration-testing console. Go backend (`module github.com/structuredstanza/AgentLab/m1nervac0nsole`, `go 1.26.10`) + Next.js 16 frontend statically exported and embedded into the single binary. PostgreSQL is the system of record. The rebrand is presentation-only: m1nervac0nsole environment, authentication, database, binary and forensic identifiers remain compatibility contracts.
 
 AGPL-3.0 fork of upstream m1nervac0nsole; do not replace the customized deployment with a stock upstream release. The tool is offensive-security software: verification work targets local fixtures or explicitly authorized scope only (`m1nervac0nsole/CONTRIBUTING.en.md`).
 
@@ -66,7 +66,7 @@ go test -p 1 ./... -count=1 -timeout 2400s        # serial: DB suites share one 
 # Web
 cd m1nervac0nsole/web && npm ci
 npm run build:static     # NEXT_EXPORT=1 next build -- the TypeScript/merge gate
-npm run test -- --run    # vitest (149 tests across 34 files)
+npm run test -- --run    # vitest (188 tests across 48 files)
 npm run check            # biome check (CI gate; use check:fix to autofix)
 
 # Umbrella suites (from repo root)
@@ -120,7 +120,7 @@ python3 deployment/verify_learning.py --training-dir <out> [--require-pairs --re
 
 ## Runtime/Tooling Preferences
 
-- **Go 1.26.x** (`go.mod` pins 1.26.3; the proxy module pins 1.26.10). `CGO_ENABLED=0` everywhere; SQLite is pure-Go `modernc.org/sqlite`. No `golangci-lint`, `gofmt` gate, or `go.work`.
+- **Go 1.26.x** (`go.mod` and the proxy module both pin 1.26.10). `CGO_ENABLED=0` everywhere; SQLite is pure-Go `modernc.org/sqlite`. No `golangci-lint`, `gofmt` gate, or `go.work`. The host may have no Go toolchain on PATH: run Go through the local `golang:1.26` Docker image.
 - **Node 22** for CI/web (lockfile needs >=22.22.2); npm with `package-lock.json` (lockfileVersion 3). No Bun, pnpm, yarn, or root `package.json`.
 - **Python 3.13** host venv (`.venv`, uv-created) holding only `microsandbox==0.7.11`; all host/deployment scripts are stdlib-only. Guest image uses Debian bookworm `python3`.
 - **PostgreSQL 16** required; **Docker** for building the guest image (`./lab image-build`; buildx is installed and `docker build` uses BuildKit); **KVM** for the microsandbox VM.
@@ -129,8 +129,8 @@ python3 deployment/verify_learning.py --training-dir <out> [--require-pairs --re
 ## Testing & QA
 
 - **Go**: stdlib `testing` only (no testify/gomock). White-box tests stay beside their package (they call unexported functions); black-box `package foo_test` tests live in `m1nervac0nsole/tests/go/{manifest,scope,useragent,nativeproxy,config}/`. Patterns: table-driven cases with `httptest.NewRequest`/`NewRecorder`, `t.TempDir()`, `t.Setenv`, `t.Cleanup` registered first so it runs last, `pg_advisory_lock` per package (`internal/testlock`).
-- **Python**: stdlib `unittest`; `tests/python/{test_lab,test_guest_start,test_export_traces,test_verify_capture,test_verify_completeness,test_verify_learning}.py` (238 tests total) load scripts by path (`SourceFileLoader` / `sys.path`), synthesize fixtures inline, and touch no deployment state.
-- **Web**: Vitest + jsdom + Testing Library; all tests live in `m1nervac0nsole/web/tests/` (149 tests across 34 files; mirrors `src/`, imports via `@/...`; `vitest.config.ts` includes only `tests/**/*.test.ts(x)`); `vi.mock` for `next-intl`, `sonner`, `@/lib/api`. Go white-box tests stay beside their package because they call unexported symbols; everything that can be black-box is central (`m1nervac0nsole/tests/go/`, `tests/python/`, `m1nervac0nsole/web/tests/`).
+- **Python**: stdlib `unittest`; `tests/python/{test_lab,test_guest_start,test_export_traces,test_verify_capture,test_verify_completeness,test_verify_learning,test_install_sh}.py` (265 tests total) load scripts by path (`SourceFileLoader` / `sys.path`), synthesize fixtures inline, and touch no deployment state.
+- **Web**: Vitest + jsdom + Testing Library; all tests live in `m1nervac0nsole/web/tests/` (188 tests across 48 files; mirrors `src/`, imports via `@/...`; `vitest.config.ts` includes only `tests/**/*.test.ts(x)`); `vi.mock` for `next-intl`, `sonner`, `@/lib/api`. Go white-box tests stay beside their package because they call unexported symbols; everything that can be black-box is central (`m1nervac0nsole/tests/go/`, `tests/python/`, `m1nervac0nsole/web/tests/`).
 - **Coverage**: none configured anywhere -- quality gates are pass/fail (`go vet`, `go test`, `build:static`, `biome check`, `check-doc-links.py`).
 - **Verification beyond unit tests**: `python3 deployment/verify_capture.py` (host `tshark` required; drives the authenticated custom-tool test endpoint, so it needs no credential), `python3 deployment/verify_completeness.py` (nonces through HTTP, SSE, a 6 MiB body and a WebSocket, plus a keylog fixture; runs its own isolated gateway and recorder, so it needs no credential and changes no policy), and `python3 deployment/verify_learning.py` (headless pre-promotion eval gate checking `train.jsonl`, `pairs.jsonl`, `replay_manifest.json`, candidate knowledge JSONL, and offline eval regression metrics; exit codes `0` verified, `1` failed, `2` prerequisite missing).
 

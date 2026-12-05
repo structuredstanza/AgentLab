@@ -385,6 +385,10 @@ class AppEnvTests(unittest.TestCase):
         for key in ('M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS', 'M1NERVAC0NSOLE_MAX_SCANS_PER_TARGET'):
             self.assertEqual(env.get(key), '16')
 
+    def test_ripgrep_is_never_downloaded_at_tool_time(self):
+        env = supervisor.app_env('postgresql://fixture', 'pw')
+        self.assertEqual(env.get('NORMA_RIPGREP_NO_INSTALL'), '1')
+
     def test_there_is_no_egress_supervision(self):
         for name in ('start_egress', 'stop_egress', 'EGRESS_ADDR', 'EGRESS_RPM'):
             self.assertFalse(hasattr(supervisor, name), name)

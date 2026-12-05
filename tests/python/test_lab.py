@@ -1,5 +1,6 @@
 """Behavioral checks for untrusted guest artifact extraction."""
 import contextlib
+import datetime as dt
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -348,7 +349,7 @@ class ImageBuildTests(unittest.TestCase):
         spec.write_text(text if text is not None else f'image: {self.TAG}\npull_policy: never\n')
         return spec
 
-    def run_image_build(self, ids=None, replace=False, **patches):
+    def run_image_build(self, ids=None, replace=False, load=False, **patches):
         """Run image_build with docker stubbed; return (summary, argv list, msb mock)."""
         ids = ids or {}
         self.calls = []
@@ -371,7 +372,7 @@ class ImageBuildTests(unittest.TestCase):
             msb = stack.enter_context(mock.patch.object(lab, 'msb'))
             for name, value in patches.items():
                 stack.enter_context(mock.patch.object(lab, name, value))
-            summary = lab.image_build(replace)
+            summary = lab.image_build(replace, load)
         self.output = output.getvalue()
         return summary, self.calls, msb
 
@@ -494,6 +495,22 @@ class ImageBuildTests(unittest.TestCase):
         self.assertIn('MSB_HOME=', command)
         self.assertIn('load -i', command)
         self.assertIn(self.TAG, command)
+
+    def test_load_flag_runs_the_printed_load_step(self):
+        summary, calls, _ = self.run_image_build(
+            ids={self.TAG: 'sha256:old', self.TAG + '-candidate': 'sha256:candidate'},
+            load=True)
+        loads = [argv for argv in calls if argv[:2] == ['sh', '-c']]
+        self.assertEqual(len(loads), 1)
+        self.assertIn('load -i', loads[0][2])
+        self.assertIn(self.TAG, loads[0][2])
+        self.assertTrue(summary['loaded'])
+
+    def test_load_is_not_run_unless_asked(self):
+        summary, calls, _ = self.run_image_build(
+            ids={self.TAG + '-candidate': 'sha256:candidate'})
+        self.assertFalse([argv for argv in calls if argv[:2] == ['sh', '-c']])
+        self.assertNotIn('loaded', summary)
 
 
 class StateStorageTests(unittest.TestCase):
@@ -984,6 +1001,7 @@ class ExportFlagsAndSpillTests(unittest.TestCase):
             max_per_prompt=2,
             anchor_ratio=0.25,
             verify_learning=True,
+            if_due=0,
         )
 
     def test_write_export_autopasses_spill_dir_only_when_present_and_runs_verify_learning(self):
@@ -1037,6 +1055,274 @@ class ExportFlagsAndSpillTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'Learning verification failed'):
                     lab.export(verify_learning=True)
             self.assertEqual(list((root / 'exports').iterdir()), [])
+
+
+class RestartTests(unittest.TestCase):
+    """A restart kills every in-flight intent, so it must check the guest first."""
+
+    def test_refuses_while_a_task_is_running_or_queued(self):
+        with mock.patch.object(lab, 'sandbox_status', return_value='running'), \
+                mock.patch.object(lab, 'active_tasks',
+                                  return_value=[{'id': '7', 'status': 'queued'}]), \
+                mock.patch.object(lab, 'stop') as stop, mock.patch.object(lab, 'start') as start:
+            with self.assertRaisesRegex(RuntimeError, 'running or queued'):
+                lab.restart()
+        stop.assert_not_called()
+        start.assert_not_called()
+
+    def test_force_restarts_over_in_flight_tasks(self):
+        with mock.patch.object(lab, 'sandbox_status', return_value='running'), \
+                mock.patch.object(lab, 'active_tasks',
+                                  side_effect=AssertionError('must not query with --force')), \
+                mock.patch.object(lab, 'stop') as stop, mock.patch.object(lab, 'start') as start:
+            lab.restart(force=True)
+        stop.assert_called_once_with()
+        start.assert_called_once_with()
+
+    def test_a_stopped_vm_is_only_started(self):
+        with mock.patch.object(lab, 'sandbox_status', return_value=None), \
+                mock.patch.object(lab, 'active_tasks',
+                                  side_effect=AssertionError('nothing runs on a stopped VM')), \
+                mock.patch.object(lab, 'stop') as stop, mock.patch.object(lab, 'start') as start:
+            lab.restart()
+        stop.assert_not_called()
+        start.assert_called_once_with()
+
+    def test_active_tasks_ignores_terminal_statuses(self):
+        tasks = {'tasks': [{'id': '1', 'status': 'done'}, {'id': '2', 'status': 'running'},
+                           {'id': '3', 'status': 'queued'}, {'id': '4', 'status': 'paused'},
+                           {'id': '5', 'status': 'failed'}, 'not-a-task']}
+        with mock.patch.object(lab, 'login', return_value='token'), \
+                mock.patch.object(lab, 'api', return_value=tasks):
+            self.assertEqual([task['id'] for task in lab.active_tasks()], ['2', '3', '4'])
+
+
+class ExportDueTests(unittest.TestCase):
+    """--if-due N exports only when enough tasks closed since the last manifest."""
+
+    SINCE = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
+
+    def run_export(self, if_due, *, since, closed=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            if closed is None:
+                closed_mock = mock.patch.object(
+                    lab, 'closed_tasks_since',
+                    side_effect=AssertionError('must not count without a manifest'))
+            else:
+                closed_mock = mock.patch.object(lab, 'closed_tasks_since', return_value=closed)
+            with mock.patch.object(lab, 'ROOT', root), \
+                    mock.patch.object(lab, 'last_export_completed_at', return_value=since), \
+                    closed_mock, \
+                    mock.patch.object(lab, 'write_export', return_value={'export': 'x'}) as write, \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                result = lab.export(if_due=if_due)
+            exports = list((root / 'exports').iterdir()) if (root / 'exports').is_dir() else []
+        return result, write, exports, printed.getvalue()
+
+    def test_below_the_threshold_skips_and_writes_nothing(self):
+        result, write, exports, printed = self.run_export(3, since=self.SINCE, closed=2)
+        self.assertIsNone(result)
+        write.assert_not_called()
+        self.assertEqual(exports, [])
+        self.assertIn('"due": false', printed)
+
+    def test_at_the_threshold_exports(self):
+        result, write, exports, _ = self.run_export(3, since=self.SINCE, closed=3)
+        self.assertIsNone(result)
+        write.assert_called_once()
+        self.assertEqual(len(exports), 1)
+
+    def test_no_previous_export_is_always_due(self):
+        result, write, exports, _ = self.run_export(5, since=None)
+        self.assertIsNone(result)
+        write.assert_called_once()
+        self.assertEqual(len(exports), 1)
+
+    def test_closed_tasks_since_reads_the_guest_count(self):
+        with mock.patch.object(lab, 'guest',
+                               return_value=mock.Mock(stdout='4\n', stderr='')) as guest:
+            self.assertEqual(lab.closed_tasks_since(self.SINCE), 4)
+        argv = guest.call_args.args
+        self.assertIn("status IN ('done','failed','timeout')", argv[argv.index('-c') + 1])
+
+
+class KnowledgeCandidateTests(unittest.TestCase):
+    """The learning gate re-checks candidate knowledge, never adopted rows."""
+
+    def rows(self):
+        return [{'id': 1, 'status': 'candidate', 'title': 'route', 'body': 'step', 'scope': 'task'},
+                {'id': 2, 'status': 'adopted', 'title': 'kept', 'body': 'verified', 'scope': 'global'}]
+
+    def test_only_candidate_rows_are_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, training = Path(tmp) / 'raw', Path(tmp) / 'training'
+            raw.mkdir()
+            training.mkdir()
+            source = raw / 'knowledge_entries.jsonl'
+            source.write_text(''.join(json.dumps(row) + '\n' for row in self.rows()))
+            target = lab.knowledge_candidates(source, training)
+            self.assertEqual(target, training / lab.KNOWLEDGE_CANDIDATE_FILE)
+            exported = [json.loads(line) for line in target.read_text().splitlines()]
+            self.assertEqual([row['id'] for row in exported], [1])
+
+    def test_no_candidates_or_no_export_leaves_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw, training = Path(tmp) / 'raw', Path(tmp) / 'training'
+            raw.mkdir()
+            training.mkdir()
+            source = raw / 'knowledge_entries.jsonl'
+            source.write_text(json.dumps(self.rows()[1]) + '\n')
+            self.assertIsNone(lab.knowledge_candidates(source, training))
+            self.assertFalse((training / lab.KNOWLEDGE_CANDIDATE_FILE).exists())
+            self.assertIsNone(lab.knowledge_candidates(raw / 'missing.jsonl', training))
+
+    def test_verify_learning_passes_the_knowledge_file(self):
+        completed = mock.Mock(returncode=0, stdout='{}', stderr='')
+        with mock.patch.object(lab.subprocess, 'run', return_value=completed) as run:
+            lab.verify_exported_learning('/training', '/raw', knowledge_file=Path('/k.jsonl'))
+        argv = run.call_args.args[0]
+        self.assertIn('--knowledge-file', argv)
+        self.assertEqual(argv[argv.index('--knowledge-file') + 1], '/k.jsonl')
+
+
+class StartCaptureSettingsTests(unittest.TestCase):
+    """start reports capture drift instead of silently PUTting the defaults back."""
+
+    def run_start(self, settings, reset=False):
+        state = dict(settings)
+        calls = []
+
+        def api(path, data=None, token=None, method=None):
+            calls.append((path, data, method))
+            if path == '/api/settings' and method == 'PUT':
+                state.update(data)
+            if path == '/api/settings':
+                return dict(state)
+            if path == '/api/llm/profiles':
+                return {'profiles': []}
+            return {}
+
+        inspect = mock.Mock(returncode=0, stdout='{"status":"running"}', stderr='')
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr), \
+                mock.patch.object(lab, 'start_provider_proxy'), \
+                mock.patch.object(lab, 'build_guest_dist'), \
+                mock.patch.object(lab, 'other_running_agentlab', return_value=[]), \
+                mock.patch.object(lab.subprocess, 'run', return_value=inspect), \
+                mock.patch.object(lab, 'guest_file', return_value=True), \
+                mock.patch.object(lab, 'api', side_effect=api), \
+                mock.patch.object(lab, 'login', return_value='token'):
+            lab.start(reset_capture_settings=reset)
+        return calls, stdout.getvalue(), stderr.getvalue()
+
+    def test_drift_is_reported_without_putting_settings(self):
+        settings = {key: True for key in lab.CAPTURE_SETTINGS}
+        settings['traffic_capture'] = False
+        calls, stdout, stderr = self.run_start(settings)
+        self.assertFalse([call for call in calls if call[2] == 'PUT'])
+        self.assertIn('traffic_capture', stderr)
+        self.assertIn('Capture not fully enabled', stdout)
+
+    def test_reset_flag_writes_the_four_defaults(self):
+        settings = {key: False for key in lab.CAPTURE_SETTINGS}
+        calls, stdout, _ = self.run_start(settings, reset=True)
+        puts = [call for call in calls if call[2] == 'PUT']
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][1], {key: True for key in lab.CAPTURE_SETTINGS})
+        self.assertIn('Capture enabled', stdout)
+
+
+class ExportTimerTests(unittest.TestCase):
+    """export-timer writes only into XDG_CONFIG_HOME and drives systemctl --user."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.config = Path(tmp.name) / 'config'
+        env = mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': str(self.config)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.units = self.config / 'systemd/user'
+        self.service = self.units / 'agentlab-export.service'
+        self.timer = self.units / 'agentlab-export.timer'
+        self.calls = []
+
+        def run(argv, **kwargs):
+            self.calls.append(argv)
+            state = {'is-enabled': 'enabled\n', 'is-active': 'active\n'}.get(argv[-2], '')
+            return mock.Mock(returncode=0, stdout=state, stderr='')
+
+        patcher = mock.patch.object(lab.subprocess, 'run', side_effect=run)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def install(self, if_due=None):
+        with contextlib.redirect_stdout(io.StringIO()):
+            if if_due is None:
+                lab.export_timer('install')
+            else:
+                lab.export_timer('install', if_due)
+
+    def test_install_writes_both_units_for_this_checkout_and_threshold(self):
+        self.install(7)
+        service = self.service.read_text()
+        self.assertIn(f'WorkingDirectory={lab.ROOT}\n', service)
+        self.assertIn(f'ExecStart={lab.ROOT}/lab export --if-due 7 --verify-learning\n', service)
+        self.assertIn('OnCalendar=daily\n', self.timer.read_text())
+        self.assertIn(['systemctl', '--user', 'enable', '--now', 'agentlab-export.timer'], self.calls)
+
+    def test_reinstall_is_idempotent_and_defaults_to_five(self):
+        self.install()
+        first = (self.service.read_text(), self.timer.read_text())
+        self.install()
+        self.assertEqual(first, (self.service.read_text(), self.timer.read_text()))
+        self.assertIn('--if-due 5 ', first[0])
+        self.assertEqual(sorted(path.name for path in self.units.iterdir()),
+                         ['agentlab-export.service', 'agentlab-export.timer'])
+        self.assertEqual(self.calls.count(
+            ['systemctl', '--user', 'enable', '--now', 'agentlab-export.timer']), 2)
+
+    def test_remove_deletes_installed_units_and_disables_the_timer(self):
+        self.install()
+        self.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            lab.export_timer('remove')
+        self.assertFalse(self.service.exists())
+        self.assertFalse(self.timer.exists())
+        self.assertIn(['systemctl', '--user', 'disable', '--now', 'agentlab-export.timer'], self.calls)
+        self.calls.clear()
+        with contextlib.redirect_stdout(io.StringIO()):
+            lab.export_timer('remove')
+        self.assertEqual(self.calls, [])
+
+    def test_unrelated_user_units_are_never_replaced_or_removed(self):
+        self.units.mkdir(parents=True)
+        self.timer.write_text('[Timer]\nOnCalendar=weekly\n')
+        with self.assertRaisesRegex(RuntimeError, 'unrelated unit'):
+            self.install()
+        with self.assertRaisesRegex(RuntimeError, 'unrelated unit'):
+            lab.export_timer('remove')
+        self.assertEqual(self.timer.read_text(), '[Timer]\nOnCalendar=weekly\n')
+        self.assertFalse(self.service.exists())
+
+    def test_cli_routes_export_timer_to_the_installer(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(lab.main(['export-timer', 'install', '--if-due', '3']), 0)
+        self.assertIn('--if-due 3 ', self.service.read_text())
+
+    def test_status_reports_units_state_and_configured_threshold(self):
+        self.install(9)
+        self.calls.clear()
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            lab.export_timer('status')
+        report = json.loads(output.getvalue())
+        self.assertEqual(report['units'], {'agentlab-export.service': 'installed',
+                                           'agentlab-export.timer': 'installed'})
+        self.assertEqual(report['if_due'], 9)
+        self.assertEqual((report['enabled'], report['active']), ('enabled', 'active'))
+        self.assertIn(['systemctl', '--user', 'is-enabled', 'agentlab-export.timer'], self.calls)
 
 
 if __name__ == '__main__':

@@ -29,15 +29,30 @@ The host never runs application code inside the VM directly from the source tree
 
 | Command | Options | Behavior |
 |---|---|---|
-| `./lab start` | `--vpn PROFILE`, `--state-quota-gb GB` | Starts host `provider-proxy`, builds/syncs `deployment/guest-dist/` if stale, checks no other `m1nervac0nsole-agentlab-*` sandbox is running, creates/starts the sandbox, stages/clears OpenVPN profile, launches `/dist/guest-start.py`, waits for `/api/health`, enforces capture/refusal-fallback settings (`llm_record`, `traffic_capture`, `agent_traffic_binding`, `llm_refusal_fallback_enabled`), and prints the active default model. |
+| `./lab start` | `--vpn PROFILE`, `--state-quota-gb GB`, `--reset-capture-settings` | Starts host `provider-proxy`, builds/syncs `deployment/guest-dist/` if stale, checks no other `m1nervac0nsole-agentlab-*` sandbox is running, creates/starts the sandbox, stages/clears OpenVPN profile, launches `/dist/guest-start.py`, waits for `/api/health`, reports drift in the capture/refusal-fallback settings (`llm_record`, `traffic_capture`, `agent_traffic_binding`, `llm_refusal_fallback_enabled`) without changing them (`--reset-capture-settings` turns them back on), and prints the active default model. |
+| `./lab restart` | `--force` | `stop` then `start`, so a new binary in `/dist` actually runs. Refuses while the guest API reports any task not `done`/`failed`/`timeout`, or when the API cannot be queried, unless `--force`. |
 | `./lab stop` | -- | Sends `SIGTERM` to the running `guest-start.py` PID from `/state/supervisor.pid` (waiting up to 150s for clean removal), removes `/run/secrets/openvpn-profile.ovpn`, and stops the sandbox (`msb stop`). |
 | `./lab status` | -- | Prints `msb inspect --format json`, host `state/` filesystem free/total GiB, and (when reachable) `GET /api/settings`. Exits 0 even when the VM is stopped. |
 | `./lab build` | -- | Forces a full rebuild of `deployment/guest-dist/` (`m1nervac0nsole`, `skills/`, `guest-start.py`, `guest-export.py`) and prints `{"guest_dist": ..., "stale": ...}`. |
-| `./lab image-build` | `--replace` | Builds `m1nervac0nsole` (`linux/amd64`) and `<tag>-candidate` from [`Dockerfile`](Dockerfile), validates all entries in [`image-capabilities.txt`](image-capabilities.txt), and prints a JSON summary (including the `msb load` command). With `--replace`, tags the previous `<tag>` as `<tag>-prev-<id12>` and moves `<tag>` to `<tag>-candidate`. |
+| `./lab image-build` | `--replace`, `--load` | Builds `m1nervac0nsole` (`linux/amd64`) and `<tag>-candidate` from [`Dockerfile`](Dockerfile), validates all entries in [`image-capabilities.txt`](image-capabilities.txt), and prints a JSON summary (including the `msb load` command). With `--replace`, tags the previous `<tag>` as `<tag>-prev-<id12>` and moves `<tag>` to `<tag>-candidate`. `--load` runs that `msb load` step (and removes the temporary tarball). |
 | `./lab resize-state` | `<gb> [--yes]` | Recreates the stopped sandbox with a new `/state` quota in GiB (`0` = no quota). Keeps `state/` intact; requires `--yes` because files on the VM root disk outside `/state` are lost. |
 | `./lab exec` | `-- <command...>` | Runs `<command>` inside the guest (`msb exec --no-stdin`), mirrors `stdout`/`stderr`, and logs `command_start`, base64 `stdout`/`stderr` chunks, and `command_exit` to `host-events.jsonl` (rotated at 64 MiB). |
-| `./lab export` | `[--pairs] [--max-per-task N] [--max-per-prompt N] [--anchor-ratio F] [--verify-learning]` | Snapshots PostgreSQL, guest files, host logs, and host provider-proxy captures into `exports/<UTC-timestamp>/`, runs [`export_traces.py`](export_traces.py) into `training/` (forwarding `--spill-dir` automatically when `raw/llm-spills/` exists), optionally runs [`verify_learning.py`](verify_learning.py) via `--verify-learning`, hashes every file into `manifest.json`, and removes the directory on failure. |
+| `./lab export` | `[--pairs] [--max-per-task N] [--max-per-prompt N] [--anchor-ratio F] [--verify-learning] [--if-due N]` | Snapshots PostgreSQL, guest files, host logs, and host provider-proxy captures into `exports/<UTC-timestamp>/`, runs [`export_traces.py`](export_traces.py) into `training/` (forwarding `--spill-dir` automatically when `raw/llm-spills/` exists), optionally runs [`verify_learning.py`](verify_learning.py) via `--verify-learning` (which also gates candidate knowledge in `training/knowledge_candidates.jsonl`), hashes every file into `manifest.json`, and removes the directory on failure. `--if-due N` exports only when at least N tasks closed since the last verified export, otherwise prints `{"due": false}` and writes nothing. |
 | `./lab prune` | `<export_id> [--dry-run]` | Verifies `exports/<export_id>/manifest.json` hashes and deletes only immutable rotated stream segments listed in `prunable[]` whose SHA-256 still matches. |
+| `./lab export-timer` | `install\|remove\|status [--if-due N]` | Renders [`agentlab-export.service`](agentlab-export.service) and [`agentlab-export.timer`](agentlab-export.timer) into `${XDG_CONFIG_HOME:-~/.config}/systemd/user/` with this checkout's absolute path and due threshold (`--if-due`, default `5`), then `systemctl --user daemon-reload` + `enable --now agentlab-export.timer`. Re-installing rewrites only changed units; units without the `# Installed by ./lab export-timer` marker are never replaced or removed. `remove` disables the timer and deletes both units; `status` prints the installed state, the configured threshold, and `is-enabled`/`is-active`. |
+
+### Scheduled export timer (`export-timer`)
+
+`./lab export-timer install [--if-due N]` installs a daily systemd **user** timer that runs
+`lab export --if-due N --verify-learning` from the checkout's absolute path, so an unattended host
+keeps producing verified exports only when enough tasks closed (`N` default `5`). The units are
+rendered from the checked-in templates [`agentlab-export.service`](agentlab-export.service) and
+[`agentlab-export.timer`](agentlab-export.timer) into
+`${XDG_CONFIG_HOME:-~/.config}/systemd/user/` and enabled with `systemctl --user`. Re-install is
+idempotent (unchanged units are not rewritten; the timer is re-enabled), moving the checkout
+requires a re-install, and `remove` disables the timer and deletes both units. `status` prints the
+installed state, the threshold baked into the service, and the timer's `is-enabled`/`is-active`
+state. Units the operator wrote by hand are never replaced or removed.
 
 ### `guest-dist` freshness split (`guest_dist_stale` vs `dist_assets_stale`)
 
@@ -80,7 +95,7 @@ Defines the microsandbox VM specification:
 - **[`image-capabilities.txt`](image-capabilities.txt)**: 102 required command names and executable paths (covering base runtime, PostgreSQL 15 `pg_ctl`, web-recon, manifest toolbox, PEASS-ng, `bbot`, browser tooling including `/opt/ms-playwright/current/chrome`, exploit/RE tools, `/opt/m1nervac0nsole/m1nervac0nsole`, and `/opt/agentlab/guest-start.py`). `./lab image-build` checks every line with `command -v` inside `<tag>-candidate`.
 - **[`provenance.json`](provenance.json)**: machine-written build, toolchain, and deployment history record; copied into exports (`raw/provenance.json`). Never hand-edit it.
 
-**Rebuilds are not bit-identical to the historical image**: base tags, `apt` indexes, and several git clones float, so `./lab image-build` reports `reproducible: false` and leaves the configured tag untouched unless `--replace` is passed. Loading a built image into microsandbox is a separate manual command printed by `./lab image-build`: `docker save -o IMAGE.tar <tag> && MSB_HOME=<repo>/microsandbox .venv/bin/msb load -i IMAGE.tar`.
+**Rebuilds are not bit-identical to the historical image**: base tags, `apt` indexes, and several git clones float, so `./lab image-build` reports `reproducible: false` and leaves the configured tag untouched unless `--replace` is passed. Loading a built image into microsandbox is the command printed by `./lab image-build` (`docker save -o IMAGE.tar <tag> && MSB_HOME=<repo>/microsandbox .venv/bin/msb load -i IMAGE.tar`); `--load` runs it for you.
 
 ## Guest supervisor ([`guest-start.py`](guest-start.py))
 

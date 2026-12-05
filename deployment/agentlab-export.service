@@ -1,0 +1,7 @@
+[Unit]
+Description=m1nervac0nsole scheduled export
+
+[Service]
+Type=oneshot
+WorkingDirectory=@ROOT@
+ExecStart=@ROOT@/lab export --if-due @N@ --verify-learning

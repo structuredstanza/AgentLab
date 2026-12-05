@@ -26,10 +26,17 @@ DEPLOYMENT = ROOT / 'deployment'
 MSB = ROOT / '.venv/bin/msb'
 NAME = 'm1nervac0nsole-agentlab-egress-20261104t0030z'
 URL = 'http://127.0.0.1:8787'
+# The recording defaults `lab start` reports drift on; only --reset-capture-settings writes them.
+CAPTURE_SETTINGS = ('llm_record', 'traffic_capture', 'agent_traffic_binding', 'llm_refusal_fallback_enabled')
 PROXY_BIN = ROOT / 'dist/provider-proxy'
 PROXY_STATE = ROOT / 'proxy-state'
 PROXY_TOKEN = ROOT / 'secrets/native-proxy-token'
 PROXY_UNIT = ROOT / 'deployment/m1nervac0nsole-cliproxy.service'
+# The daily export timer: checked-in templates rendered into the systemd user dir.
+EXPORT_SERVICE = DEPLOYMENT / 'agentlab-export.service'
+EXPORT_TIMER = DEPLOYMENT / 'agentlab-export.timer'
+EXPORT_UNIT_MARKER = '# Installed by ./lab export-timer from deployment/'
+EXPORT_IF_DUE_DEFAULT = 5
 os.environ['MSB_HOME'] = str(ROOT / 'microsandbox')
 os.umask(0o077)
 
@@ -70,19 +77,27 @@ UNIT_MARKER = f'# Installed by ./lab from deployment/{PROXY_UNIT.name}'
 UNIT_UNSAFE = set('"\\')
 
 
-def render_proxy_unit(root):
-    root = str(root)
+def render_unit(template, marker, **values):
+    """Fill @NAME@ tokens in a checked-in template and prepend its install marker."""
+    root = str(values.pop('ROOT'))
     unsafe = sorted({c for c in root if c in UNIT_UNSAFE or not c.isprintable()})
     if unsafe:
         raise RuntimeError(f'Cannot install a systemd unit for {root}: '
                            f'unsupported characters {unsafe}')
     escaped = root.replace('%', '%%')
     lines = []
-    for line in PROXY_UNIT.read_text().splitlines():
+    for line in template.read_text().splitlines():
         # $ is expanded only in ExecStart, so it is doubled only there.
         path = escaped.replace('$', '$$') if line.startswith('ExecStart=') else escaped
-        lines.append(line.replace('@ROOT@', path))
-    return '\n'.join([UNIT_MARKER, *lines]) + '\n'
+        line = line.replace('@ROOT@', path)
+        for name, value in values.items():
+            line = line.replace(f'@{name}@', str(value))
+        lines.append(line)
+    return '\n'.join([marker, *lines]) + '\n'
+
+
+def render_proxy_unit(root):
+    return render_unit(PROXY_UNIT, UNIT_MARKER, ROOT=root)
 
 
 def start_provider_proxy():
@@ -462,20 +477,28 @@ def image_load_command(tag, root=ROOT):
     """The documented way to put a locally built image into microsandbox's cache.
 
     `msb load` reads a `docker save` archive (or an OCI layout) and `pull_policy:
-    never` then boots the cached reference. Printed, never run: loading the image or
-    recreating the VM is a deployment decision.
+    never` then boots the cached reference. `image-build --load` runs this exact
+    command, so the printed step and the automated one cannot drift.
     """
     return (f'docker save -o IMAGE.tar {shlex.quote(tag)} && '
             f'MSB_HOME={shlex.quote(str(root / "microsandbox"))} '
-            f'{shlex.quote(str(root / ".venv/bin/msb"))} load -i IMAGE.tar')
+            f'{shlex.quote(str(root / ".venv/bin/msb"))} load -i IMAGE.tar && rm -f IMAGE.tar')
 
 
-def image_build(replace=False):
+def image_load(tag, root=ROOT):
+    """Run the printed load step; the archive is removed by the command."""
+    command = image_load_command(tag, root)
+    subprocess.run(['sh', '-c', command], check=True)
+    return command
+
+
+def image_build(replace=False, load=False):
     """Build the configured image tag as a candidate; move the tag only when asked.
 
     The candidate is built and checked first, so a failed build or a missing tool
     leaves the configured tag exactly where it was. Nothing here starts, stops or
-    recreates a sandbox, and deployment/sandbox.yaml is never edited.
+    recreates a sandbox, and deployment/sandbox.yaml is never edited. `load` runs
+    the printed msb load step for the configured tag.
     """
     tag = image_tag()
     candidate = build_image_candidate(tag)
@@ -497,6 +520,9 @@ def image_build(replace=False):
             summary['rollback'] = rollback
         subprocess.run(['docker', 'tag', candidate, tag], check=True)
         summary['tag_replaced'] = True
+    if load:
+        image_load(tag)
+        summary['loaded'] = True
     print(json.dumps(summary, indent=2))
     return summary
 
@@ -525,7 +551,7 @@ def guest_file(path):
                           capture_output=True).returncode == 0
 
 
-def start(vpn=None, quota_gb=None):
+def start(vpn=None, quota_gb=None, reset_capture_settings=False):
     start_provider_proxy()
     build_guest_dist()
     for name in other_running_agentlab():
@@ -571,15 +597,68 @@ def start(vpn=None, quota_gb=None):
                             raise RuntimeError('guest supervisor exited before m1nervac0nsole became healthy; inspect state/captures and msb logs')
                 time.sleep(1)
     token = login()
-    api('/api/settings', {'llm_record': True, 'traffic_capture': True,
-                          'agent_traffic_binding': True, 'llm_refusal_fallback_enabled': True}, token, 'PUT')
-    settings = api('/api/settings', token=token)
-    if not all(settings.get(key) for key in ('llm_record', 'traffic_capture', 'agent_traffic_binding', 'llm_refusal_fallback_enabled')):
-        raise RuntimeError('m1nervac0nsole capture/refusal fallback settings are not enabled')
+    drifted = capture_settings_drift(token, reset=reset_capture_settings)
     print(f'm1nervac0nsole ready: {URL}; user minerva; password: {ROOT}/secrets/admin-password')
     active = next((p for p in api('/api/llm/profiles', token=token)['profiles'] if p['is_default']), None)
-    print('Capture enabled. Primary model: ' + (active['name'] if active else 'not configured'))
+    if drifted:
+        print('warning: capture settings are off: ' + ', '.join(drifted)
+              + '; re-run ./lab start --reset-capture-settings to enable them', file=sys.stderr)
+        print('Capture not fully enabled. Primary model: ' + (active['name'] if active else 'not configured'))
+    else:
+        print('Capture enabled. Primary model: ' + (active['name'] if active else 'not configured'))
 
+
+def capture_settings_drift(token, reset=False):
+    """Capture settings that are off; they are written only when reset is requested.
+
+    A start must not silently turn recording back on: an operator who disabled a
+    setting keeps it disabled, and the drift is reported instead.
+    """
+    if reset:
+        api('/api/settings', {key: True for key in CAPTURE_SETTINGS}, token, 'PUT')
+    settings = api('/api/settings', token=token)
+    return [key for key in CAPTURE_SETTINGS if not settings.get(key)]
+
+
+TERMINAL_TASK_STATUS = frozenset({'done', 'failed', 'timeout'})
+
+
+def sandbox_status():
+    """The sandbox status msb reports, or None when it has not been created."""
+    result = subprocess.run([str(MSB), 'inspect', NAME, '--format', 'json'],
+                            capture_output=True, text=True)
+    if result.returncode:
+        return None
+    try:
+        return str(json.loads(result.stdout).get('status', '')).lower() or None
+    except ValueError:
+        return None
+
+
+def active_tasks():
+    """Tasks the guest API reports as unfinished: running, queued, paused or blocked."""
+    tasks = api('/api/tasks', token=login()).get('tasks') or []
+    return [task for task in tasks
+            if isinstance(task, dict) and task.get('status') not in TERMINAL_TASK_STATUS]
+
+
+def restart(force=False):
+    """Stop then start the VM, refusing while a task is still running or queued.
+
+    A restart kills every in-flight intent, so the guest API is asked first; --force
+    is the deliberate override.
+    """
+    status = sandbox_status()
+    if status == 'running':
+        if not force:
+            blockers = active_tasks()
+            if blockers:
+                names = ', '.join(f'{task.get("id", "?")}({task.get("status", "?")})'
+                                  for task in blockers[:5])
+                raise RuntimeError(f'{len(blockers)} task(s) are still running or queued ({names}); '
+                                   'finish or stop them, or re-run ./lab restart --force')
+        stop()
+    start()
 
 
 def stop():
@@ -798,7 +877,33 @@ def _deployment_script(name):
     return candidate if candidate.exists() else DEPLOYMENT / name
 
 
-def verify_exported_learning(training_dir, raw_dir, *, require_pairs=False, require_replay=False):
+KNOWLEDGE_CANDIDATE_FILE = 'knowledge_candidates.jsonl'
+
+
+def knowledge_candidates(raw_knowledge, training_dir):
+    """Write the export's candidate knowledge rows for the learning gate; None when empty.
+
+    Adopted entries already crossed this gate when they were promoted, so only
+    task-private candidates are re-checked here (target identifiers, secrets,
+    injection markers).
+    """
+    target = training_dir / KNOWLEDGE_CANDIDATE_FILE
+    if target.is_file():
+        return target
+    try:
+        rows = [json.loads(line) for line in raw_knowledge.read_text(encoding='utf-8').splitlines() if line.strip()]
+    except (OSError, ValueError):
+        return None
+    candidates = [row for row in rows if isinstance(row, dict) and row.get('status') == 'candidate']
+    if not candidates:
+        return None
+    target.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in candidates),
+                      encoding='utf-8')
+    return target
+
+
+def verify_exported_learning(training_dir, raw_dir, *, require_pairs=False, require_replay=False,
+                             knowledge_file=None):
     """Run deployment/verify_learning.py against exported training and raw directories."""
     cmd = [
         sys.executable,
@@ -810,6 +915,8 @@ def verify_exported_learning(training_dir, raw_dir, *, require_pairs=False, requ
         cmd.append('--require-pairs')
     if require_replay:
         cmd.append('--require-replay')
+    if knowledge_file is not None:
+        cmd.extend(['--knowledge-file', str(knowledge_file)])
     proc = subprocess.run(cmd, capture_output=True, text=True)
     try:
         report = json.loads(proc.stdout) if proc.stdout.strip() else {}
@@ -822,13 +929,51 @@ def verify_exported_learning(training_dir, raw_dir, *, require_pairs=False, requ
     return report
 
 
-def export(*, pairs=False, max_per_task=0, max_per_prompt=0, anchor_ratio=0.0, verify_learning=False):
+def last_export_completed_at(root=None):
+    """The newest export's completed_at, or None when nothing was exported yet."""
+    root = ROOT if root is None else root
+    latest = None
+    for path in (root / 'exports').glob('*/manifest.json'):
+        try:
+            value = json.loads(path.read_text(encoding='utf-8')).get('completed_at')
+            stamp = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+        except (OSError, ValueError, AttributeError):
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=dt.timezone.utc)
+        latest = stamp if latest is None else max(latest, stamp)
+    return latest
+
+
+def closed_tasks_since(since):
+    """Terminal tasks with completed_at after since, from the guest database."""
+    sql = ("SELECT count(*) FROM tasks WHERE status IN ('done','failed','timeout') "
+           f"AND completed_at > '{since.isoformat()}'::timestamptz")
+    result = guest('psql', '-h', '/run/postgresql', '-U', 'postgres', '-d', 'm1nervac0nsole',
+                   '-X', '-qAt', '-c', sql, capture_output=True, text=True)
+    text = (result.stdout or '').strip()
+    if not text.isdigit():
+        raise RuntimeError(f'Unexpected task count from the guest database: {text[:200]!r}')
+    return int(text)
+
+
+def export(*, pairs=False, max_per_task=0, max_per_prompt=0, anchor_ratio=0.0, verify_learning=False,
+           if_due=0):
     """Write one complete export, or leave no directory behind at all.
 
     A half-written export is not evidence of anything and a later `prune` must
     never be pointed at one, so a failure removes the whole directory rather
-    than resuming from it.
+    than resuming from it. --if-due N skips unless N tasks finished since the
+    newest export manifest.
     """
+    if if_due > 0:
+        since = last_export_completed_at()
+        if since is not None:
+            closed = closed_tasks_since(since)
+            if closed < if_due:
+                print(json.dumps({'export': None, 'due': False,
+                                  'closed_since_last_export': closed, 'requires': if_due}))
+                return None
     export_id = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     output = ROOT / 'exports' / export_id
     try:
@@ -857,18 +1002,16 @@ def write_export(output, *, pairs=False, max_per_task=0, max_per_prompt=0, ancho
     manifest = {'started_at': now(), 'sandbox': NAME, 'model_data': 'genuine records only',
                 'consistency': 'transactional PostgreSQL rows; separate pg_dump snapshot; online filesystem copy',
                 'privacy': 'raw artifacts may contain credentials, task content and personal data',
-                # Deliberate: the raw table dump is verbatim, so credential columns
-                # travel with it -- llm_profiles.api_key, llm_profiles.api_key_hint,
-                # oauth_grants.access_token/refresh_token, task_credentials.password
-                # and notify_channels.config. This keeps an export faithful to the
-                # database it captured (the point of a training/forensic archive) and
-                # leaves redaction to the consumer. It also means every export is
-                # credential-bearing: handle it as a secret, and redact before sharing.
-                # The place to change that is the per-table SELECT below: project the
-                # columns, or subtract the credential keys from row_to_json.
-                'credentials': 'included verbatim in raw/*.jsonl and raw/postgres.dump '
-                               '(llm_profiles.api_key, oauth_grants tokens, task_credentials, '
-                               'notify_channels config); redact before sharing',
+                # Deliberate: the raw table dump is verbatim. Credential columns
+                # (llm_profiles.api_key/proxy, task_credentials.password, mcp_servers.env,
+                # notification_channels.config, secret settings, custom tool exec) are
+                # sealed at rest as enc:v1: ciphertext, and the guest key file is not
+                # exported, so they travel as ciphertext. Still in clear: oauth_grants
+                # tokens, api_key_hint and captured request/response headers. Handle
+                # every export as sensitive and redact before sharing.
+                'credentials': 'credential columns are enc:v1: ciphertext without the key; '
+                               'oauth_grants tokens, api_key_hint and captured traffic headers '
+                               'are in clear in raw/*.jsonl and raw/postgres.dump; redact before sharing',
                 'limits': ['guest-root can tamper with guest-side captures',
                            'packet rotation overwrites old segments; inspect session manifest',
                            'TLS packet payloads are encrypted; application proxy records inspectable HTTP',
@@ -967,6 +1110,7 @@ def write_export(output, *, pairs=False, max_per_task=0, max_per_prompt=0, ancho
     if spill_dir.is_dir():
         export_kwargs['spill_dir'] = str(spill_dir)
     manifest['training'] = export_traces.export(raw, output / 'training', **export_kwargs)
+    knowledge_file = knowledge_candidates(raw / 'knowledge_entries.jsonl', output / 'training') if verify_learning else None
     if verify_learning:
         replay_active = bool(pairs or max_per_task > 0 or max_per_prompt > 0 or anchor_ratio > 0)
         manifest['learning_verification'] = verify_exported_learning(
@@ -974,6 +1118,7 @@ def write_export(output, *, pairs=False, max_per_task=0, max_per_prompt=0, ancho
             raw,
             require_pairs=pairs,
             require_replay=replay_active,
+            knowledge_file=knowledge_file,
         )
     manifest['table_rows'] = counts
     manifest['completed_at'] = now()
@@ -1054,6 +1199,67 @@ def prune(export_id, dry_run=False):
     return targets
 
 
+def systemctl(*args, check=True):
+    return subprocess.run(['systemctl', '--user', *args], check=check,
+                          capture_output=True, text=True, timeout=40)
+
+
+def export_timer(action, if_due=EXPORT_IF_DUE_DEFAULT):
+    """Install, remove, or report the daily export systemd user timer.
+
+    Both units are rendered from deployment/ with this checkout's absolute path
+    and due threshold, so a moved checkout needs a re-install. Only units that
+    carry the install marker are ever replaced or removed.
+    """
+    directory = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user'
+    if action == 'install':
+        if if_due < 1:
+            raise RuntimeError('--if-due must be at least 1')
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        rendered = {template.name: render_unit(template, EXPORT_UNIT_MARKER + template.name,
+                                               ROOT=ROOT, N=if_due)
+                    for template in (EXPORT_SERVICE, EXPORT_TIMER)}
+        current = {}
+        for name, text in rendered.items():
+            path = directory / name
+            current[name] = path.read_text(encoding='utf-8') if path.is_file() else None
+            if path.exists() and not (current[name] or '').startswith(EXPORT_UNIT_MARKER):
+                raise RuntimeError(f'Refusing to replace an unrelated unit: {path}')
+        for name, text in rendered.items():
+            if current[name] != text:
+                (directory / name).write_text(text, encoding='utf-8')
+        systemctl('daemon-reload')
+        systemctl('enable', '--now', EXPORT_TIMER.name)
+        print(json.dumps({'installed': [str(directory / t.name) for t in (EXPORT_SERVICE, EXPORT_TIMER)],
+                          'if_due': if_due}, indent=2))
+        return
+    units = {template.name: directory / template.name for template in (EXPORT_SERVICE, EXPORT_TIMER)}
+    texts = {name: path.read_text(encoding='utf-8') if path.is_file() else ''
+             for name, path in units.items()}
+    if action == 'remove':
+        installed = [path for name, path in units.items() if texts[name]]
+        if any(text and not text.startswith(EXPORT_UNIT_MARKER) for text in texts.values()):
+            raise RuntimeError(f'Refusing to remove an unrelated unit under {directory}')
+        if installed:
+            systemctl('disable', '--now', EXPORT_TIMER.name, check=False)
+            for path in installed:
+                path.unlink()
+            systemctl('daemon-reload')
+        print(json.dumps({'removed': [str(path) for path in installed], 'present': False}, indent=2))
+        return
+    try:
+        enabled = systemctl('is-enabled', EXPORT_TIMER.name, check=False).stdout.strip()
+        active = systemctl('is-active', EXPORT_TIMER.name, check=False).stdout.strip()
+    except OSError:
+        enabled = active = 'unknown'
+    match = re.search(r'--if-due (\d+)\b', texts[EXPORT_SERVICE.name])
+    print(json.dumps({'units': {name: ('installed' if text.startswith(EXPORT_UNIT_MARKER)
+                                      else 'unrelated' if text else 'missing')
+                                for name, text in texts.items()},
+                      'if_due': int(match.group(1)) if match else None,
+                      'enabled': enabled, 'active': active}, indent=2))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='action', required=True)
@@ -1070,34 +1276,50 @@ def main(argv=None):
                      help='target fraction of replay anchor samples (0..1)')
     exp.add_argument('--verify-learning', action='store_true',
                      help='run deployment/verify_learning.py against the exported training and raw directories')
+    exp.add_argument('--if-due', type=int, default=0, metavar='N',
+                     help='skip unless N tasks finished since the newest export manifest')
     sub.add_parser('build', help='Rebuild the guest binary, skills and scripts that /dist carries')
     image = sub.add_parser('image-build',
                            help='Build the image tag sandbox.yaml names as <tag>-candidate; no VM change')
     image.add_argument('--replace', action='store_true',
                        help='after the candidate passes, keep the current image as <tag>-prev-<id12> '
                             'and move <tag> onto the candidate')
+    image.add_argument('--load', action='store_true',
+                       help='run the printed msb load step so pull_policy: never boots this image')
     boot = sub.add_parser('start', help='Start the VM, optionally through an OpenVPN profile')
     boot.add_argument('--vpn', metavar='PROFILE',
                       help='OpenVPN .ovpn/.conf to bring up before capture; egress is refused if the tunnel drops')
     boot.add_argument('--state-quota-gb', metavar='GB', type=int,
                       help='/state quota in GiB (0 = none); only applies when the VM is created, see resize-state')
+    boot.add_argument('--reset-capture-settings', action='store_true',
+                      help='turn the four capture settings back on when they drifted; default only reports drift')
+    reb = sub.add_parser('restart', help='Stop then start the VM (refuses while tasks are in flight)')
+    reb.add_argument('--force', action='store_true',
+                     help='restart even when tasks are running or queued')
     grow = sub.add_parser('resize-state', help='Recreate the VM with a different /state quota (state/ is kept)')
     grow.add_argument('gb', type=int, help='new quota in GiB (0 = no quota)')
     grow.add_argument('--yes', action='store_true', help='confirm that the VM root disk is recreated')
     run = sub.add_parser('exec', help='Execute an adaptable guest command and record its output')
     run.add_argument('command', nargs=argparse.REMAINDER)
+    timer = sub.add_parser('export-timer',
+                           help='Install, remove, or report the daily export systemd user timer')
+    timer.add_argument('command', choices=('install', 'remove', 'status'))
+    timer.add_argument('--if-due', type=int, default=EXPORT_IF_DUE_DEFAULT, metavar='N',
+                       help='install: export only when N tasks closed since the last export (default 5)')
     cut = sub.add_parser('prune', help='Delete the stream segments a verified export captured')
     cut.add_argument('export_id', help='export directory name under exports/')
     cut.add_argument('--dry-run', action='store_true',
                      help='list what would be deleted and change nothing')
     args = parser.parse_args(argv)
     if args.action == 'start':
-        start(args.vpn, args.state_quota_gb)
+        start(args.vpn, args.state_quota_gb, args.reset_capture_settings)
+    elif args.action == 'restart':
+        restart(args.force)
     elif args.action == 'build':
         build_guest_dist(force=True)
         print(json.dumps({'guest_dist': str(GUEST_DIST), 'stale': guest_dist_stale()}))
     elif args.action == 'image-build':
-        image_build(args.replace)
+        image_build(args.replace, args.load)
     elif args.action == 'resize-state':
         resize_state(args.gb, args.yes)
     elif args.action == 'stop':
@@ -1121,7 +1343,10 @@ def main(argv=None):
             max_per_prompt=args.max_per_prompt,
             anchor_ratio=args.anchor_ratio,
             verify_learning=args.verify_learning,
+            if_due=args.if_due,
         )
+    elif args.action == 'export-timer':
+        export_timer(args.command, args.if_due)
     elif args.action == 'prune':
         prune(args.export_id, args.dry_run)
     return 0

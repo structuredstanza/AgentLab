@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily m1nervac0nsole export
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=1h
+
+[Install]
+WantedBy=timers.target

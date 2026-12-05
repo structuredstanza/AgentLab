@@ -513,6 +513,8 @@ def app_env(dsn, admin_pw, keylog=None):
         "M1NERVAC0NSOLE_CAPTURE_RESERVE_MB": str(CAPTURE_RESERVE_MB),
         "M1NERVAC0NSOLE_CAPTURE_RESERVE_PCT": str(CAPTURE_RESERVE_PCT),
         "M1NERVAC0NSOLE_LLM_SPILL_DIR": llm_spill_dir(),
+        # The guest image ships rg; a tool-time download would be unsandboxed egress.
+        "NORMA_RIPGREP_NO_INSTALL": "1",
     }
     env.update({
         "M1NERVAC0NSOLE_MAX_CONCURRENT_SCANS": str(MAX_SCANS),
