@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../helpers/intl";
+
 const messages: Record<string, string> = {
   "archiveDialog.title": "{count, plural, =1 {Archive this task?} other {Archive # tasks?}}",
   "archiveDialog.description": "Archiving compresses the task into cold storage.",
@@ -14,15 +16,7 @@ const messages: Record<string, string> = {
   "deleteDialog.memoryWarning": "{count} candidates",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  const plural = template.match(/^\{(\w+), plural, =1 \{(.*?)\} other \{(.*?)\}\}$/);
-  if (plural) {
-    const count = values?.[plural[1]];
-    return (count === 1 ? plural[2] : plural[3]).replace(/#/g, String(count));
-  }
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 

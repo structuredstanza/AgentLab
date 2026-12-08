@@ -28,7 +28,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { useAgentNameByKey } from "@/lib/agent-i18n";
 import { api } from "@/lib/api";
 import type {
@@ -42,16 +42,7 @@ import { cn } from "@/lib/utils";
 
 type Translator = ReturnType<typeof useTranslations>;
 
-function fmtTime(value?: string) {
-  if (!value) return "—";
-  return new Date(value).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
+const fmtTime = (value?: string) => formatDateTime(value, "seconds");
 
 function source(row: InterceptApprovalRow) {
   if (row.decision_source) return row.decision_source;

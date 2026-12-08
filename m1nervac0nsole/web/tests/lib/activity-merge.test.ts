@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { test } from "vitest";
 
 import { mergeActivities } from "@/lib/activity-merge";

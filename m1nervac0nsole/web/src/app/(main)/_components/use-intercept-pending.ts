@@ -3,42 +3,58 @@
 import * as React from "react";
 
 import { api } from "@/lib/api";
+import type { InterceptPending } from "@/lib/types";
 
 // One shell-level poller for pending intercept approvals, shared by the sidebar
-// badge and the header indicator. A failed poll keeps the last known count
-// rather than flashing "nothing pending"; the interval stops when the last
-// subscriber unmounts.
-let pendingCount = 0;
-const listeners = new Set<(count: number) => void>();
+// badge, the header indicator, and the dashboard summary. A failed poll keeps the
+// last known snapshot rather than flashing "nothing pending"; the interval pauses
+// while hidden and stops when the last subscriber unmounts.
+let pendingRows: InterceptPending[] = [];
+const listeners = new Set<(rows: InterceptPending[]) => void>();
 let timer: number | null = null;
+let inFlight = false;
 
 async function poll() {
+  if (inFlight || (typeof document !== "undefined" && document.hidden)) return;
+  inFlight = true;
   try {
-    pendingCount = (await api.interceptPending()).length;
+    pendingRows = await api.interceptPending();
   } catch {
-    /* keep the previous count */
+    /* keep the previous snapshot */
+  } finally {
+    inFlight = false;
   }
-  for (const listener of listeners) listener(pendingCount);
+  for (const listener of listeners) listener(pendingRows);
 }
 
-export function useInterceptPendingCount(): number {
-  const [count, setCount] = React.useState(pendingCount);
+function onVisibilityChange() {
+  if (!document.hidden && listeners.size > 0) void poll();
+}
+
+export function useInterceptPending(): InterceptPending[] {
+  const [rows, setRows] = React.useState(pendingRows);
 
   React.useEffect(() => {
-    listeners.add(setCount);
+    listeners.add(setRows);
     if (timer === null) {
       void poll();
       timer = window.setInterval(poll, 5000);
+      document.addEventListener("visibilitychange", onVisibilityChange);
     }
-    setCount(pendingCount);
+    setRows(pendingRows);
     return () => {
-      listeners.delete(setCount);
+      listeners.delete(setRows);
       if (listeners.size === 0 && timer !== null) {
         window.clearInterval(timer);
         timer = null;
+        document.removeEventListener("visibilitychange", onVisibilityChange);
       }
     };
   }, []);
 
-  return count;
+  return rows;
+}
+
+export function useInterceptPendingCount(): number {
+  return useInterceptPending().length;
 }

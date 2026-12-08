@@ -3,6 +3,7 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { auth } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { clampLimit, knowledgeQuery, reflectionQuery } from "@/lib/memory-query";
 import { MOCK } from "@/lib/mock/enabled";
@@ -55,6 +56,7 @@ import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
   InterceptDetail,
+  InterceptExecution,
   InterceptPending,
   InterceptRule,
   InterceptRulePack,
@@ -157,14 +159,9 @@ export class ApiError extends Error {
   }
 }
 
-function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("m1nervac0nsole_token");
-}
-
 // The bearer header every API call carries, plus whatever the caller adds.
 function authHeaders(init?: RequestInit): Record<string, string> {
-  const token = getToken();
+  const token = auth.getToken();
   return {
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
     ...(init?.headers as Record<string, string> | undefined),
@@ -175,15 +172,25 @@ function authHeaders(init?: RequestInit): Record<string, string> {
 // the login page instead of leaving a screen that silently shows nothing.
 function clearSession(): never {
   if (typeof window !== "undefined") {
-    localStorage.removeItem("m1nervac0nsole_token");
-    document.cookie = "m1nervac0nsole_token=; path=/; max-age=0";
+    auth.clearToken();
     window.location.href = "/login";
   }
   throw new Error("Unauthorized");
 }
 
+function downloadBlob(blob: Blob, filename: string) {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(objUrl);
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (process.env.NEXT_PUBLIC_MOCK === "1") {
+  if (MOCK) {
     const { mockHandle } = await import("@/lib/mock/handler");
     return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   }
@@ -222,27 +229,6 @@ export async function httpRaw(path: string, init?: RequestInit): Promise<Respons
   return r;
 }
 
-// sseUrl builds a URL for Server-Sent Events streams.
-//
-// Production (static export / Docker): the Go backend serves the web UI *and* the
-// SSE streams on the same port, so we default to a same-origin (relative) URL.
-// This is what makes reverse-proxy deploys work: a page loaded from
-// https://<domain>/ connects to https://<domain>/api/..., which the proxy forwards
-// to the backend — no need to expose :8787 publicly. Hardcoding :8787 here used to
-// break exactly that (https://<domain>:8787/... is unreachable when only 443 is open).
-//
-// Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that proxy
-// buffers the streamed response, so event frames never reach the browser (the
-// EventSource opens but receives 0 messages). So in dev only we connect straight
-// to the Go backend on :8787, whose CORS is open.
-//
-// Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-//
-// Credential: a same-origin stream authenticates with the HttpOnly
-// m1nervac0nsole_stream cookie the backend sets at login, so the JWT stays out of
-// the URL. Only a cross-origin base (dev :8787, or an explicit override) appends
-// ?token=: the browser does not attach that cookie across origins and EventSource
-// cannot set headers, so there is no other way to authenticate there.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
   return `# Penetration Test Report: Acme Corp
@@ -266,6 +252,27 @@ function mockReport(_task?: string): string {
 > (demo) This report was generated from mock data and is for screen demonstration only.`;
 }
 
+// sseUrl builds a URL for Server-Sent Events streams.
+//
+// Production (static export / Docker): the Go backend serves the web UI *and* the
+// SSE streams on the same port, so we default to a same-origin (relative) URL.
+// This is what makes reverse-proxy deploys work: a page loaded from
+// https://<domain>/ connects to https://<domain>/api/..., which the proxy forwards
+// to the backend — no need to expose :8787 publicly. Hardcoding :8787 here used to
+// break exactly that (https://<domain>:8787/... is unreachable when only 443 is open).
+//
+// Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that proxy
+// buffers the streamed response, so event frames never reach the browser (the
+// EventSource opens but receives 0 messages). So in dev only we connect straight
+// to the Go backend on :8787, whose CORS is open.
+//
+// Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
+//
+// Credential: a same-origin stream authenticates with the HttpOnly
+// m1nervac0nsole_stream cookie the backend sets at login, so the JWT stays out of
+// the URL. Only a cross-origin base (dev :8787, or an explicit override) appends
+// ?token=: the browser does not attach that cookie across origins and EventSource
+// cannot set headers, so there is no other way to authenticate there.
 export function sseUrl(path: string): string {
   const base =
     process.env.NEXT_PUBLIC_SSE_BASE ??
@@ -273,7 +280,7 @@ export function sseUrl(path: string): string {
       ? `${window.location.protocol}//${window.location.hostname}:8787`
       : "");
   const crossOrigin = !!base && (typeof window === "undefined" || base !== window.location.origin);
-  const token = crossOrigin ? getToken() : null;
+  const token = crossOrigin ? auth.getToken() : null;
   if (!token) return `${base}${path}`;
   const sep = path.includes("?") ? "&" : "?";
   return `${base}${path}${sep}token=${encodeURIComponent(token)}`;
@@ -307,6 +314,34 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.query?.trim()) p.set("q", q.query.trim());
   if (q.sort) p.set("sort", q.sort);
   if (q.assetScope) p.set("asset_scope", q.assetScope);
+  return p;
+}
+
+interface TrafficFilter {
+  host?: string;
+  method?: string;
+  q?: string;
+  body?: string;
+  path?: string;
+  status?: string;
+  respMin?: string;
+  respMax?: string;
+  sort?: string;
+  order?: string;
+}
+
+function trafficFilterParams(filters: TrafficFilter): URLSearchParams {
+  const p = new URLSearchParams();
+  if (filters.host) p.set("host", filters.host);
+  if (filters.method && filters.method !== "all") p.set("method", filters.method);
+  if (filters.q) p.set("q", filters.q);
+  if (filters.body) p.set("body", filters.body);
+  if (filters.path) p.set("path", filters.path);
+  if (filters.status && filters.status !== "all") p.set("status", filters.status);
+  if (filters.respMin) p.set("resp_min", filters.respMin);
+  if (filters.respMax) p.set("resp_max", filters.respMax);
+  if (filters.sort) p.set("sort", filters.sort);
+  if (filters.order) p.set("order", filters.order);
   return p;
 }
 
@@ -649,14 +684,7 @@ export const api = {
       if (!r.ok) throw new Error(`Download failed: ${r.status}`);
       blob = await r.blob();
     }
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objUrl);
+    downloadBlob(blob, path.split("/").pop() || "download");
   },
 
   // ---- assets ----
@@ -753,18 +781,9 @@ export const api = {
     const r = await httpRaw(`/exploration/findings/export?${p.toString()}`);
     if (!r.ok) throw new Error(`export: ${r.status}`);
     const blob = await r.blob();
-    // The file name prefers the Content-Disposition header from the backend; if that is unavailable, fall back to the default name.
     const disp = r.headers.get("Content-Disposition") ?? "";
     const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, m?.[1] ?? "findings-export");
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
@@ -828,12 +847,7 @@ export const api = {
       throw new Error(error.error ?? "Download failed");
     }
     const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `evidence-${bindingId}-${side}.bin`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(blob, `evidence-${bindingId}-${side}.bin`);
   },
   // Vulnerability chain: the subgraph (nodes + relationships) from this vulnerability's node back to the task's initial node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
@@ -956,29 +970,13 @@ export const api = {
     host = "",
     method = "",
     q = "",
-    opts: {
-      body?: string;
-      path?: string;
-      status?: string;
-      respMin?: string;
-      respMax?: string;
-      sort?: string;
-      order?: string;
-    } = {},
-  ) =>
-    get<TrafficResp>(
-      `/traffic?page=${page}&size=${size}` +
-        (host ? `&host=${encodeURIComponent(host)}` : "") +
-        (method && method !== "all" ? `&method=${encodeURIComponent(method)}` : "") +
-        (q ? `&q=${encodeURIComponent(q)}` : "") +
-        (opts.body ? `&body=${encodeURIComponent(opts.body)}` : "") +
-        (opts.path ? `&path=${encodeURIComponent(opts.path)}` : "") +
-        (opts.status && opts.status !== "all" ? `&status=${encodeURIComponent(opts.status)}` : "") +
-        (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
-        (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
-        (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
-    ),
+    opts: Omit<TrafficFilter, "host" | "method" | "q"> = {},
+  ) => {
+    const p = trafficFilterParams({ ...opts, host, method, q });
+    p.set("page", String(page));
+    p.set("size", String(size));
+    return get<TrafficResp>(`/traffic?${p.toString()}`);
+  },
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
   trafficDeleteHost: (host: string) => del<{ deleted: number }>(`/traffic?host=${encodeURIComponent(host)}`),
@@ -992,32 +990,8 @@ export const api = {
   trafficImportHAR: (taskId: number, raw: string) =>
     http<TrafficHARImportResult>(`/traffic/har/import?task_id=${taskId}`, { method: "POST", body: raw }),
   // HAR 1.2 export: explicit ids, or every exchange matching the page filters.
-  trafficExportHAR: async (
-    filters: {
-      host?: string;
-      method?: string;
-      q?: string;
-      body?: string;
-      path?: string;
-      status?: string;
-      respMin?: string;
-      respMax?: string;
-      sort?: string;
-      order?: string;
-    },
-    ids: string[],
-  ): Promise<Response> => {
-    const p = new URLSearchParams();
-    if (filters.host) p.set("host", filters.host);
-    if (filters.method && filters.method !== "all") p.set("method", filters.method);
-    if (filters.q) p.set("q", filters.q);
-    if (filters.body) p.set("body", filters.body);
-    if (filters.path) p.set("path", filters.path);
-    if (filters.status && filters.status !== "all") p.set("status", filters.status);
-    if (filters.respMin) p.set("resp_min", filters.respMin);
-    if (filters.respMax) p.set("resp_max", filters.respMax);
-    if (filters.sort) p.set("sort", filters.sort);
-    if (filters.order) p.set("order", filters.order);
+  trafficExportHAR: async (filters: TrafficFilter, ids: string[]): Promise<Response> => {
+    const p = trafficFilterParams(filters);
     if (ids.length > 0) p.set("ids", ids.join(","));
     const r = await httpRaw(`/traffic/har/export?${p.toString()}`);
     if (!r.ok) {
@@ -1437,7 +1411,7 @@ export const api = {
       { ids, decision },
     ),
   interceptExecution: (id: number, conversationId?: number) =>
-    get<import("@/lib/types").InterceptExecution>(
+    get<InterceptExecution>(
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
     ),
   interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
@@ -1459,21 +1433,9 @@ export const api = {
     })),
 
   // ---- intercept tool-config (global tool interception scope) ----
-  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
-    if (MOCK) return { enabled_tools: ["bash"] };
-    const r = await httpRaw("/intercept/tool-config");
-    if (!r.ok) throw new Error(await r.text());
-    return r.json();
-  },
-  interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
-    if (MOCK) return;
-    const r = await httpRaw("/intercept/tool-config", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
-    if (!r.ok) throw new Error(await r.text());
-  },
+  interceptGetToolConfig: () => get<{ enabled_tools: string[] }>("/intercept/tool-config"),
+  interceptSetToolConfig: (enabledTools: string[]) =>
+    put<void>("/intercept/tool-config", { enabled_tools: enabledTools }),
 
   // ---- intercept LLM judge (fallback model approval, global config) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),

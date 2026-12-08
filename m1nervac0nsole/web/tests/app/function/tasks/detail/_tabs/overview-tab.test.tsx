@@ -96,21 +96,39 @@ describe("scope rule authorization", () => {
     expect(screen.getByText("scope.revoke")).toBeInTheDocument();
   });
 
-  it("keeps the evidence-heavy findings list off the poll while the task is not running", async () => {
+  it("stops polling once the task is terminal and keeps findings off non-running polls", async () => {
     vi.useFakeTimers();
     try {
       mocks.task.mockResolvedValue({ ...task, status: "done" });
       render(<OverviewTab taskId="t1" />);
       await act(async () => {
-        for (let i = 0; i < 8; i++) await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(mocks.findings).toHaveBeenCalledTimes(1);
+      expect(mocks.task).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(mocks.task).toHaveBeenCalledTimes(1);
+      expect(mocks.findings).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the evidence-heavy findings list off the poll while the task is paused", async () => {
+    vi.useFakeTimers();
+    try {
+      mocks.task.mockResolvedValue({ ...task, status: "paused" });
+      render(<OverviewTab taskId="t1" />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(mocks.findings).toHaveBeenCalledTimes(1);
 
       await act(async () => {
-        vi.advanceTimersByTime(3000);
-      });
-      await act(async () => {
-        for (let i = 0; i < 8; i++) await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(3000);
       });
       expect(mocks.task).toHaveBeenCalledTimes(2);
       expect(mocks.findings).toHaveBeenCalledTimes(1);

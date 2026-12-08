@@ -21,6 +21,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { formatTokens as fmtTokens } from "@/lib/format";
 import type {
   InterceptAction,
   InterceptRule,
@@ -30,13 +31,6 @@ import type {
   LLMProfile,
   Tool,
 } from "@/lib/types";
-
-// fmtTokens shortens a token count into a compact notation (1.2k / 3.4M). It is used for verdict usage statistics.
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
-}
 
 // JudgeStat is a single statistic cell (label + value).
 function JudgeStat({ label, value }: { label: string; value: string }) {

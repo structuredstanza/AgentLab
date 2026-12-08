@@ -10,18 +10,11 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import type { MemoryPreview, Task } from "@/lib/types";
 
-function fmtDate(ts: string): string {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtDate = (ts: string) => formatDateTime(ts, "short");
 
 // PreviewPane renders the exact memory block a task would receive at start and
 // before each round, plus which entries fed it. Read-only by design: it is the

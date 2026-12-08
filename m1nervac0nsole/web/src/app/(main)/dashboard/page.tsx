@@ -17,18 +17,22 @@ import {
 import { useTranslations } from "next-intl";
 import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
+import { useInterceptPending } from "@/app/(main)/_components/use-intercept-pending";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { usePoll } from "@/hooks/use-poll";
 import { api } from "@/lib/api";
+import { formatTokens as fmtTokens } from "@/lib/format";
+import { httpStatusTone as statusColor } from "@/lib/status";
 import { formatAllocationReset, markUsageStale } from "@/lib/subscription-usage";
+import { sameTaskList } from "@/lib/task-diff";
 import type {
   Activity,
   Agent,
   ConvTokenSummary,
   Finding,
-  InterceptPending,
   LLMProfile,
   LLMProfileUsage,
   MCPServer,
@@ -57,21 +61,6 @@ function fmtRel(ts?: string | number): string | null {
   const h = Math.floor(m / 60);
   if (h < 24) return `${h}h`;
   return `${Math.floor(h / 24)}d`;
-}
-
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(1) + "k";
-  return String(n);
-}
-
-// HTTP status is a real semantic class, not decoration: 2xx ok, 3xx redirect,
-// 4xx client error, 5xx server error.
-function statusColor(code: number): string {
-  if (code < 300) return "text-success";
-  if (code < 400) return "text-info";
-  if (code < 500) return "text-warning";
-  return "text-destructive";
 }
 
 function statusBg(code: number): string {
@@ -154,7 +143,7 @@ export default function DashboardPage() {
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [stats, setStats] = React.useState<Stats | null>(null);
   const [settings, setSettings] = React.useState<Settings | null>(null);
-  const [pending, setPending] = React.useState<InterceptPending[]>([]);
+  const pending = useInterceptPending();
   const [activity, setActivity] = React.useState<Activity[]>([]);
   const [tokens, setTokens] = React.useState<TokenTotal | null>(null);
   const [convTokens, setConvTokens] = React.useState<ConvTokenSummary[]>([]);
@@ -170,162 +159,86 @@ export default function DashboardPage() {
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    let signature = "";
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const tr = await api.tasks();
-        if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(tr.tasks);
-        }
-      } catch {
-        /* transient errors — next poll retries */
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const loadTasks = React.useCallback(async () => {
+    try {
+      const tr = await api.tasks();
+      setTasks((prev) => (sameTaskList(prev, tr.tasks) ? prev : tr.tasks));
+    } catch {
+      /* transient errors — next poll retries */
+    }
   }, []);
+  usePoll(loadTasks, 5000);
+
   // Subscription usage polling: polls every 120s and pauses when document is hidden.
-  React.useEffect(() => {
-    let alive = true;
-    let timer: number | undefined;
-
-    const fetchUsage = async () => {
-      if (document.hidden) return;
-      try {
-        const res = await api.llmUsage();
-        if (alive && res?.profiles) {
-          setSubscriptionUsage(res.profiles);
-        }
-      } catch {
-        if (alive) setSubscriptionUsage((current) => current.map(markUsageStale));
-      }
-    };
-
-    void fetchUsage();
-
-    const startInterval = () => {
-      clearInterval(timer);
-      timer = window.setInterval(() => {
-        if (!document.hidden) {
-          void fetchUsage();
-        }
-      }, 120_000);
-    };
-
-    startInterval();
-
-    const handleVisibility = () => {
-      if (!document.hidden) {
-        void fetchUsage();
-        startInterval();
-      } else {
-        clearInterval(timer);
-        timer = undefined;
-      }
-    };
-
-    document.addEventListener("visibilitychange", handleVisibility);
-
-    return () => {
-      alive = false;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
+  const loadSubscriptionUsage = React.useCallback(async () => {
+    try {
+      const res = await api.llmUsage();
+      if (res?.profiles) setSubscriptionUsage(res.profiles);
+    } catch {
+      setSubscriptionUsage((current) => current.map(markUsageStale));
+    }
   }, []);
+  usePoll(loadSubscriptionUsage, 120_000);
 
   const visibleSubscriptions = React.useMemo(
     () => subscriptionUsage.filter((p) => p.connected || Boolean(p.error)),
     [subscriptionUsage],
   );
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // Static/config metadata loaded once on mount rather than on every poll tick.
   React.useEffect(() => {
     let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findings(),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
-        ]);
+    void Promise.all([api.settings(), api.agents(), api.mcpServers(), api.skills(), api.tools(), api.llmProfiles()])
+      .then(([cfg, agentList, mcpList, skillList, toolList, profileList]) => {
         if (!alive) return;
-        setFindings(findings);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-      } catch {
-        // Preserve stale data and retry on the next interval.
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
-
-  // slow poll: traffic, assets, system-static (every 15s)
-  React.useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
+        setSettings(cfg);
         setAgents(agentList);
         setMcpServers(mcpList);
         setSkills(skillList);
         setTools(toolList);
         setLLMProfiles(profileList);
-        setUsageStats(usage);
-      } catch {
+      })
+      .catch(() => {
         /* transient errors */
-      }
-    };
-    void load();
-    const t = setInterval(load, 15000);
+      });
     return () => {
       alive = false;
-      clearInterval(t);
     };
   }, []);
+
+  // The remaining fast sources stay batched so one poll causes a single render.
+  const loadFast = React.useCallback(async () => {
+    try {
+      const [nextFindings, nextStats, nextActivity, nextTokens, nextConvTokens] = await Promise.all([
+        api.findings(),
+        api.stats(),
+        api.activity(undefined, { limit: 30 }),
+        api.tokenStats(),
+        api.conversationTokens(),
+      ]);
+      setFindings(nextFindings);
+      setStats(nextStats);
+      setActivity(nextActivity.items);
+      setTokens(nextTokens.total ?? null);
+      setConvTokens(nextConvTokens);
+    } catch {
+      // Preserve stale data and retry on the next interval.
+    }
+  }, []);
+  usePoll(loadFast, 5000);
+
+  // Slow poll: traffic, asset counts, daily token usage (every 15s while visible).
+  const loadSlow = React.useCallback(async () => {
+    try {
+      const [traf, counts, usage] = await Promise.all([api.traffic(0, 50), api.assetCounts(), api.usageStats(365)]);
+      setTraffic(traf.exchanges ?? []);
+      setAssetCounts(counts ?? {});
+      setUsageStats(usage);
+    } catch {
+      /* transient errors */
+    }
+  }, []);
+  usePoll(loadSlow, 15_000);
 
   // ── derived ───────────────────────────────────────────────────────────────
 

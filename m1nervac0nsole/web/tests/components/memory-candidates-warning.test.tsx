@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../helpers/intl";
+
 const messages: Record<string, string> = {
   "archiveDialog.memoryWarning":
     "{count, plural, =1 {# unreviewed memory candidate stays with the archived task and cannot be promoted until it is restored.} other {# unreviewed memory candidates stay with the archived task and cannot be promoted until it is restored.}}",
@@ -10,17 +12,7 @@ const messages: Record<string, string> = {
     "{count, plural, =1 {# unreviewed memory candidate will be permanently deleted with it.} other {# unreviewed memory candidates will be permanently deleted with it.}}",
 };
 
-// Renders the ICU plural forms the catalog uses, so a count of 1 is checked
-// against the singular an operator actually sees.
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  const plural = template.match(/^\{(\w+), plural, =1 \{(.*?)\} other \{(.*?)\}\}$/);
-  if (plural) {
-    const count = values?.[plural[1]];
-    return (count === 1 ? plural[2] : plural[3]).replace(/#/g, String(count));
-  }
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 

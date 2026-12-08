@@ -1,15 +1,34 @@
 const $ = (id) => document.getElementById(id);
 
+let pollTimer = null;
+let refreshing = false;
+
+function schedulePoll(active) {
+  if (!active) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+    return;
+  }
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(refreshState, 1500);
+}
+
 async function refreshState() {
-  const st = await chrome.runtime.sendMessage({ type: "getState" });
-  const lines = [];
-  lines.push(st.capturing
-    ? `● Recording tab ${st.tabId}`
-    : "○ Not recording");
-  lines.push(`ingested: ${st.ingested} · queued: ${st.queued} · failed: ${st.failed}`);
-  if (st.lastError) lines.push(st.lastError);
-  $("status").textContent = lines.join("\n");
-  $("error").textContent = st.capturing ? "" : (st.lastError || "");
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const st = await chrome.runtime.sendMessage({ type: "getState" });
+    const lines = [];
+    lines.push(st.capturing
+      ? `● Recording tab ${st.tabId}`
+      : "○ Not recording");
+    lines.push(`ingested: ${st.ingested} · queued: ${st.queued} · failed: ${st.failed}`);
+    $("status").textContent = lines.join("\n");
+    $("error").textContent = st.lastError || "";
+    schedulePoll(st.capturing || st.queued > 0);
+  } finally {
+    refreshing = false;
+  }
 }
 
 $("save").addEventListener("click", async () => {
@@ -24,23 +43,22 @@ $("save").addEventListener("click", async () => {
 $("start").addEventListener("click", async () => {
   const out = await chrome.runtime.sendMessage({ type: "start" });
   if (out && out.ok === false) $("error").textContent = out.error || "failed to start";
-  refreshState();
+  void refreshState();
 });
 
 $("stop").addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "stop" });
-  refreshState();
+  void refreshState();
 });
 
 $("flush").addEventListener("click", async () => {
   await chrome.runtime.sendMessage({ type: "flushNow" });
-  refreshState();
+  void refreshState();
 });
 
 (async () => {
   const { serverUrl = "", token = "" } = await chrome.storage.local.get(["serverUrl", "token"]);
   $("serverUrl").value = serverUrl;
   $("token").value = token;
-  refreshState();
-  setInterval(refreshState, 1500);
+  void refreshState();
 })();

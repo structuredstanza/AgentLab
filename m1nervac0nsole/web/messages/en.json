@@ -556,20 +556,6 @@
         "fullAddress": "Full address",
         "params": "Parameters"
       },
-      "source": {
-        "label": {
-          "agent": "Agent discovery",
-          "anchor": "Blackboard anchor",
-          "api": "Asset API",
-          "company": "Company association",
-          "legacy": "Legacy association",
-          "manual": "Manual add",
-          "system": "System association",
-          "task": "Task initialization"
-        },
-        "node": "Source node #{id}",
-        "legacySummary": "Migrated from a legacy task asset link, so no detailed source description is available"
-      },
       "remove": {
         "aria": "Remove asset {label} from task",
         "title": "Remove from task",
@@ -2162,8 +2148,7 @@
     "descLabel": "Description",
     "descPlaceholder": "Describe in one sentence what this agent does",
     "create": "Create",
-    "editorDescFallback": "Prompt, settings, exposed resources, and tool bindings",
-    "backAria": "Back to agents"
+    "editorDescFallback": "Prompt, settings, exposed resources, and tool bindings"
   },
   "logsPage": {
     "title": "System Logs",
@@ -3367,28 +3352,6 @@
       "deleted": "Deleted",
       "live": "Live",
       "deleteTitle": "Delete this intent (reason required; choose soft or hard delete)"
-    },
-    "asset": {
-      "current": "Current asset: {label}",
-      "sourceTask": "Source task #{id}",
-      "type": {
-        "app": "App",
-        "endpoint": "Endpoint",
-        "ip": "IP",
-        "root_domain": "Root domain",
-        "service": "Service",
-        "subdomain": "Subdomain"
-      },
-      "source": {
-        "agent": "Agent discovery",
-        "anchor": "Blackboard anchor",
-        "api": "Asset API",
-        "company": "Company association",
-        "legacy": "Legacy association",
-        "manual": "Manual add",
-        "system": "System association",
-        "task": "Task initialization"
-      }
     },
     "toast": {
       "uploadFailed": "Upload failed: {msg}",

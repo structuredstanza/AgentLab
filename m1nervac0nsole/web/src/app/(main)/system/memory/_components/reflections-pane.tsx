@@ -13,7 +13,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import { dayBound, MEMORY_PAGE_SIZE } from "@/lib/memory-query";
 import type { Reflection, ReflectionKind, ReflectionQuery, ReflectionStats, Task } from "@/lib/types";
@@ -22,14 +22,7 @@ import { ReflectionDetail } from "./reflection-detail";
 
 const REFLECTION_KINDS: ReflectionKind[] = ["opsec", "noise", "lookfor", "learning", "mistake"];
 
-function fmtDate(ts: string): string {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtDate = (ts: string) => formatDateTime(ts, "short");
 
 // ReflectionsPane is the cross-task reflection pool. Reflections are private to
 // their task until one is graduated (a task candidate) and then promoted, so

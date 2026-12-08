@@ -28,25 +28,20 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function flush() {
-  await act(async () => {
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-  });
-}
-
 describe("findings tab polling", () => {
   it("does not refetch the findings list while the task is not running", async () => {
     vi.useFakeTimers();
     try {
       render(<FindingsTab taskId="t1" />);
-      await flush();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
       expect(mocks.findings).toHaveBeenCalledTimes(1);
 
       // One poll tick: it checks the task status and skips the findings list.
       await act(async () => {
-        vi.advanceTimersByTime(3000);
+        await vi.advanceTimersByTimeAsync(3000);
       });
-      await flush();
       expect(mocks.task).toHaveBeenCalledTimes(1);
       expect(mocks.findings).toHaveBeenCalledTimes(1);
     } finally {

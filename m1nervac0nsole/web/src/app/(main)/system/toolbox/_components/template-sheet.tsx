@@ -15,7 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api, type ToolInstallResult } from "@/lib/api";
 import { formatBytes } from "@/lib/format-bytes";
 import type { ToolManifest, ToolPreview } from "@/lib/types";
@@ -67,15 +67,7 @@ kind = "output"
 data = { value = "{{ record.value }}" }
 `;
 
-function fmtTime(ts: string): string {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtTime = (ts: string) => formatDateTime(ts, "full");
 
 const SOURCE_KEY = {
   builtin: "sourceBuiltin",

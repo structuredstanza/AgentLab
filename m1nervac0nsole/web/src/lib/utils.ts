@@ -87,3 +87,11 @@ export const getInitials = (str: string): string => {
       .toUpperCase() || "?"
   );
 };
+
+export function normalizePathname(pathname: string): string {
+  try {
+    return decodeURIComponent(pathname).replace(/\/+$/, "");
+  } catch {
+    return pathname.replace(/\/+$/, "");
+  }
+}

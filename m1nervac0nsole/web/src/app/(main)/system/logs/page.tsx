@@ -92,6 +92,9 @@ export default function LogsPage() {
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
+  const seenSeqRef = React.useRef<Set<number>>(new Set());
+  const pendingRef = React.useRef<LogLine[]>([]);
+  const rafRef = React.useRef<number | null>(null);
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -107,19 +110,47 @@ export default function LogsPage() {
   React.useEffect(() => {
     if (MOCK) {
       setLines(MOCK_LOGS);
+      seenSeqRef.current = new Set(MOCK_LOGS.map((l) => l.seq));
       return;
     }
+    const flushPending = () => {
+      rafRef.current = null;
+      const batch = pendingRef.current;
+      if (batch.length === 0) return;
+      pendingRef.current = [];
+      setLines((prev) => {
+        const merged = [...prev, ...batch];
+        const next = merged.length > LOG_LINE_CAP ? merged.slice(-LOG_LINE_CAP) : merged;
+        if (merged.length > LOG_LINE_CAP) {
+          seenSeqRef.current = new Set(next.map((x) => x.seq));
+        }
+        return next;
+      });
+    };
+
     const es = new EventSource(sseUrl("/api/logs/stream?since=0"));
     es.onmessage = (e) => {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-LOG_LINE_CAP)));
+        if (seenSeqRef.current.has(l.seq)) return;
+        seenSeqRef.current.add(l.seq);
+        pendingRef.current.push(l);
+        if (rafRef.current === null) {
+          rafRef.current = window.requestAnimationFrame(flushPending);
+        }
       } catch {
         /* ignore malformed frame */
       }
     };
-    return () => es.close();
+    return () => {
+      es.close();
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      pendingRef.current = [];
+    };
   }, []);
 
   // Mark "has more" once we have any db_id in view.
@@ -153,7 +184,9 @@ export default function LogsPage() {
             seen.add(l.db_id);
             return true;
           });
-          return deduped.slice(-LOG_LINE_CAP);
+          const capped = deduped.slice(-LOG_LINE_CAP);
+          seenSeqRef.current = new Set(capped.map((x) => x.seq));
+          return capped;
         });
       }
       setHasMore(data.has_more ?? false);

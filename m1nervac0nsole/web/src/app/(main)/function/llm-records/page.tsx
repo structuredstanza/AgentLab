@@ -4,7 +4,6 @@ import * as React from "react";
 
 import {
   CheckIcon,
-  ChevronLeftIcon,
   ChevronRightIcon,
   CopyIcon,
   Loader2Icon,
@@ -15,6 +14,7 @@ import {
 } from "lucide-react";
 import { useTranslations } from "next-intl";
 
+import { TablePagination } from "@/components/table-pagination";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -31,29 +31,17 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
+import { formatTokens as fmtTokens } from "@/lib/format";
 import type { LLMRecordDetail, LLMRecordItem, LLMTask } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
-function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
+const fmtTime = (ts: string) => formatDateTime(ts, "seconds");
 
 function fmtLatency(ms: number) {
   if (ms < 1000) return `${ms}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function fmtTokens(n: number) {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return String(n);
 }
 
 function tryFormatJSON(s: string): string {
@@ -79,26 +67,11 @@ function CopyButton({ text }: { text: string }) {
   const disabled = !text;
   const copy = async () => {
     if (disabled) return;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // navigator.clipboard cannot be used in insecure contexts (e.g., over http on a private network), so we fall back to execCommand.
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand("copy");
-      } catch {
-        /* Ignore: if unsupported, silently skip. */
-      }
-      document.body.removeChild(ta);
+    if (await copyText(text)) {
+      setCopied(true);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1500);
     }
-    setCopied(true);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(() => setCopied(false), 1500);
   };
 
   return (
@@ -143,7 +116,6 @@ const PAGE_SIZES = [25, 50, 100];
 
 export default function LLMRecordsPage() {
   const t = useTranslations("llmRecords");
-  const tp = useTranslations("pagination");
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
   const [session, setSession] = React.useState("");
@@ -304,10 +276,6 @@ export default function LLMRecordsPage() {
     };
   }, [selected]);
 
-  const totalPages = Math.max(1, Math.ceil(total / size));
-  const rangeStart = total === 0 ? 0 : page * size + 1;
-  const rangeEnd = page * size + records.length;
-
   // Count of filters hidden inside the advanced disclosure, so a collapsed
   // filter can never silently shape the table.
   const advancedFilterCount = [model !== "", pickedTask !== ""].filter(Boolean).length;
@@ -353,46 +321,6 @@ export default function LLMRecordsPage() {
           >
             {recEnabled ? t("recording") : t("recordingOff")}
           </label>
-        </div>
-
-        <div className="ml-auto flex flex-wrap items-center gap-2 text-muted-foreground text-xs">
-          <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-            <SelectTrigger size="sm" className="h-8 w-24">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {PAGE_SIZES.map((n) => (
-                <SelectItem key={n} value={String(n)}>
-                  {n}
-                  {tp("perPage")}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
-          <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <span className="tabular-nums">
-            {page + 1} / {totalPages}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page + 1 >= totalPages}
-            onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
-          >
-            <ChevronRightIcon />
-          </Button>
         </div>
       </div>
 
@@ -523,6 +451,14 @@ export default function LLMRecordsPage() {
               </TableBody>
             </Table>
           </div>
+          <TablePagination
+            page={page + 1}
+            pageSize={size}
+            total={total}
+            onPageChange={(nextPage) => setPage(nextPage - 1)}
+            onPageSizeChange={setSize}
+            pageSizeOptions={PAGE_SIZES}
+          />
         </div>
 
         {/* Inline detail panel */}

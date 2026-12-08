@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../../../helpers/intl";
+
 // The review queue is one task's candidates: a late answer for the previous
 // selection used to render task A's entries under task B's label, where the
 // bulk promote button would then hit the wrong task.
@@ -31,10 +33,7 @@ const messages: Record<string, string> = {
   empty: "No knowledge entries yet.",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));

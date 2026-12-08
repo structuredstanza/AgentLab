@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Edge, PlanDraft, PlanProposal, TaskNode } from "@/lib/types";
 
+import { createTranslator } from "../../../../../helpers/intl";
+
 // Copy under test is the preview's own strings, so the translator returns the
 // message instead of the key.
 const messages: Record<string, string> = {
@@ -13,9 +15,7 @@ const messages: Record<string, string> = {
   "preview.statusApplied": "Applied",
 };
 
-function translate(key: string): string {
-  return messages[key] ?? key;
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 

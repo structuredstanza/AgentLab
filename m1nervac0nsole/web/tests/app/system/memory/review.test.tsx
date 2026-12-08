@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../../../helpers/intl";
+
 // Copy under test is the pane's own strings, so the translator here substitutes
 // the {name} placeholders instead of returning the key.
 const messages: Record<string, string> = {
@@ -23,17 +25,7 @@ const messages: Record<string, string> = {
   "review.empty": "This task has no candidates left to review.",
 };
 
-// Renders the ICU plural forms the catalog uses, so a count of 1 is checked
-// against the singular an operator actually sees.
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  const plural = template.match(/^\{(\w+), plural, =1 \{(.*?)\} other \{(.*?)\}\}$/);
-  if (plural) {
-    const count = values?.[plural[1]];
-    return (count === 1 ? plural[2] : plural[3]).replace(/#/g, String(count));
-  }
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 

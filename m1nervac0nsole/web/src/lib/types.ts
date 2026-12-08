@@ -208,26 +208,6 @@ export interface Edge {
   rel: AssetRel | ExploreRel;
 }
 
-// Task asset view — server-side enriched, paginated.
-export interface TaskAssetRef {
-  id: string;
-  name?: string;
-  key: string;
-  attrs?: Record<string, unknown>;
-}
-
-export interface TaskAssetItem extends AssetNode {
-  techs?: TaskAssetRef[];
-  auth?: TaskAssetRef[];
-  params?: TaskAssetRef[];
-}
-
-export interface TaskAssetView {
-  counts: Record<string, number>;
-  total: number;
-  items: TaskAssetItem[];
-}
-
 // ---- New unified asset model (new backend) ----
 export type NewAssetType = "root_domain" | "ip" | "subdomain" | "app" | "service" | "endpoint";
 

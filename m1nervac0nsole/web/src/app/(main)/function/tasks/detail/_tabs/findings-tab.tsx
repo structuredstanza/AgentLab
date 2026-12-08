@@ -11,10 +11,12 @@ import { toast } from "sonner";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { usePoll } from "@/hooks/use-poll";
 import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { Finding, FindingStatus } from "@/lib/types";
+import { isTerminalTaskStatus } from "@/lib/status";
+import type { Finding, FindingStatus, TaskStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 type FindingSortField = "time";
@@ -139,10 +141,11 @@ function Row({
   );
 }
 
-export function FindingsTab({ taskId }: { taskId: string }) {
+export function FindingsTab({ taskId, taskStatus }: { taskId: string; taskStatus?: TaskStatus }) {
   const t = useTranslations("taskDetail.findings");
   const tStatus = useTranslations("status");
   const [findings, setFindings] = React.useState<Finding[]>([]);
+  const [standaloneTerminal, setStandaloneTerminal] = React.useState(false);
   const [sortPreference, setSortPreference] = useStoredSortPreference(
     FINDING_SORT_PREFERENCE_KEY,
     FINDING_SORT_FIELDS,
@@ -150,34 +153,38 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     "desc",
   );
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    // The findings list carries every evidence body, so it is refetched only
-    // while the task can still produce one; a finished task is loaded once.
-    const tick = async () => {
-      const running = await api
-        .task(taskId)
-        .then((task) => task.status === "running")
-        .catch(() => false);
-      if (active && running) load();
-    };
-    load();
-    const t = setInterval(() => void tick(), 3000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+  const load = React.useCallback(async () => {
+    try {
+      const fs = await api.findings(taskId);
+      setFindings(fs);
+    } catch {
+      // Keep the last successful snapshot during transient refresh failures.
+    }
   }, [taskId]);
+
+  React.useEffect(() => {
+    setStandaloneTerminal(false);
+    void load();
+  }, [load]);
+
+  const pollFindings = React.useCallback(async () => {
+    if (taskStatus !== undefined) {
+      if (taskStatus === "running") await load();
+      return;
+    }
+    const status = await api
+      .task(taskId)
+      .then((task) => task.status)
+      .catch(() => null);
+    if (status === "running") {
+      await load();
+    } else if (isTerminalTaskStatus(status)) {
+      setStandaloneTerminal(true);
+    }
+  }, [taskId, taskStatus, load]);
+
+  const pollEnabled = taskStatus !== undefined ? taskStatus === "running" : !standaloneTerminal;
+  usePoll(pollFindings, 3000, { enabled: pollEnabled, immediate: false });
 
   const onStatus = React.useCallback(
     async (f: Finding, next: FindingStatus) => {

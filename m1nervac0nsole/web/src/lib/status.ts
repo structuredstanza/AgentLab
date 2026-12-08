@@ -1,7 +1,7 @@
 // Centralised status → color semantics, reused across the whole app.
 // Spec §8.3: intent / coverage / task / severity each have a consistent color set.
-// User-facing labels live in the "status" message namespace (ko/zh); the maps
-// here only carry the color tone, keyed by the same status value.
+// User-facing labels live in the "status" message namespace (messages/en.json);
+// the maps here only carry the color tone, keyed by the same status value.
 
 export type Tone = "neutral" | "blue" | "green" | "amber" | "red" | "rose" | "violet" | "slate";
 
@@ -131,4 +131,16 @@ export type StatusDomain = keyof typeof maps;
 
 export function statusMeta(domain: StatusDomain, key: string): StatusMeta {
   return maps[domain][key] ?? { tone: "neutral" };
+}
+
+export function isTerminalTaskStatus(status?: string | null): boolean {
+  return status === "done" || status === "failed" || status === "timeout";
+}
+
+export function httpStatusTone(code: number): string {
+  if (code >= 500) return "text-destructive";
+  if (code >= 400) return "text-warning";
+  if (code >= 300) return "text-info";
+  if (code >= 200) return "text-success";
+  return "text-muted-foreground";
 }

@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { TaskNode } from "@/lib/types";
 
+import { createTranslator } from "../helpers/intl";
+
 const messages: Record<string, string> = {
   "live.title": "Live",
   "live.empty": "No live output yet",
@@ -25,9 +27,7 @@ const messages: Record<string, string> = {
   "live.askLabel": "Intent #{id} context",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  return (messages[key] ?? key).replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 const h = vi.hoisted(() => ({
   controlIntent: vi.fn(),

@@ -7,7 +7,6 @@ import {
   ArrowUpIcon,
   ArrowUpToLineIcon,
   BugIcon,
-  ChevronLeftIcon,
   ChevronRightIcon,
   CompassIcon,
   FlagIcon,
@@ -24,10 +23,10 @@ import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
+import { TablePagination } from "@/components/table-pagination";
 import { Button } from "@/components/ui/button";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
@@ -435,7 +434,6 @@ function BroadcastRow({
 
 export function BroadcastTab({ taskId }: { taskId: string }) {
   const t = useTranslations("taskDetail.broadcastTab");
-  const tp = useTranslations("pagination");
   const [kinds, setKinds] = React.useState<ExploreKind[]>([]);
   const [queryInput, setQueryInput] = React.useState("");
   const [query, setQuery] = React.useState("");
@@ -555,8 +553,6 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   }, [refs, items]);
 
   const pageCount = Math.max(1, Math.ceil(total / size));
-  const start = total === 0 ? 0 : (page - 1) * size + 1;
-  const end = (page - 1) * size + items.length;
 
   // When switching tasks or filtering leaves fewer items, pull out-of-range page numbers back in.
   React.useEffect(() => {
@@ -690,53 +686,17 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 border-border border-t px-4 py-2.5 text-muted-foreground text-xs">
-        <Select
-          value={String(size)}
-          onValueChange={(v) => {
-            setSize(Number(v));
-            setPage(1);
-          }}
-        >
-          <SelectTrigger size="sm" className="h-7 w-24">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            <SelectGroup>
-              {PAGE_SIZES.map((n) => (
-                <SelectItem key={n} value={String(n)}>
-                  {n}
-                  {tp("perPage")}
-                </SelectItem>
-              ))}
-            </SelectGroup>
-          </SelectContent>
-        </Select>
-        <span className="tabular-nums">{tp("range", { from: start, to: end, total })}</span>
-        <div className="ml-auto flex items-center gap-2">
-          <Button
-            variant="outline"
-            size="icon-sm"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => Math.max(1, p - 1))}
-            aria-label={tp("prev")}
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <span className="tabular-nums">
-            {page} / {pageCount}
-          </span>
-          <Button
-            variant="outline"
-            size="icon-sm"
-            disabled={page >= pageCount}
-            onClick={() => setPage((p) => Math.min(pageCount, p + 1))}
-            aria-label={tp("next")}
-          >
-            <ChevronRightIcon />
-          </Button>
-        </div>
-      </div>
+      <TablePagination
+        page={page}
+        pageSize={size}
+        total={total}
+        onPageChange={setPage}
+        onPageSizeChange={(nextSize) => {
+          setSize(nextSize);
+          setPage(1);
+        }}
+        pageSizeOptions={PAGE_SIZES}
+      />
     </div>
   );
 }

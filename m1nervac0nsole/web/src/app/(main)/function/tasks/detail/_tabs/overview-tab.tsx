@@ -27,8 +27,11 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { usePoll } from "@/hooks/use-poll";
 import { getDateLocale } from "@/i18n/datetime";
 import { api } from "@/lib/api";
+import { formatTokens as fmtTokens } from "@/lib/format";
+import { isTerminalTaskStatus } from "@/lib/status";
 import {
   type AssetInterceptKind,
   type AssetInterceptRule,
@@ -44,13 +47,6 @@ import {
   type TaskScopeRow,
   type TaskScopeRule,
 } from "@/lib/types";
-
-// Display token counts concisely (12345 → 12.3k, 2000000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return (n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1) + "M";
-  if (n >= 1000) return (n / 1000).toFixed(n >= 10000 ? 0 : 1) + "k";
-  return String(n);
-}
 
 // Cache hit rate = cache reads / input (InputTokens already includes the cache_read subset, so the ratio ranges from 0 to 100%).
 function cacheHitRate(cacheRead: number, input: number): string {
@@ -89,10 +85,23 @@ function StatCard({
   );
 }
 
-export function OverviewTab({ taskId }: { taskId: string }) {
+export function OverviewTab({
+  taskId,
+  parentTask,
+  parentStats,
+  onTaskChanged,
+}: {
+  taskId: string;
+  parentTask?: Task | null;
+  parentStats?: Stats | null;
+  onTaskChanged?: () => void;
+}) {
   const t = useTranslations("taskDetail.overviewTab");
-  const [task, setTask] = React.useState<Task | null>(null);
-  const [stats, setStats] = React.useState<Stats | null>(null);
+  const [localTask, setLocalTask] = React.useState<Task | null>(null);
+  const [localStats, setLocalStats] = React.useState<Stats | null>(null);
+  const task = parentTask ?? localTask;
+  const stats = parentStats ?? localStats;
+  const setTask = setLocalTask;
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [findings, setFindings] = React.useState<Finding[]>([]);
   const [coverage, setCoverage] = React.useState<{
@@ -149,6 +158,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.setTaskSpeedProfile(taskId, next);
       setTask((prev) => (prev ? { ...prev, speed_profile: next } : prev));
+      onTaskChanged?.();
     } catch (e) {
       setSpeedErr(tsp("saveFailed", { error: e instanceof Error ? e.message : "" }));
     }
@@ -260,9 +270,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     setGoalErr("");
     try {
       await api.addGoal(taskId, text, goalVuln.trim() || undefined);
+      setEditingGoalId(null);
       setGoalText("");
       setGoalVuln("");
       await loadGoals();
+      onTaskChanged?.();
     } catch (e) {
       setGoalErr(e instanceof Error ? e.message : t("addFailed"));
     } finally {
@@ -291,6 +303,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       await api.updateGoal(taskId, g.id, text, editVuln.trim() || undefined);
       cancelEditGoal();
       await loadGoals();
+      onTaskChanged?.();
     } catch (e) {
       setGoalErr(e instanceof Error ? e.message : t("saveFailed"));
     } finally {
@@ -408,6 +421,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.rerunIntent(taskId, id);
       setIntents((prev) => prev.map((i) => (i.id === id ? { ...i, state: "open" } : i)));
+      onTaskChanged?.();
     } catch {
       // Ignore failure: it will still show as blocked on the next poll, so the user can press the button again.
     } finally {
@@ -421,6 +435,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     try {
       await api.rerunBlocked(taskId);
       setIntents((prev) => prev.map((i) => (i.state === "blocked" ? { ...i, state: "open" } : i)));
+      onTaskChanged?.();
     } catch {
       // ignore
     } finally {
@@ -428,77 +443,87 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
-  React.useEffect(() => {
-    let cancelled = false;
-    let loading = false;
-    let first = true;
+  const hasParentTask = parentTask !== undefined;
+  const parentTaskRef = React.useRef(parentTask);
+  parentTaskRef.current = parentTask;
+  const loadedTaskIdRef = React.useRef<string | null>(null);
+  const mountedRef = React.useRef(true);
 
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [taskResp, statsResp, intentsResp] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-        ]);
-        if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
+  React.useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadSnapshot = React.useCallback(async () => {
+    const first = loadedTaskIdRef.current !== taskId;
+    try {
+      const [taskResp, statsResp, intentsResp] = await Promise.all([
+        hasParentTask ? Promise.resolve(parentTaskRef.current) : api.task(taskId),
+        hasParentTask ? Promise.resolve(null) : api.stats(taskId),
+        api.intents(taskId),
+      ]);
+      if (!mountedRef.current) return;
+      if (!hasParentTask && taskResp) {
+        const activeTask = statsResp?.active_task;
+        setLocalTask(
           activeTask
             ? {
                 ...taskResp,
                 in_flight: activeTask.in_flight,
                 goals_total: activeTask.goals_total,
                 goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
+                engine_mode: statsResp?.engine_mode ?? activeTask.engine_mode,
                 paused: activeTask.paused,
               }
             : taskResp,
         );
-        setStats(statsResp);
-        setIntents(intentsResp);
-        // The findings list carries every evidence body, so it is refetched only
-        // while the task can still produce one, plus once when the tab opens.
-        if (first || taskResp.status === "running") {
-          const findingsResp = await api.findings(taskId);
-          if (cancelled) return;
-          setFindings(findingsResp);
-        }
-        first = false;
+        if (statsResp) setLocalStats(statsResp);
+      }
+      setIntents(intentsResp);
+      const isRunning = (taskResp?.status ?? parentTaskRef.current?.status) === "running";
+      // The findings list carries every evidence body, so it is refetched only
+      // while the task can still produce one, plus once when the tab opens.
+      if (first || isRunning) {
+        const findingsResp = await api.findings(taskId);
+        if (!mountedRef.current) return;
+        setFindings(findingsResp);
+      }
+      if (first || isRunning) {
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
           .taskCoverage(taskId)
           .then((c) => {
-            if (!cancelled) setCoverage(c);
+            if (mountedRef.current) setCoverage(c);
           })
           .catch(() => {
             // A transient coverage failure is retried by the next poll.
           });
-      } catch {
-        // transient errors are ignored; the next poll will retry
-      } finally {
-        loading = false;
       }
-    };
+      loadedTaskIdRef.current = taskId;
+    } catch {
+      // transient errors are ignored; the next poll will retry
+    }
+  }, [taskId, hasParentTask]);
 
-    void load();
+  React.useEffect(() => {
+    void loadSnapshot();
     void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [loadSnapshot, loadScope, loadTokens, loadGoals, loadConstraints]);
+
+  const pollAll = React.useCallback(async () => {
+    await Promise.all([loadSnapshot(), loadTokens(), loadGoals(), loadConstraints()]);
+  }, [loadSnapshot, loadTokens, loadGoals, loadConstraints]);
+
+  usePoll(pollAll, 3000, {
+    enabled: !isTerminalTaskStatus(task?.status),
+    immediate: false,
+  });
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");

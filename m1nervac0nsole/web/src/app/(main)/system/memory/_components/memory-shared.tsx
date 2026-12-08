@@ -5,7 +5,7 @@ import { useTranslations } from "next-intl";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import type { BulkKnowledgeResult, KnowledgeUsage, KnowledgeUsageSurface } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -78,15 +78,7 @@ export function UsageCell({
   );
 }
 
-function fmtTime(ts: string, fallback: string): string {
-  if (!ts) return fallback;
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtTime = (ts: string, fallback: string) => formatDateTime(ts, "short", fallback);
 
 const SURFACE_KEYS: Record<KnowledgeUsageSurface, string> = {
   task_start: "usage.surface.task_start",

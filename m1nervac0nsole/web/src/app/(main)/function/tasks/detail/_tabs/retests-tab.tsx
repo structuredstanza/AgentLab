@@ -14,8 +14,10 @@ import { Button } from "@/components/ui/button";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { usePoll } from "@/hooks/use-poll";
 import { api } from "@/lib/api";
-import type { Finding, FindingsPage } from "@/lib/types";
+import { isTerminalTaskStatus } from "@/lib/status";
+import type { Finding, FindingsPage, TaskStatus } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
@@ -23,7 +25,7 @@ function findingLabel(finding: Finding, unclassified: string) {
   return finding.name?.trim() || finding.vulnclass.trim() || unclassified;
 }
 
-export function RetestsTab({ taskId }: { taskId: string }) {
+export function RetestsTab({ taskId, taskStatus }: { taskId: string; taskStatus?: TaskStatus }) {
   const t = useTranslations("taskDetail");
   const [page, setPage] = React.useState(1);
   const [data, setData] = React.useState<FindingsPage | null>(null);
@@ -31,39 +33,39 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const [error, setError] = React.useState("");
   const [refreshVersion, setRefreshVersion] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
+  const reqSeq = React.useRef(0);
+
+  const load = React.useCallback(async () => {
+    const seq = ++reqSeq.current;
+    try {
+      const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
+      if (seq !== reqSeq.current) return;
+      const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+      if (page > lastPage) {
+        setPage(lastPage);
+        return;
+      }
+      setData(result);
+      setSelectedId((current) =>
+        result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
+      );
+      setError("");
+    } catch (e) {
+      if (seq === reqSeq.current) setError((e as Error).message);
+    }
+  }, [taskId, page]);
 
   // Only this task's own findings, including those without graph nodes.
   // Fetch history only for the selection, and wait for each poll to finish.
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function load() {
-      try {
-        const result = await api.findingsPage({ task: taskId, page, pageSize: PAGE_SIZE, sort: "time" });
-        if (disposed) return;
-        const lastPage = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
-        if (page > lastPage) {
-          setPage(lastPage);
-          return;
-        }
-        setData(result);
-        setSelectedId((current) =>
-          result.items.some((finding) => finding.id === current) ? current : (result.items[0]?.id ?? ""),
-        );
-        setError("");
-      } catch (e) {
-        if (!disposed) setError((e as Error).message);
-      } finally {
-        if (!disposed) timer = setTimeout(() => void load(), 3000);
-      }
-    }
     void refreshVersion; // Refresh triage immediately after a retest completes.
     void load();
     return () => {
-      disposed = true;
-      clearTimeout(timer);
+      reqSeq.current++;
     };
-  }, [taskId, page, refreshVersion]);
+  }, [load, refreshVersion]);
+
+  usePoll(load, 3000, { enabled: !isTerminalTaskStatus(taskStatus), immediate: false });
 
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];

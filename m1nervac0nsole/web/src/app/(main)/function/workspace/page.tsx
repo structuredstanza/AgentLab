@@ -22,21 +22,13 @@ import { Input } from "@/components/ui/input";
 import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format-bytes";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function fmtTime(ms: number): string {
-  return new Date(ms).toLocaleString(getDateLocale(), {
-    year: "2-digit",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtTime = (ms: number) => formatDateTime(ms, "compact");
 
 type EditState = {
   file: WorkspaceFile;

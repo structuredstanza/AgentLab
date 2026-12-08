@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../../../helpers/intl";
+
 // Copy under test is the page's own strings, so the translator here substitutes
 // the {name} placeholders instead of returning the key.
 const messages: Record<string, string> = {
@@ -23,10 +25,7 @@ const messages: Record<string, string> = {
   close: "Close",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));

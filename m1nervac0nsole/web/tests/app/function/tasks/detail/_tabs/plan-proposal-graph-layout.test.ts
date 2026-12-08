@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { proposalGraph } from "@/app/(main)/function/tasks/detail/_tabs/plan-proposal-graph";

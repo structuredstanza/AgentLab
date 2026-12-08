@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../helpers/intl";
+
 const messages: Record<string, string> = {
   "interceptPage.packs.title": "Rule packs",
   "interceptPage.packs.hint": "Curated allow rules",
@@ -10,10 +12,7 @@ const messages: Record<string, string> = {
   "interceptPage.packs.loadFailed": "Failed to load rule packs",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 const translators = new Map<string, (key: string, values?: Record<string, unknown>) => string>();
 function useTranslations(ns: string) {

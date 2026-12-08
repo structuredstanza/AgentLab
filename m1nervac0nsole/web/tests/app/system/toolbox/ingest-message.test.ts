@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from "vitest";
 
 import { composeIngestMessage } from "@/app/(main)/system/toolbox/_components/ingest-tool-dialog";

@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
@@ -28,23 +29,28 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { ApiError, api } from "@/lib/api";
-import type { InterceptApprovalRow, LLMProfile, Task } from "@/lib/types";
+import { isTerminalTaskStatus } from "@/lib/status";
+import type { InterceptApprovalRow, LLMProfile, Stats, Task } from "@/lib/types";
 
-import { AssetsTab } from "./_tabs/assets-tab";
-import { BroadcastTab } from "./_tabs/broadcast-tab";
-import { BrowserTab } from "./_tabs/browser-tab";
-import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
-import { CredentialsTab } from "./_tabs/credentials-tab";
-import { FindingsTab } from "./_tabs/findings-tab";
-import { GraphTab } from "./_tabs/graph-tab";
-import { InterceptTab } from "./_tabs/intercept-tab";
-import { OverviewTab } from "./_tabs/overview-tab";
-import { PlanTab } from "./_tabs/plan-tab";
-import { ReportTab } from "./_tabs/report-tab";
-import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 import { TaskBlockedNotice } from "./task-blocked-notice";
+
+const AssetsTab = dynamic(() => import("./_tabs/assets-tab").then((m) => m.AssetsTab), { ssr: false });
+const BroadcastTab = dynamic(() => import("./_tabs/broadcast-tab").then((m) => m.BroadcastTab), { ssr: false });
+const BrowserTab = dynamic(() => import("./_tabs/browser-tab").then((m) => m.BrowserTab), { ssr: false });
+const CoverageGraphTab = dynamic(() => import("./_tabs/coverage-graph-tab").then((m) => m.CoverageGraphTab), {
+  ssr: false,
+});
+const CredentialsTab = dynamic(() => import("./_tabs/credentials-tab").then((m) => m.CredentialsTab), { ssr: false });
+const FindingsTab = dynamic(() => import("./_tabs/findings-tab").then((m) => m.FindingsTab), { ssr: false });
+const GraphTab = dynamic(() => import("./_tabs/graph-tab").then((m) => m.GraphTab), { ssr: false });
+const InterceptTab = dynamic(() => import("./_tabs/intercept-tab").then((m) => m.InterceptTab), { ssr: false });
+const OverviewTab = dynamic(() => import("./_tabs/overview-tab").then((m) => m.OverviewTab), { ssr: false });
+const PlanTab = dynamic(() => import("./_tabs/plan-tab").then((m) => m.PlanTab), { ssr: false });
+const ReportTab = dynamic(() => import("./_tabs/report-tab").then((m) => m.ReportTab), { ssr: false });
+const RetestsTab = dynamic(() => import("./_tabs/retests-tab").then((m) => m.RetestsTab), { ssr: false });
 
 const TAB_VALUES = [
   "sessions",
@@ -208,6 +214,7 @@ function TaskDetailInner() {
   const searchParams = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const [task, setTask] = React.useState<Task | null>(null);
+  const [taskStats, setTaskStats] = React.useState<Stats | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("sessions");
@@ -225,35 +232,39 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    setPendingIntercepts([]);
-    const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const taskStatus = task?.status;
+  const terminalTask = isTerminalTaskStatus(taskStatus);
+
+  const interceptSeqRef = React.useRef(0);
+  const loadPendingIntercepts = React.useCallback(() => {
+    const seq = ++interceptSeqRef.current;
+    return api
+      .interceptTask(id)
+      .then((rows) => {
+        if (seq === interceptSeqRef.current) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+      })
+      .catch(() => {
+        // Polling is best-effort; the next interval retries automatically.
+      });
   }, [id]);
+  React.useEffect(() => {
+    setPendingIntercepts([]);
+    void loadPendingIntercepts();
+    return () => {
+      interceptSeqRef.current++;
+    };
+  }, [loadPendingIntercepts]);
+  usePoll(loadPendingIntercepts, 5000, { enabled: !terminalTask, immediate: false });
   const interceptPendingCount = pendingIntercepts.length;
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
+    if (taskLoadInFlight.current === id) return Promise.resolve();
     taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
+    return Promise.all([api.task(id), api.stats(id).catch(() => null)])
+      .then(([nextTask, s]) => {
         if (taskLoadInFlight.current !== id) return;
-        const base = { ...task };
+        const base = { ...nextTask };
         const at = s?.active_task;
         if (at) {
           base.in_flight = at.in_flight;
@@ -263,6 +274,7 @@ function TaskDetailInner() {
           base.paused = at.paused;
         }
         setTask(base);
+        setTaskStats(s);
         setPaused(at?.paused ?? base.paused ?? false);
       })
       .catch(() => {
@@ -276,18 +288,13 @@ function TaskDetailInner() {
       });
   }, [id]);
   React.useEffect(() => {
-    load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
+    void load();
   }, [load]);
+  usePoll(load, 5000, { enabled: !terminalTask, immediate: false });
 
   // Only a finished task's candidate count is final, so the counts call runs
   // when the task becomes terminal instead of on every poll.
-  const taskStatus = task?.status;
-  const reviewCount = useTaskReviewCounts(
-    id,
-    taskStatus === "done" || taskStatus === "failed" || taskStatus === "timeout",
-  );
+  const reviewCount = useTaskReviewCounts(id, terminalTask);
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -436,6 +443,7 @@ function TaskDetailInner() {
           <SessionsTab
             taskId={id}
             taskPaused={task?.status === "paused" || Boolean(task?.paused)}
+            taskStatus={task.status}
             pendingIntercepts={pendingIntercepts}
           />
         </TabsContent>
@@ -443,7 +451,7 @@ function TaskDetailInner() {
           <BrowserTab taskId={id} />
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
-          <OverviewTab taskId={id} />
+          <OverviewTab taskId={id} parentTask={task} parentStats={taskStats} onTaskChanged={load} />
         </TabsContent>
         <TabsContent value="plan" className="mt-0">
           <PlanTab taskId={id} />
@@ -455,10 +463,10 @@ function TaskDetailInner() {
           <BroadcastTab taskId={id} />
         </TabsContent>
         <TabsContent value="findings" className="mt-0">
-          <FindingsTab taskId={id} />
+          <FindingsTab taskId={id} taskStatus={task.status} />
         </TabsContent>
         <TabsContent value="retests" className="mt-0">
-          <RetestsTab key={id} taskId={id} />
+          <RetestsTab key={id} taskId={id} taskStatus={task.status} />
         </TabsContent>
         <TabsContent value="assets" className="mt-0">
           <AssetsTab taskId={id} />

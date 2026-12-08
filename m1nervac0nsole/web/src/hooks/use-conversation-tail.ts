@@ -7,12 +7,12 @@ import { api } from "@/lib/api";
 import type { Activity } from "@/lib/types";
 
 // The incremental conversation tail: one latest page on open, then a cursor
-// poll while a turn runs. Shared so a second chat surface reuses the same
+// poll while a turn runs. Shared so every chat surface reuses the same
 // endpoints and merge instead of growing its own loop.
-const TAIL_PAGE = 200;
+export const TAIL_PAGE = 200;
 const POLL_MS = 1000;
 
-export function useConversationTail(conversationId: number | null) {
+export function useConversationTail(conversationId: number | null, options: { onSettled?: () => void } = {}) {
   const [messages, setMessages] = useState<Activity[]>([]);
   const [running, setRunning] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -21,6 +21,8 @@ export function useConversationTail(conversationId: number | null) {
   const cursor = useRef(0);
   const earliest = useRef(0);
   const loadingEarlier = useRef(false);
+  const onSettledRef = useRef(options.onSettled);
+  onSettledRef.current = options.onSettled;
 
   useEffect(() => {
     cursor.current = 0;
@@ -64,6 +66,7 @@ export function useConversationTail(conversationId: number | null) {
         cursor.current = Math.max(cursor.current, r.cursor);
         keepPolling = r.running;
         setRunning(r.running);
+        if (!r.running) onSettledRef.current?.();
       } catch {
         /* transient: the next tick retries with the same cursor */
       } finally {
@@ -96,5 +99,11 @@ export function useConversationTail(conversationId: number | null) {
     }
   }, [conversationId]);
 
-  return { messages, running, loaded, setRunning, hasMore, loadEarlier };
+  const prependPage = useCallback((items: Activity[], more: boolean) => {
+    setMessages((prev) => mergeActivities(items, prev));
+    if (items.length) earliest.current = items[0].seq;
+    setHasMore(more);
+  }, []);
+
+  return { messages, running, loaded, setRunning, hasMore, loadEarlier, prependPage };
 }

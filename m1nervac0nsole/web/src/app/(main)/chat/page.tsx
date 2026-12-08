@@ -53,39 +53,19 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { TAIL_PAGE, useConversationTail } from "@/hooks/use-conversation-tail";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { getDateLocale } from "@/i18n/datetime";
-import { mergeActivities } from "@/lib/activity-merge";
 import { useAgentLabels } from "@/lib/agent-i18n";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { formatDurationMs as fmtDuration, formatTokens as fmtTokens } from "@/lib/format";
 import { formatBytes } from "@/lib/format-bytes";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
-  return String(n);
-}
-
-// fmtDuration renders an elapsed milliseconds span compactly (90s → 1m30s).
-function fmtDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h${String(m % 60).padStart(2, "0")}m`;
-}
-
-// HISTORY_PAGE is how many steps one history page loads: the latest page on open,
-// then one more page each time the user scrolls to the top. Kept modest so a long
-// thread stays snappy (only ~a page of rows is in the DOM until you scroll up).
-const HISTORY_PAGE = 200;
 const CONVERSATION_LIST_PAGE = 100;
 
 // Which agent groups the user has collapsed in the left rail. Persisted so the
@@ -517,20 +497,21 @@ function ChatView({
   const t = useTranslations("chat");
   const convLabels = useAgentLabels();
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
-  const [messages, setMessages] = React.useState<Activity[]>([]);
-  const [running, setRunning] = React.useState(false);
+  const {
+    messages,
+    running,
+    loaded: historyLoaded,
+    setRunning,
+    hasMore,
+    loadEarlier: fetchEarlier,
+    prependPage,
+  } = useConversationTail(conv.id, { onSettled: onTitleMaybeChanged });
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
   const [stopping, setStopping] = React.useState(false);
   // Method 1 file upload: send already-uploaded attachments (stored in sessions/conv-<id>/uploads/) along with the next message.
   const [attachments, setAttachments] = React.useState<ChatAttachment[]>(initial?.attachments ?? []);
   const [uploading, setUploading] = React.useState(false);
-  const cursorRef = React.useRef(0); // newest loaded id — incremental-tail anchor
-  const earliestRef = React.useRef(0); // earliest loaded id — reverse-pagination anchor
-  const hasMoreRef = React.useRef(false); // older history remains above the loaded window
-  const loadingMoreRef = React.useRef(false); // guard: one scroll-up load at a time
-  const [historyLoaded, setHistoryLoaded] = React.useState(false);
-  const [hasMore, setHasMore] = React.useState(false); // drives the "load earlier" hint
   const agent = agents.find((a) => a.key === conv.agent_key);
   const currentProfileId = conv.llm_profile_id ?? null;
   const side = useSideQuestions(`/api/conversations/${conv.id}`);
@@ -556,89 +537,20 @@ function ChatView({
     return null;
   }, [messages]);
 
-  // reset + load whenever the selected conversation changes. Load only the LATEST
-  // page on open — a long thread's final answer sits at the very end, so the newest
-  // page shows it immediately (issue #3: opening/refresh used to load the oldest
-  // page, so the completed result was missing until another message advanced the
-  // cursor). Older history streams in on scroll-up (loadEarlier below).
-  React.useEffect(() => {
-    cursorRef.current = 0;
-    earliestRef.current = 0;
-    hasMoreRef.current = false;
-    setHasMore(false);
-    setMessages([]);
-    setHistoryLoaded(false);
-    setRunning(false);
-    let live = true;
-    api
-      .conversationHistory(conv.id, 0, HISTORY_PAGE)
-      .then((r) => {
-        if (!live) return;
-        setMessages((current) => mergeActivities(r.items, current));
-        cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        earliestRef.current = r.items.length ? r.items[0].seq : 0;
-        hasMoreRef.current = r.hasMore;
-        setHasMore(r.hasMore);
-        setRunning((current) => current || r.running);
-        setHistoryLoaded(true);
-      })
-      .catch(() => {
-        // A source link can retry history through its locator; ordinary chats
-        // retain the existing usable empty state on a transient failure.
-        if (live) setHistoryLoaded(true);
-      });
-    return () => {
-      live = false;
-    };
-  }, [conv.id]);
-
   // A trigger or another tab may start a turn while this conversation is open.
   // A false list snapshot must not stop the tail before its final messages load.
   React.useEffect(() => {
     if (conv.running) setRunning(true);
-  }, [conv.running]);
-
-  // poll while a turn is running: pull new steps after the cursor.
-  React.useEffect(() => {
-    if (!running) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      let keepPolling = true;
-      try {
-        const r = await api.conversationMessages(conv.id, cursorRef.current);
-        if (!live) return;
-        if (r.items.length) {
-          setMessages((prev) => mergeActivities(prev, r.items));
-        }
-        cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        keepPolling = r.running;
-        setRunning(r.running);
-        if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
-      } catch {
-        /* transient — keep polling */
-      } finally {
-        // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
-      }
-    };
-    void tick();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  }, [conv.running, setRunning]);
 
   const loadFocusPage = React.useCallback(
-    (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
+    (before: number) => api.conversationHistory(conv.id, before, TAIL_PAGE),
     [conv.id],
   );
-  const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
-    setMessages((prev) => mergeActivities(page.items, prev));
-    earliestRef.current = page.items[0]?.seq ?? earliestRef.current;
-    hasMoreRef.current = page.hasMore;
-    setHasMore(page.hasMore);
-  }, []);
+  const mergeFocusPage = React.useCallback(
+    (page: { items: Activity[]; hasMore: boolean }) => prependPage(page.items, page.hasMore),
+    [prependPage],
+  );
   const focusHistory = useApprovalHistory(
     approvalFocus.state?.source,
     historyLoaded,
@@ -657,30 +569,17 @@ function ChatView({
   // Scroll-up loads one older page and prepends it, preserving the visual position
   // so the view doesn't jump (record height/offset before, restore the delta after).
   const loadEarlier = React.useCallback(async () => {
-    if (loadingMoreRef.current || !hasMoreRef.current) return;
+    if (!hasMore) return;
     const vp = viewport();
     if (!vp) return;
-    loadingMoreRef.current = true;
     const prevH = vp.scrollHeight;
     const prevTop = vp.scrollTop;
-    try {
-      const r = await api.conversationHistory(conv.id, earliestRef.current, HISTORY_PAGE);
-      if (r.items.length) {
-        setMessages((prev) => mergeActivities(r.items, prev));
-        earliestRef.current = r.items[0].seq;
-      }
-      hasMoreRef.current = r.hasMore;
-      setHasMore(r.hasMore);
-      requestAnimationFrame(() => {
-        const v = viewport();
-        if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
-      });
-    } catch {
-      /* transient — a later scroll retries */
-    } finally {
-      loadingMoreRef.current = false;
-    }
-  }, [conv.id, viewport]);
+    await fetchEarlier();
+    requestAnimationFrame(() => {
+      const v = viewport();
+      if (v) v.scrollTop = prevTop + (v.scrollHeight - prevH);
+    });
+  }, [hasMore, fetchEarlier, viewport]);
   React.useEffect(() => {
     const vp = viewport();
     if (!vp) return;

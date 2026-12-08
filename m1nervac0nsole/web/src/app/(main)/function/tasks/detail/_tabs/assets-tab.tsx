@@ -3,8 +3,6 @@
 import * as React from "react";
 
 import {
-  ChevronLeftIcon,
-  ChevronRightIcon,
   GlobeIcon,
   KeyRoundIcon,
   LayoutTemplateIcon,
@@ -20,6 +18,7 @@ import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
+import { TablePagination } from "@/components/table-pagination";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -32,7 +31,6 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -41,6 +39,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { formatBytes } from "@/lib/format-bytes";
+import { httpStatusTone as statusTone } from "@/lib/status";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
 import type { Asset, NewAssetType } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -107,14 +106,6 @@ function MethodBadge({ method }: { method: string }) {
   );
 }
 
-function statusTone(code: number) {
-  if (code >= 500) return "text-destructive";
-  if (code >= 400) return "text-warning";
-  if (code >= 300) return "text-info";
-  if (code >= 200) return "text-success";
-  return "text-muted-foreground";
-}
-
 function Chips({ items, mono }: { items: string[]; mono?: boolean }) {
   const clean = items.filter(Boolean);
   if (clean.length === 0) return <span className="text-muted-foreground text-xs">—</span>;
@@ -175,11 +166,7 @@ function AssetCard({
   total: number;
 }) {
   const t = useTranslations("taskDetail.assetsTab");
-  const tp = useTranslations("pagination");
   const rows = React.Children.toArray(children);
-  const pageCount = Math.max(1, Math.ceil(total / size));
-  const start = total === 0 ? 0 : page * size + 1;
-  const end = Math.min(total, page * size + rows.length);
   let tableRows: React.ReactNode;
   if (!loaded) {
     tableRows = (
@@ -215,55 +202,17 @@ function AssetCard({
         </Table>
       </div>
       {total > 0 ? (
-        <div className="flex items-center gap-2 border-border border-t px-3 py-1.5 text-muted-foreground text-xs">
-          <Select
-            value={String(size)}
-            onValueChange={(value) => {
-              onSize(Number(value));
-              onPage(0);
-            }}
-          >
-            <SelectTrigger size="sm" className="w-24">
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              <SelectGroup>
-                {PAGE_SIZES.map((value) => (
-                  <SelectItem key={value} value={String(value)}>
-                    {value}
-                    {tp("perPage")}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-          <span className="tabular-nums">{tp("range", { from: start, to: end, total })}</span>
-          {pageCount > 1 ? (
-            <div className="ml-auto flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="icon-sm"
-                disabled={page <= 0}
-                onClick={() => onPage(Math.max(0, page - 1))}
-                aria-label={tp("prev")}
-              >
-                <ChevronLeftIcon />
-              </Button>
-              <span className="tabular-nums">
-                {page + 1} / {pageCount}
-              </span>
-              <Button
-                variant="outline"
-                size="icon-sm"
-                disabled={page + 1 >= pageCount}
-                onClick={() => onPage(Math.min(pageCount - 1, page + 1))}
-                aria-label={tp("next")}
-              >
-                <ChevronRightIcon />
-              </Button>
-            </div>
-          ) : null}
-        </div>
+        <TablePagination
+          page={page + 1}
+          pageSize={size}
+          total={total}
+          onPageChange={(nextPage) => onPage(nextPage - 1)}
+          onPageSizeChange={(nextSize) => {
+            onSize(nextSize);
+            onPage(0);
+          }}
+          pageSizeOptions={PAGE_SIZES}
+        />
       ) : null}
     </div>
   );

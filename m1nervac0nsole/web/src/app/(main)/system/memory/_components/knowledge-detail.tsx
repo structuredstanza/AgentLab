@@ -25,7 +25,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import type {
   Company,
@@ -43,16 +43,7 @@ export const KNOWLEDGE_KINDS: KnowledgeKind[] = ["technique", "tool", "opsec", "
 export const KNOWLEDGE_SCOPES: KnowledgeScope[] = ["global", "environment", "company", "task"];
 export const KNOWLEDGE_STATUSES: KnowledgeStatus[] = ["candidate", "adopted", "retired"];
 
-function fmtTime(ts: string | undefined, never: string): string {
-  if (!ts) return never;
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtTime = (ts: string | undefined, never: string) => formatDateTime(ts, "full", never);
 
 // KnowledgeDetail is the entry view: full body, metadata, tags, usage, inline
 // edit and the lifecycle actions. Edits overwrite in place - the backend keeps

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { test } from "vitest";
 
 import { activeMention, mentionSearch, mentionToken, selectedMentions } from "@/lib/chat-mentions";

@@ -50,12 +50,15 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePoll } from "@/hooks/use-poll";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { formatDurationMs as fmtDuration, formatTokens as fmtTokens } from "@/lib/format";
 import { formatBytes } from "@/lib/format-bytes";
 import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
+import { isTerminalTaskStatus } from "@/lib/status";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
 import type {
   Activity,
@@ -68,6 +71,7 @@ import type {
   TaskLLMResolution,
   TaskLLMResolutions,
   TaskNode,
+  TaskStatus,
   TokenTotal,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -181,13 +185,6 @@ function statusIcon(status: SessionStatus) {
   }
 }
 
-// fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
-function fmtTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k`;
-  return String(n);
-}
-
 const TokenMetrics = React.forwardRef<
   HTMLSpanElement,
   React.ComponentPropsWithoutRef<"span"> & {
@@ -221,16 +218,6 @@ const TokenMetrics = React.forwardRef<
   );
 });
 TokenMetrics.displayName = "TokenMetrics";
-
-// fmtDuration renders an elapsed milliseconds span compactly (90s → 1m30s).
-function fmtDuration(ms: number): string {
-  const s = Math.floor(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${String(s % 60).padStart(2, "0")}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h${String(m % 60).padStart(2, "0")}m`;
-}
 
 // Role labels moved to the `sessions.role.*` message catalog (resolved at render in
 // SessionsTab); only the icon stays here since it is not a translatable string.
@@ -485,14 +472,17 @@ function WorkerAssetBadge({ assets }: { assets: IntentAsset[] }) {
 export function SessionsTab({
   taskId,
   taskPaused = false,
+  taskStatus,
   pendingIntercepts,
 }: {
   taskId: string;
   taskPaused?: boolean;
+  taskStatus?: TaskStatus;
   // Polled once by the task page and shared: the header's badge and this tab's
   // per-session warning icons read the same pending rows.
   pendingIntercepts: InterceptApprovalRow[];
 }) {
+  const terminal = isTerminalTaskStatus(taskStatus);
   const t = useTranslations("sessions");
   const approvalFocus = useApprovalFocus({ taskId });
   const [selectedSessionId, setActiveId] = React.useState(MAIN_ID);
@@ -536,6 +526,8 @@ export function SessionsTab({
   const [listOpen, setListOpen] = React.useState(false);
   // Per-session lazily-loaded caches, keyed by session_key (main | plan | intent:<id>).
   const [store, setStore] = React.useState<SessionStore>({});
+  const storeRef = React.useRef(store);
+  storeRef.current = store;
   // Worker sessions derived from exploration intents (paged past the old 300 cap).
   const [intents, setIntents] = React.useState<TaskNode[]>([]);
   const [intentAssets, setIntentAssets] = React.useState<IntentAsset[]>([]);
@@ -766,7 +758,7 @@ export function SessionsTab({
   // Load one older page (scroll-up) for a session, preserving scroll position.
   const loadEarlier = React.useCallback(
     (key: string, viewport: () => HTMLElement | null) => {
-      const st = store[key];
+      const st = storeRef.current[key];
       if (!st || st.loadingMore || !st.hasMore || !st.earliestSeq) return;
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
@@ -794,79 +786,65 @@ export function SessionsTab({
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
         });
     },
-    [taskId, store, patchStore],
+    [taskId, patchStore],
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
+  const loadTaskTokens = React.useCallback(
+    () =>
       api
         .tokenStats(taskId)
         .then((r) => {
-          if (!alive) return;
           setTaskTokens(r.total);
           setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
-
+        }),
+    [taskId],
+  );
   React.useEffect(() => {
-    let alive = true;
+    void loadTaskTokens();
+  }, [loadTaskTokens]);
+  usePoll(loadTaskTokens, 5000, { enabled: !terminal || sending || !!mainChatRunning, immediate: false });
+
+  const loadChatStatus = React.useCallback(() => {
+    const request = ++chatStatusRequestRef.current;
+    return api
+      .chatStatus(taskId)
+      .then(({ running }) => {
+        if (chatStatusRequestRef.current === request) setMainChatRunning(running);
+      })
+      .catch(() => {
+        // Keep the last authoritative value. Before the first success, recent
+        // activity remains a conservative fallback.
+      });
+  }, [taskId]);
+  React.useEffect(() => {
     setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+    void loadChatStatus();
+  }, [loadChatStatus]);
+  usePoll(loadChatStatus, 2000, { enabled: !terminal || sending || mainChatRunning !== false, immediate: false });
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
+  const loadLLMResolution = React.useCallback(
+    () =>
       api
         .taskLLMResolution(taskId)
         .then((value) => {
-          if (alive) setLLMResolutions(value);
+          setLLMResolutions(value);
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
-
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
-  const [, setTick] = React.useState(0);
+        }),
+    [taskId],
+  );
   React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+    void loadLLMResolution();
+  }, [loadLLMResolution]);
+  usePoll(loadLLMResolution, 10_000, { enabled: !terminal || sending || !!mainChatRunning, immediate: false });
+
+  // Timestamp updated only while a session is actively streaming and visible.
+  const [now, setNow] = React.useState(() => Date.now());
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -1086,38 +1064,29 @@ export function SessionsTab({
     };
   }, [sseLive, taskId, patchStore]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
+  const loadIntentAssets = React.useCallback(
+    () =>
       api
         .taskIntentAssets(taskId)
         .then((assets) => {
-          if (active) setIntentAssets(assets);
+          setIntentAssets(assets);
         })
         .catch(() => {
           // The next poll retries; Worker controls and transcripts remain available.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+        }),
+    [taskId],
+  );
+  React.useEffect(() => {
+    void loadIntentAssets();
+  }, [loadIntentAssets]);
+  usePoll(loadIntentAssets, 5000, { enabled: !terminal, immediate: false });
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
-  React.useEffect(() => {
-    let active = true;
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    const load = () =>
+  const loadIntentsPage = React.useCallback(
+    () =>
       api
         .intentsPage(taskId, 0, 300)
         .then((r) => {
-          if (!active) return;
           const freshIds = new Set(r.items.map((item) => item.id));
           const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
           const displaced = r.hasMore
@@ -1136,14 +1105,18 @@ export function SessionsTab({
         })
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+        }),
+    [taskId],
+  );
+  React.useEffect(() => {
+    firstIntentsRef.current = [];
+    setIntents([]);
+    setOlderIntents([]);
+    setFirstIntentsHasMore(false);
+    setOlderIntentsHasMore(false);
+    void loadIntentsPage();
+  }, [loadIntentsPage]);
+  usePoll(loadIntentsPage, 5000, { enabled: !terminal, immediate: false });
 
   const loadOlderIntents = React.useCallback(() => {
     if (loadingOlderIntents) return;
@@ -1230,15 +1203,15 @@ export function SessionsTab({
     [pendingIntercepts],
   );
 
-  // Liveness from each session's last-seen activity time (kept fresh by the 1.5s tick).
+  // Liveness from each session's last-seen activity time (kept fresh while active).
   const recentLive = React.useCallback(
     (key: string) => {
       const ts = store[key]?.lastTs;
       if (!ts) return false;
       const t = Date.parse(ts);
-      return t > 0 && Date.now() - t < STREAM_WINDOW_MS;
+      return t > 0 && now - t < STREAM_WINDOW_MS;
     },
-    [store],
+    [store, now],
   );
   const currentMainKey = mainSessionKey(currentSeg);
   const plannerLive = recentLive("plan");
@@ -1303,6 +1276,11 @@ export function SessionsTab({
   };
 
   const active = sessions.find((s) => s.id === activeId) ?? { ...MAIN_SESSION, title: t("title.main", { n: 1 }) };
+  const hasRunningIntent = intents.some((i) => i.state === "running");
+  usePoll(() => setNow(Date.now()), 1500, {
+    enabled: !taskPaused && (sending || !!mainChatRunning || plannerLive || active.live || hasRunningIntent),
+    immediate: false,
+  });
   const side = useSideQuestions(
     active.role === "mainagent"
       ? `/api/tasks/${taskId}/chat`
@@ -1473,9 +1451,9 @@ export function SessionsTab({
       if (t > max) max = t;
     }
     if (!Number.isFinite(min) || max === 0) return null;
-    const end = active.live && !taskPaused ? Date.now() : max;
+    const end = active.live && !taskPaused ? now : max;
     return Math.max(0, end - min);
-  }, [activity, active.live, taskPaused]);
+  }, [activity, active.live, taskPaused, now]);
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);

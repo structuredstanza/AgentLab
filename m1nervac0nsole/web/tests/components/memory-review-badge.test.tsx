@@ -2,6 +2,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { createTranslator } from "../helpers/intl";
+
 const messages: Record<string, string> = {
   "row.memoryReview": "{count} to review",
   "row.memoryReviewHint": "Memory candidates from this task are waiting for review",
@@ -9,10 +11,7 @@ const messages: Record<string, string> = {
   "row.memoryReviewOpen": "Review them",
 };
 
-function translate(key: string, values?: Record<string, unknown>): string {
-  const template = messages[key] ?? key;
-  return template.replace(/\{(\w+)\}/g, (_, name: string) => String(values?.[name] ?? `{${name}}`));
-}
+const translate = createTranslator(messages);
 
 vi.mock("next-intl", () => ({ useTranslations: () => translate }));
 

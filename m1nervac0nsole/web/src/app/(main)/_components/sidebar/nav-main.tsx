@@ -14,6 +14,7 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
 } from "@/components/ui/sidebar";
+import { normalizePathname } from "@/lib/utils";
 import type { NavGroup, NavItem } from "@/navigation/sidebar/sidebar-items";
 
 import { useInterceptPendingCount } from "../use-intercept-pending";
@@ -25,16 +26,7 @@ const NAV_BUTTON_CLASS = "rounded-sm font-mono text-xs";
 export function NavMain({ items }: { readonly items: readonly NavGroup[] }) {
   const t = useTranslations("nav");
   const rawPath = usePathname();
-  // Decode percent-encoded route segments before comparing them with navigation URLs.
-  // Static export has trailingSlash enabled, so strip the trailing slash before
-  // matching; otherwise no item is ever active on a directly loaded route.
-  const path = (() => {
-    try {
-      return decodeURIComponent(rawPath).replace(/\/+$/, "");
-    } catch {
-      return rawPath.replace(/\/+$/, "");
-    }
-  })();
+  const path = normalizePathname(rawPath);
 
   return (
     <>

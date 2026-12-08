@@ -12,7 +12,7 @@ import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
-import { cn } from "@/lib/utils";
+import { cn, normalizePathname } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
 import { SearchDialog } from "./sidebar/search-dialog";
@@ -20,17 +20,7 @@ import { useInterceptPendingCount } from "./use-intercept-pending";
 
 // The task detail page stays as it is: it has its own header/Tabs and padding, so the global header and padding are not layered on top here.
 function isFullBleed(pathname: string) {
-  const p = (() => {
-    try {
-      return decodeURIComponent(pathname);
-    } catch {
-      return pathname;
-    }
-  })();
-  // Static export has trailingSlash enabled, so the list page's own pathname is "/function/tasks/",
-  // Strip the trailing slash before checking the prefix; otherwise the list page would be mistaken for a detail page and lose the global header.
-  const normalized = p.replace(/\/+$/, "");
-  return normalized.startsWith("/function/tasks/");
+  return normalizePathname(pathname).startsWith("/function/tasks/");
 }
 
 // Approvals stay reachable from every screen: the header shows the live pending

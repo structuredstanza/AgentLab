@@ -1,5 +1,5 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 const stableT = Object.assign((key: string) => key, { rich: (key: string) => key });
 
@@ -23,10 +23,6 @@ function tool(key: string): Tool {
 }
 
 describe("agent tool key lists", () => {
-  afterEach(() => {
-    document.body.innerHTML = "";
-  });
-
   it("labels knowledge_lookup without gating it on traffic capture", async () => {
     render(
       <AgentTools

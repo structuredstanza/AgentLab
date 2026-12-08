@@ -62,6 +62,22 @@ function restoreQueue() {
       const { pendingQueue = [], sentIds = [] } = await chrome.storage.local.get(["pendingQueue", "sentIds"]);
       session.sentIds = sentIds;
       session.queue = cap(pending(session.queue.concat(pendingQueue), sentIds), QUEUE_CAP);
+      if (typeof chrome.storage?.session?.get === "function") {
+        const st = await chrome.storage.session.get([
+          "capturing",
+          "tabId",
+          "ingested",
+          "failed",
+          "lastError",
+        ]);
+        if (st && typeof st === "object") {
+          if (typeof st.capturing === "boolean") session.capturing = st.capturing;
+          if (st.tabId != null) session.tabId = st.tabId;
+          if (typeof st.ingested === "number") session.ingested = st.ingested;
+          if (typeof st.failed === "number") session.failed = st.failed;
+          if (typeof st.lastError === "string" && !session.lastError) session.lastError = st.lastError;
+        }
+      }
     })().catch(() => {
       // no readable queue: start empty, live captures still flush
     });
@@ -106,7 +122,7 @@ async function start() {
 
 async function stop() {
   if (session.capturing && session.tabId != null) {
-    await flush();
+    await flush(true);
     try {
       await chrome.debugger.sendCommand({ tabId: session.tabId }, "Network.disable", {});
       await chrome.debugger.detach({ tabId: session.tabId });
@@ -151,7 +167,6 @@ async function queueExchange(info, response) {
         { requestId: info.requestId }
       );
       if (body && !body.base64Encoded) {
-        reqBody = truncate(reqBody);
         respBody = truncate(body.body || "");
       }
     } catch (_) {
@@ -175,44 +190,63 @@ async function queueExchange(info, response) {
   else await saveQueue();
 }
 
-async function flush() {
-  await restoreQueue();
-  // drop whatever the server already accepted before the last restart
-  session.queue = pending(session.queue, session.sentIds);
-  if (session.queue.length === 0) {
-    await saveQueue();
-    return;
+let flushing = null;
+
+async function flush(drain = false) {
+  if (flushing) {
+    await flushing;
+    if (!drain || session.queue.length === 0) return;
   }
-  const { serverUrl, token } = await getConfig();
-  if (!serverUrl || !token) {
-    session.lastError = "missing server URL or token";
-    await saveState();
-    return;
-  }
-  const { batch, rest } = takeBatch(session.queue, FLUSH_AT);
-  session.queue = rest;
+  const run = (async () => {
+    await restoreQueue();
+    do {
+      // drop whatever the server already accepted before the last restart
+      session.queue = pending(session.queue, session.sentIds);
+      if (session.queue.length === 0) {
+        await saveQueue();
+        return;
+      }
+      const { serverUrl, token } = await getConfig();
+      if (!serverUrl || !token) {
+        session.lastError = "missing server URL or token";
+        await saveState();
+        return;
+      }
+      const { batch, rest } = takeBatch(session.queue, FLUSH_AT);
+      session.queue = rest;
+      try {
+        const res = await fetch(`${serverUrl}/api/traffic/ingest`, {
+          method: "POST",
+          headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
+          // the id is local bookkeeping; the ingest payload stays as it was
+          body: JSON.stringify({ exchanges: batch.map(({ id, ...exchange }) => exchange) }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        const out = await res.json();
+        session.ingested += out.ingested || 0;
+        session.failed += out.failed || 0;
+        // recorded before the queue write, so a restart cannot resend this batch
+        session.sentIds = rememberSent(session.sentIds, batch.map((e) => e.id), SENT_CAP);
+        session.lastError = out.failed ? `${out.failed} entries rejected by the server` : "";
+      } catch (e) {
+        // put the batch back (oldest first) but cap the queue so a dead server
+        // cannot grow it unbounded; the cap drops the oldest entries
+        session.queue = cap(batch.concat(session.queue), QUEUE_CAP);
+        session.lastError = e.message;
+        await saveQueue();
+        await saveState();
+        return;
+      }
+      await saveQueue();
+      await saveState();
+    } while (drain && session.queue.length > 0);
+  })();
+  flushing = run;
   try {
-    const res = await fetch(`${serverUrl}/api/traffic/ingest`, {
-      method: "POST",
-      headers: { "Authorization": `Bearer ${token}`, "Content-Type": "application/json" },
-      // the id is local bookkeeping; the ingest payload stays as it was
-      body: JSON.stringify({ exchanges: batch.map(({ id, ...exchange }) => exchange) }),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 200)}`);
-    const out = await res.json();
-    session.ingested += out.ingested || 0;
-    session.failed += out.failed || 0;
-    // recorded before the queue write, so a restart cannot resend this batch
-    session.sentIds = rememberSent(session.sentIds, batch.map((e) => e.id), SENT_CAP);
-    session.lastError = out.failed ? `${out.failed} entries rejected by the server` : "";
-  } catch (e) {
-    // put the batch back (oldest first) but cap the queue so a dead server
-    // cannot grow it unbounded; the cap drops the oldest entries
-    session.queue = cap(batch.concat(session.queue), QUEUE_CAP);
-    session.lastError = e.message;
+    await run;
+  } finally {
+    if (flushing === run) flushing = null;
   }
-  await saveQueue();
-  await saveState();
 }
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
@@ -270,12 +304,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     switch (msg?.type) {
       case "getState": {
         sendResponse({
-          capturing: session.capturing,
-          tabId: session.tabId,
-          ingested: session.ingested,
-          failed: session.failed,
-          queued: session.queue.length,
-          lastError: session.lastError,
+          ...stateSnapshot(),
           configured: !!(await getConfig()).serverUrl,
         });
         return;
@@ -287,8 +316,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         sendResponse(await stop());
         return;
       case "flushNow":
-        await flush();
-        sendResponse(await stateSnapshot());
+        await flush(true);
+        sendResponse(stateSnapshot());
         return;
       default:
         sendResponse({ ok: false, error: "unknown message" });
@@ -297,7 +326,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   return true; // async sendResponse
 });
 
-async function stateSnapshot() {
+function stateSnapshot() {
   return {
     capturing: session.capturing,
     tabId: session.tabId,

@@ -95,7 +95,7 @@ describe("GraphTab", () => {
       render(<GraphTab taskId="t1" />);
       // Flush the cursor fetch and the initial graph load without running timers.
       await act(async () => {
-        for (let i = 0; i < 5; i++) await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(0);
       });
       expect(FakeEventSource.instances).toHaveLength(1);
       act(() => FakeEventSource.instances[0].onopen?.());

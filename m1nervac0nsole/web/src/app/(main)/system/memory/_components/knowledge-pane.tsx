@@ -24,7 +24,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { getDateLocale } from "@/i18n/datetime";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import { EMPTY_KNOWLEDGE_FILTERS, type KnowledgeFilters, knowledgeQueryOf, MEMORY_PAGE_SIZE } from "@/lib/memory-query";
 import type {
@@ -48,14 +48,7 @@ import { KNOWLEDGE_KINDS, KNOWLEDGE_SCOPES, KNOWLEDGE_STATUSES, KnowledgeDetail 
 import { KnowledgeReviewList } from "./knowledge-review";
 import { BulkResults, RelaxedNotice, StatusBadge, UsageCell } from "./memory-shared";
 
-function fmtDate(ts: string): string {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const fmtDate = (ts: string) => formatDateTime(ts, "short");
 
 function StatRow({ stats }: { stats: KnowledgeStats | null }) {
   const t = useTranslations("memoryPage");

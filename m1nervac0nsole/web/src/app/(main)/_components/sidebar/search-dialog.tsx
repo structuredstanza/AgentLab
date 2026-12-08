@@ -58,7 +58,6 @@ function groupBy(items: SearchItem[]) {
 
 export function SearchDialog() {
   const [open, setOpen] = React.useState(false);
-  const [query, setQuery] = React.useState("");
   const router = useRouter();
   const t = useTranslations("search");
   const tNav = useTranslations("nav");
@@ -76,7 +75,6 @@ export function SearchDialog() {
 
   const handleOpenChange = (value: boolean) => {
     setOpen(value);
-    if (!value) setQuery("");
   };
 
   const handleSelect = (item: SearchItem) => {
@@ -129,10 +127,10 @@ export function SearchDialog() {
       </Button>
       <CommandDialog open={open} onOpenChange={handleOpenChange}>
         <Command>
-          <CommandInput placeholder={t("placeholder")} value={query} onValueChange={setQuery} />
+          <CommandInput placeholder={t("placeholder")} />
           <CommandList>
             <CommandEmpty>{t("empty")}</CommandEmpty>
-            {query ? renderGroups(searchItems) : renderGroups(searchItems)}
+            {renderGroups(searchItems)}
           </CommandList>
         </Command>
       </CommandDialog>

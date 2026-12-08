@@ -119,6 +119,7 @@ describe("skill editor", () => {
     render(<SkillsPage />);
     await waitFor(() => expect(screen.getAllByText("probe-skill").length).toBeGreaterThan(0));
 
+    fireEvent.click(treeItem("probe-skill"));
     fireEvent.click(treeItem("heavy.py"));
     await waitFor(() => expect(h.pending["heavy.py"]).toBeTruthy());
     h.pending["heavy.py"]("print('heavy.py contents')\n");

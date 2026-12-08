@@ -5,7 +5,6 @@ import * as React from "react";
 import {
   ArrowDownWideNarrowIcon,
   ArrowUpNarrowWideIcon,
-  ChevronLeftIcon,
   ChevronRightIcon,
   DownloadIcon,
   EraserIcon,
@@ -23,6 +22,7 @@ import { toast } from "sonner";
 
 import { HttpCodeBlock } from "@/components/http-code-block";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
+import { TablePagination } from "@/components/table-pagination";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -45,10 +45,12 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { getDateLocale } from "@/i18n/datetime";
+import { usePoll } from "@/hooks/use-poll";
+import { formatDateTime } from "@/i18n/datetime";
 import { api } from "@/lib/api";
 import { formatBytes } from "@/lib/format-bytes";
 import { useStoredSortPreference } from "@/lib/sort-preference";
+import { httpStatusTone as statusTone } from "@/lib/status";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -57,23 +59,7 @@ import { RewriteRulesSheet } from "./_components/rewrite-rules-sheet";
 import { StreamMessages } from "./_components/stream-messages";
 import { TrafficReplayPanel } from "./_components/traffic-replay-panel";
 
-function fmtTime(ts: string) {
-  return new Date(ts).toLocaleString(getDateLocale(), {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
-}
-
-function statusTone(status: number) {
-  if (status >= 500) return "text-destructive";
-  if (status >= 400) return "text-warning";
-  if (status >= 300) return "text-info";
-  if (status >= 200) return "text-success";
-  return "text-muted-foreground";
-}
+const fmtTime = (ts: string) => formatDateTime(ts, "seconds");
 
 function MethodBadge({ method }: { method: string }) {
   return <Badge className="shrink-0 font-mono">{method}</Badge>;
@@ -114,7 +100,6 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const t = useTranslations("traffic");
-  const tp = useTranslations("pagination");
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
   const [linking, setLinking] = React.useState(false);
   const [page, setPage] = React.useState(0);
@@ -201,47 +186,62 @@ export default function TrafficPage() {
     setPage(0);
   }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
 
-  // Load the current page. Auto-refresh only on page 0 (newest) so paging back
-  // through history isn't yanked out from under the user.
+  const trafficSeqRef = React.useRef(0);
+  const loadTraffic = React.useCallback(() => {
+    const seq = ++trafficSeqRef.current;
+    return api
+      .traffic(page, size, hostQ, method, queryQ, {
+        body: bodyQ,
+        path: pathQ,
+        status: statusFilter,
+        respMin: respMinQ,
+        respMax: respMaxQ,
+        sort: sort.field,
+        order: sort.direction,
+      })
+      .then((r) => {
+        if (seq === trafficSeqRef.current) setTraffic(r);
+      })
+      .catch(() => {
+        // Keep the last successful snapshot during transient refresh failures.
+      });
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+
+  const hostsSeqRef = React.useRef(0);
+  const loadHosts = React.useCallback(() => {
+    const seq = ++hostsSeqRef.current;
+    return api
+      .trafficHosts()
+      .then((r) => {
+        if (seq === hostsSeqRef.current) setHosts(r.hosts ?? []);
+      })
+      .catch(() => {
+        // Keep the last successful host list during transient refresh failures.
+      });
+  }, []);
+
+  // Load the current page on filter/page/reload changes.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
+    void loadTraffic();
     return () => {
-      alive = false;
-      clearInterval(t);
+      trafficSeqRef.current++;
     };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+  }, [loadTraffic, reloadTick]);
+
+  // Hosts depend only on capture/mutations, not pagination or search filters.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
+  React.useEffect(() => {
+    void loadHosts();
+    return () => {
+      hostsSeqRef.current++;
+    };
+  }, [loadHosts, reloadTick]);
+
+  // Auto-refresh only on page 0 (newest) while visible so paging through history
+  // isn't yanked out from under the user.
+  const pollNewest = React.useCallback(() => Promise.all([loadTraffic(), loadHosts()]), [loadTraffic, loadHosts]);
+  usePoll(pollNewest, 5000, { enabled: page === 0, immediate: false });
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -341,9 +341,6 @@ export default function TrafficPage() {
 
   const exchanges = React.useMemo(() => traffic?.exchanges ?? [], [traffic]);
   const total = traffic?.total ?? exchanges.length;
-  const pageCount = Math.max(1, Math.ceil(total / size));
-  const rangeStart = total === 0 ? 0 : page * size + 1;
-  const rangeEnd = page * size + exchanges.length;
 
   // Export what is selected, or the whole current filter when nothing is
   // selected. The filename comes from the server's attachment header.
@@ -582,46 +579,6 @@ export default function TrafficPage() {
             ))}
           </SelectContent>
         </Select>
-        <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
-          <SelectTrigger size="sm" className="w-28">
-            <SelectValue />
-          </SelectTrigger>
-          <SelectContent>
-            {PAGE_SIZES.map((n) => (
-              <SelectItem key={n} value={String(n)}>
-                {n}
-                {tp("perPage")}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-
-        <div className="ml-auto flex items-center gap-2 text-muted-foreground text-xs">
-          <span className="tabular-nums">
-            {rangeStart}–{rangeEnd} / {total}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page <= 0}
-            onClick={() => setPage((p) => Math.max(0, p - 1))}
-          >
-            <ChevronLeftIcon />
-          </Button>
-          <span className="tabular-nums">
-            {page + 1} / {pageCount}
-          </span>
-          <Button
-            variant="outline"
-            size="icon"
-            className="size-8"
-            disabled={page + 1 >= pageCount}
-            onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-          >
-            <ChevronRightIcon />
-          </Button>
-        </div>
       </div>
 
       {/* Advanced filters (issue #177): narrow 660k+ exchanges down to the one packet.
@@ -814,6 +771,14 @@ export default function TrafficPage() {
               </TableBody>
             </Table>
           </div>
+          <TablePagination
+            page={page + 1}
+            pageSize={size}
+            total={total}
+            onPageChange={(nextPage) => setPage(nextPage - 1)}
+            onPageSizeChange={setSize}
+            pageSizeOptions={PAGE_SIZES}
+          />
         </Card>
       </div>
 
