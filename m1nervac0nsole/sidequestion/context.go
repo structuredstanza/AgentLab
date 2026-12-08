@@ -294,10 +294,11 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	}
 	for {
 		candidate := assemble(req, base, b.memory.History, b.recent, question)
-		if EstimateInputTokens(candidate) <= limit && !force {
+		est := EstimateInputTokens(candidate)
+		if est <= limit && !force {
 			b.info.RecentExchanges = len(b.recent)
 			b.info.HistorySummarized = b.memory.History != ""
-			b.info.EstimatedInputTokens = EstimateInputTokens(candidate)
+			b.info.EstimatedInputTokens = est
 			return candidate, nil
 		}
 		if force || len(b.recent) <= 2 {
@@ -323,12 +324,13 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		return req, err
 	}
 	req = assemble(req, base, b.memory.History, b.recent, question)
-	if EstimateInputTokens(req) > limit {
+	est := EstimateInputTokens(req)
+	if est > limit {
 		return req, ErrContextBudget
 	}
 	b.info.RecentExchanges, b.info.HistorySummarized = len(b.recent), b.memory.History != ""
 	b.info.SnapshotSummarized = true
-	b.info.EstimatedInputTokens = EstimateInputTokens(req)
+	b.info.EstimatedInputTokens = est
 	return req, nil
 }
 
@@ -365,11 +367,11 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 		if err != nil {
 			return
 		}
-		if attempt > 0 && EstimateInputTokens(req) >= previousSize {
+		if attempt > 0 && b.info.EstimatedInputTokens >= previousSize {
 			err = errSideCompactionStalled
 			return
 		}
-		previousSize = EstimateInputTokens(req)
+		previousSize = b.info.EstimatedInputTokens
 		b.progress("answering")
 		out, err = s.Answer(ctx, req, snapshot.Model.Streaming, func(a Answer) {
 			a.Usage.Add(b.usage)

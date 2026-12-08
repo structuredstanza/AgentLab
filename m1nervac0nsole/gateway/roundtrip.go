@@ -22,13 +22,21 @@ import (
 // refusal or a failure becomes a synthetic response carrying HeaderStage, so
 // the recorder stores a classified attempt instead of a bare 502.
 func (t *Transport) RoundTrip(ctx context.Context, connCtx *mproxy.ConnContext, req *http.Request) (*http.Response, error) {
-	s, ok := t.session(req, connCtx)
+	st := t.state(connCtx)
+	var (
+		s  netpolicy.Session
+		ok bool
+	)
+	if st != nil {
+		s, ok = st.session, true
+	} else if t.cfg.SessionFor != nil {
+		s, ok = t.cfg.SessionFor(req)
+	}
 	if !ok {
 		return failErr(req, noSession(req, "no backend-issued session for this request")), nil
 	}
 	d := requestDestination(req.URL)
 	recorded := t.mapped(s, d.Host)
-	st := t.state(connCtx)
 	if st != nil && (!strings.EqualFold(st.authority, d.Host) || st.port != d.Port ||
 		st.recorded != (recorded != nil) || st.recorded && !slices.EqualFunc(st.addrs, recorded, net.IP.Equal)) {
 		st = nil // The pinned connection belongs to a different authority or mapping.
@@ -318,12 +326,11 @@ func prepare(req *http.Request, level MaskLevel) *http.Request {
 	out := req.Clone(req.Context())
 	out.RequestURI = ""
 	applyMask(level, out)
-	out.Header = cleanHeader(out.Header)
+	cleanHeaderInPlace(out.Header)
 	return out
 }
 
-func cleanHeader(h http.Header) http.Header {
-	out := h.Clone()
+func cleanHeaderInPlace(out http.Header) {
 	// Connection names further headers that apply to this hop only.
 	for _, v := range out.Values("Connection") {
 		for _, name := range strings.Split(v, ",") {
@@ -335,5 +342,4 @@ func cleanHeader(h http.Header) http.Header {
 	for _, name := range hopByHop {
 		out.Del(name)
 	}
-	return out
 }

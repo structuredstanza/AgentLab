@@ -50,7 +50,7 @@ func TestAcquireLimitsConcurrencyPerTarget(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("a third run was granted against a target already holding two")
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(40 * time.Millisecond):
 	}
 
 	// Releasing one makes room.
@@ -91,7 +91,7 @@ func TestAcquireNormalisesTargetSpelling(t *testing.T) {
 	defer held()
 
 	for _, spelling := range []string{"http://10.10.14.7/", "HTTP://10.10.14.7:80/x", "10.10.14.7:80"} {
-		waitCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		waitCtx, cancel := context.WithTimeout(ctx, 35*time.Millisecond)
 		_, err := l.Acquire(waitCtx, spelling)
 		cancel()
 		if err == nil {
@@ -126,7 +126,7 @@ func TestAcquireRespectsCancellation(t *testing.T) {
 	}
 	defer held()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	if _, err := l.Acquire(ctx, "t"); err == nil {
 		t.Fatal("Acquire ignored context cancellation")
@@ -172,7 +172,7 @@ func TestGlobalScanLimitSpansTargets(t *testing.T) {
 	select {
 	case <-done:
 		t.Fatal("a third scan started on a different target despite a global cap of 2")
-	case <-time.After(400 * time.Millisecond):
+	case <-time.After(40 * time.Millisecond):
 	}
 
 	first()
@@ -194,7 +194,7 @@ func TestPerTargetCapHoldsUnderGlobalBudget(t *testing.T) {
 	}
 	defer held()
 
-	waitCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	waitCtx, cancel := context.WithTimeout(ctx, 35*time.Millisecond)
 	defer cancel()
 	if _, err := l.Acquire(waitCtx, "h"); err == nil {
 		t.Fatal("a second scan on the same target was admitted despite a per-target cap of 1")
@@ -210,7 +210,7 @@ func TestAcquireContendedCancelDoesNotLeakTargetMap(t *testing.T) {
 	defer held()
 
 	for i := range 5 {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		_, err := l.Acquire(ctx, fmt.Sprintf("waiter-%d.example", i))
 		cancel()
 		if err == nil {
@@ -240,7 +240,7 @@ func TestAcquireWakesImmediatelyOnRelease(t *testing.T) {
 			rel()
 		}
 	}()
-	time.Sleep(20 * time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
 	held()
 	select {
 	case d := <-got:

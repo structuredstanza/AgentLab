@@ -117,17 +117,20 @@ func (t *Traffic) StreamMessages(exchangeID, direction string, offset, limit int
 // memory.
 func (t *Traffic) streamTranscript(exchangeID string) ([]byte, error) {
 	var contentType string
-	if err := t.db.QueryRow(`SELECT content_type FROM exchanges WHERE id=?`, exchangeID).Scan(&contentType); err != nil {
+	var body []byte
+	var blob sql.NullString
+	var hasBody bool
+	err := t.db.QueryRow(`SELECT e.content_type,b.resp_body,b.resp_blob,b.id IS NOT NULL
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?`, exchangeID).
+		Scan(&contentType, &body, &blob, &hasBody)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, fmt.Errorf("exchange %s not found", exchangeID)
 		}
 		return nil, err
 	}
-	var body []byte
-	var blob sql.NullString
-	err := t.db.QueryRow(`SELECT resp_body,resp_blob FROM exchange_bodies WHERE id=?`, exchangeID).Scan(&body, &blob)
-	if err != nil {
-		return nil, err
+	if !hasBody {
+		return nil, sql.ErrNoRows
 	}
 	if blob.Valid && blob.String != "" {
 		body, err = t.readBlob(blob.String)

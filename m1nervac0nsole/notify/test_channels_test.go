@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -35,7 +36,7 @@ func batchMsg(n int) Message {
 	for i := 0; i < n; i++ {
 		m.Items = append(m.Items, Item{
 			FindingID: int64(i + 1),
-			Name:      "finding" + itoa(i+1),
+			Name:      "finding" + strconv.Itoa(i+1),
 			VulnClass: "XSS",
 			Severity:  "medium",
 			Summary:   "reflected cross-site scripting",

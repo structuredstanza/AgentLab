@@ -17,9 +17,10 @@ package scope
 
 import (
 	"fmt"
-	"net"
+	"net/netip"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Effect is what a rule does to the assets it matches.
@@ -100,7 +101,7 @@ func ParseAsset(value string) Asset {
 	if cidrPattern.MatchString(lower) {
 		return Asset{Value: lower}
 	}
-	if net.ParseIP(lower) != nil {
+	if _, err := netip.ParseAddr(lower); err == nil {
 		return Asset{Value: lower}
 	}
 	host := strings.TrimSuffix(lower, ".")
@@ -113,39 +114,43 @@ func Evaluate(asset Asset, rules []Rule) Verdict {
 		return Verdict{Status: Unknown, Reason: "no scope rules defined yet"}
 	}
 
-	var included, excluded []Rule
+	pa := parseAssetNet(asset)
+	var (
+		bestOut, bestIn Rule
+		hasOut, hasIn   bool
+	)
 	for _, r := range rules {
-		if !matches(r, asset) {
+		if !matchesParsed(r.Pattern, pa) {
 			continue
 		}
 		if r.Effect == Exclude {
-			excluded = append(excluded, r)
+			if !hasOut || len(r.Pattern) > len(bestOut.Pattern) {
+				bestOut = r
+				hasOut = true
+			}
 		} else {
-			included = append(included, r)
+			if !hasIn || len(r.Pattern) > len(bestIn.Pattern) {
+				bestIn = r
+				hasIn = true
+			}
 		}
 	}
 
 	// An exclusion wins however narrow the include beside it: a host someone
 	// deliberately ruled out must not be rescued by a more specific rule.
-	if len(excluded) > 0 {
-		r := longest(excluded)
-		return Verdict{Status: Out, RuleID: r.ID, Reason: "excluded by " + describe(r)}
+	if hasOut {
+		return Verdict{Status: Out, RuleID: bestOut.ID, Reason: "excluded by " + describe(bestOut)}
 	}
-	if len(included) > 0 {
-		r := longest(included)
-		return Verdict{Status: In, RuleID: r.ID, Reason: "in scope by " + describe(r)}
+	if hasIn {
+		return Verdict{Status: In, RuleID: bestIn.ID, Reason: "in scope by " + describe(bestIn)}
 	}
 	return Verdict{Status: Unknown, Reason: "no scope rule matches " + asset.Value}
 }
 
-func longest(rules []Rule) Rule {
-	best := rules[0]
-	for _, r := range rules[1:] {
-		if len(r.Pattern) > len(best.Pattern) {
-			best = r
-		}
-	}
-	return best
+// Matches reports whether a single pattern covers asset without allocating a
+// rule slice or verdict string.
+func Matches(asset Asset, pattern string) bool {
+	return matchesParsed(pattern, parseAssetNet(asset))
 }
 
 func describe(r Rule) string {
@@ -155,46 +160,75 @@ func describe(r Rule) string {
 	return r.Pattern
 }
 
-func matches(rule Rule, asset Asset) bool {
-	pattern := strings.ToLower(strings.TrimSpace(rule.Pattern))
+type parsedAsset struct {
+	asset  Asset
+	ip     netip.Addr
+	hasIP  bool
+	prefix netip.Prefix
+	hasNet bool
+}
+
+func parseAssetNet(asset Asset) parsedAsset {
+	pa := parsedAsset{asset: asset}
+	if asset.IsURL || asset.Host != "" {
+		return pa
+	}
+	if addr, err := netip.ParseAddr(asset.Value); err == nil {
+		pa.ip = addr.Unmap()
+		pa.hasIP = true
+		return pa
+	}
+	if cidrPattern.MatchString(asset.Value) {
+		if pf, err := netip.ParsePrefix(asset.Value); err == nil {
+			pa.prefix = unmapPrefix(pf).Masked()
+			pa.hasNet = true
+		}
+	}
+	return pa
+}
+
+func unmapPrefix(pf netip.Prefix) netip.Prefix {
+	if pf.Addr().Is4In6() && pf.Bits() >= 96 {
+		return netip.PrefixFrom(pf.Addr().Unmap(), pf.Bits()-96)
+	}
+	return pf
+}
+
+func matchesParsed(rawPattern string, pa parsedAsset) bool {
+	pattern := strings.ToLower(strings.TrimSpace(rawPattern))
 	if pattern == "" {
 		return false
 	}
 
 	// A network rule judges an ip inside it, or a cidr wholly inside it.
 	if cidrPattern.MatchString(pattern) {
-		_, netBlock, err := net.ParseCIDR(pattern)
+		netBlock, err := netip.ParsePrefix(pattern)
 		if err != nil {
 			return false
 		}
-		if ip := net.ParseIP(asset.Value); ip != nil {
-			return netBlock.Contains(ip)
+		netBlock = unmapPrefix(netBlock).Masked()
+		if pa.hasIP {
+			return netBlock.Contains(pa.ip)
 		}
-		if cidrPattern.MatchString(asset.Value) {
-			_, assetBlock, err := net.ParseCIDR(asset.Value)
-			if err != nil {
-				return false
-			}
+		if pa.hasNet {
 			// A partly overlapping range is not in scope: the operator's rule
 			// authorizes the whole of what they named, not a superset.
-			first := assetBlock.IP
-			last := lastAddress(assetBlock)
-			return netBlock.Contains(first) && netBlock.Contains(last)
+			return netBlock.Contains(pa.prefix.Addr()) && netBlock.Bits() <= pa.prefix.Bits()
 		}
 		return false
 	}
 
 	// A pattern with a slash is a url or path glob, matched against a url.
 	if strings.Contains(pattern, "/") {
-		return asset.IsURL && globMatch(pattern, asset.Value)
+		return pa.asset.IsURL && globMatch(pattern, pa.asset.Value)
 	}
 
 	// A hostname rule judges the host an asset lives on, so a url inherits its
 	// host's verdict without a second rule.
-	if asset.Host == "" {
+	if pa.asset.Host == "" {
 		return false
 	}
-	return hostnameMatch(pattern, asset.Host)
+	return hostnameMatch(pattern, pa.asset.Host)
 }
 
 // hostnameMatch treats `*.example.com` as covering the apex too, which is how a
@@ -209,36 +243,38 @@ func hostnameMatch(pattern, host string) bool {
 
 // globMatch is the glob a scope table implies: `*` spans path separators, so
 // `*/admin/*` excludes the admin tree of every host rather than one segment of
-// it. Anchored at both ends.
+// it. Anchored at both ends. Implemented iteratively without regexp.Compile.
 func globMatch(pattern, value string) bool {
-	var b strings.Builder
-	b.WriteString("^")
-	for i := 0; i < len(pattern); i++ {
-		c := pattern[i]
-		switch c {
-		case '*':
-			b.WriteString(".*")
-		case '?':
-			b.WriteString(".")
-		default:
-			b.WriteString(regexp.QuoteMeta(string(c)))
+	pi, vi := 0, 0
+	starP, starV := -1, 0
+	for vi < len(value) {
+		vr, vw := utf8.DecodeRuneInString(value[vi:])
+		if pi < len(pattern) {
+			pr, pw := utf8.DecodeRuneInString(pattern[pi:])
+			if pr == '*' {
+				starP, starV = pi, vi
+				pi += pw
+				continue
+			}
+			if (pr == '?' && vr != '\n') || pr == vr {
+				pi += pw
+				vi += vw
+				continue
+			}
 		}
-	}
-	b.WriteString("$")
-	re, err := regexp.Compile(b.String())
-	if err != nil {
+		if starP >= 0 && vr != '\n' {
+			_, sw := utf8.DecodeRuneInString(value[starV:])
+			starV += sw
+			vi = starV
+			pi = starP + 1
+			continue
+		}
 		return false
 	}
-	return re.MatchString(value)
-}
-
-func lastAddress(n *net.IPNet) net.IP {
-	ip := make(net.IP, len(n.IP))
-	copy(ip, n.IP)
-	for i := range ip {
-		ip[i] |= ^n.Mask[i]
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
 	}
-	return ip
+	return pi == len(pattern)
 }
 
 // Problem explains why a pattern could never match an asset, or returns nil.
@@ -267,7 +303,10 @@ func Problem(pattern string) error {
 	if strings.ContainsAny(host, " \t") {
 		return fmt.Errorf("%q contains whitespace and cannot be a host", text)
 	}
-	if cidrPattern.MatchString(text) || net.ParseIP(host) != nil {
+	if cidrPattern.MatchString(text) {
+		return nil
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
 		return nil
 	}
 	if !strings.Contains(host, ".") && host != "localhost" {

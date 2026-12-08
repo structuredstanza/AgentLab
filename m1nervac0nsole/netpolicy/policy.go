@@ -176,11 +176,15 @@ func publicRefusal(p Purpose, st State, host string, addrs []net.IP) (Decision, 
 			return refuse(StageDNS, what+" cannot reach "+kind+" address "+ip.String()), true
 		}
 	}
-	if pattern, ok := matchesTarget(st.Targets, host); ok {
+	if len(st.Targets) == 0 {
+		return Decision{}, false
+	}
+	targets := normalizeTargetPatterns(st.Targets)
+	if pattern, ok := matchesTarget(targets, host); ok {
 		return refuse(StagePolicy, what+" cannot reach a task target ("+pattern+")"), true
 	}
 	for _, ip := range addrs {
-		if pattern, ok := matchesTarget(st.Targets, ip.String()); ok {
+		if pattern, ok := matchesTarget(targets, ip.String()); ok {
 			return refuse(StageDNS, what+" cannot reach a task target ("+pattern+") at "+ip.String()), true
 		}
 	}
@@ -246,12 +250,25 @@ func mustCIDR(s string) *net.IPNet {
 	return n
 }
 
+type targetPattern struct {
+	raw        string
+	normalized string
+}
+
+func normalizeTargetPatterns(patterns []string) []targetPattern {
+	out := make([]targetPattern, len(patterns))
+	for i, p := range patterns {
+		out[i] = targetPattern{raw: p, normalized: RulePattern(p)}
+	}
+	return out
+}
+
 // matchesTarget reports the first authorized target pattern that covers value.
-func matchesTarget(patterns []string, value string) (string, bool) {
+func matchesTarget(patterns []targetPattern, value string) (string, bool) {
 	asset := scope.ParseAsset(value)
 	for _, p := range patterns {
-		if scope.Evaluate(asset, []scope.Rule{{Effect: scope.Include, Pattern: RulePattern(p)}}).Status == scope.In {
-			return p, true
+		if scope.Matches(asset, p.normalized) {
+			return p.raw, true
 		}
 	}
 	return "", false

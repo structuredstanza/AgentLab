@@ -18,9 +18,7 @@ func TestEveryOutboundRequestSetsAnIdentity(t *testing.T) {
 	// m1nervac0nsole. It moved here from useragent/ and the depth changed with it.
 	root := "../../.."
 	allowed := map[string]string{
-		// These either set the identity themselves or never leave the guest.
-		"egress/proxy.go":        "the proxy is the identity",
-		"egress/proxy_test.go":   "test fixture",
+		// Defines the outbound identity itself.
 		"useragent/useragent.go": "defines the identity",
 	}
 

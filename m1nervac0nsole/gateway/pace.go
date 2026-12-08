@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/limits"
@@ -21,18 +22,22 @@ import (
 // whether it waits: off, the governor is a no-op. It is deliberately not a
 // security boundary; a client that bypasses the proxy is not paced.
 type Pacer struct {
-	mu      sync.Mutex
-	profile limits.NoiseProfile
-	hosts   map[string]*paceHost
-	// notify is closed and replaced on every release, waking waiters blocked
-	// by the in-flight cap.
-	notify chan struct{}
+	mu         sync.Mutex
+	profile    limits.NoiseProfile
+	profilePtr atomic.Pointer[limits.NoiseProfile]
+	hosts      map[string]*paceHost
+	// notify is closed and replaced on every release when waiters exist, waking
+	// goroutines blocked by the in-flight cap.
+	notify     chan struct{}
+	hasWaiters bool
 
 	// now, rand and sleep are seams for deterministic tests.
 	now   func() time.Time
 	rand  func() float64
 	sleep func(context.Context, time.Duration) error
 }
+
+var noopRelease = func() {}
 
 // paceHost is the live state of one canonical host.
 type paceHost struct {
@@ -60,7 +65,7 @@ func NewPacer(p limits.NoiseProfile) *Pacer {
 	if p.Name == "" {
 		p, _ = limits.NoiseProfileByName("off")
 	}
-	return &Pacer{
+	pacer := &Pacer{
 		profile: p,
 		hosts:   map[string]*paceHost{},
 		notify:  make(chan struct{}),
@@ -68,6 +73,8 @@ func NewPacer(p limits.NoiseProfile) *Pacer {
 		rand:    rand.Float64,
 		sleep:   sleepContext,
 	}
+	pacer.profilePtr.Store(&p)
+	return pacer
 }
 
 // SetProfile replaces the profile a live governor enforces. Host state and
@@ -79,14 +86,21 @@ func (p *Pacer) SetProfile(profile limits.NoiseProfile) {
 	}
 	p.mu.Lock()
 	p.profile = profile
+	p.profilePtr.Store(&profile)
 	// A raised in-flight cap may let blocked waiters through.
-	close(p.notify)
-	p.notify = make(chan struct{})
+	if p.hasWaiters && p.notify != nil {
+		close(p.notify)
+		p.notify = make(chan struct{})
+		p.hasWaiters = false
+	}
 	p.mu.Unlock()
 }
 
 // Profile returns the profile currently enforced.
 func (p *Pacer) Profile() limits.NoiseProfile {
+	if prof := p.profilePtr.Load(); prof != nil {
+		return *prof
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.profile
@@ -99,14 +113,22 @@ func (p *Pacer) Profile() limits.NoiseProfile {
 // shortcut: the in-flight slot ends when the response headers arrive, so a long
 // response body is not counted; upgrade if body duration must bound load.
 func (p *Pacer) Acquire(ctx context.Context, host string) (func(), error) {
+	prof := p.Profile()
+	if !prof.Enabled() {
+		return noopRelease, nil
+	}
 	key := limits.CanonicalHost(host)
 	waited := false
 	for {
-		prof := p.Profile()
 		if !prof.Enabled() {
-			return func() {}, nil
+			return noopRelease, nil
 		}
 		p.mu.Lock()
+		prof = p.profile
+		if !prof.Enabled() {
+			p.mu.Unlock()
+			return noopRelease, nil
+		}
 		h, created := p.hostLocked(key)
 		now := p.now()
 		if created {
@@ -147,7 +169,11 @@ func (p *Pacer) Acquire(ctx context.Context, host string) (func(), error) {
 		}
 		var ch chan struct{}
 		if blocked {
+			if p.notify == nil {
+				p.notify = make(chan struct{})
+			}
 			ch = p.notify
+			p.hasWaiters = true
 		}
 		p.mu.Unlock()
 		waited = true
@@ -157,11 +183,13 @@ func (p *Pacer) Acquire(ctx context.Context, host string) (func(), error) {
 				return nil, ctx.Err()
 			case <-ch:
 			}
+			prof = p.Profile()
 			continue
 		}
 		if err := p.sleep(ctx, wait); err != nil {
 			return nil, err
 		}
+		prof = p.Profile()
 	}
 }
 
@@ -235,8 +263,11 @@ func (p *Pacer) release(host string) {
 	if h.inflight <= 0 {
 		h.inflight = 0
 	}
-	close(p.notify)
-	p.notify = make(chan struct{})
+	if p.hasWaiters && p.notify != nil {
+		close(p.notify)
+		p.notify = make(chan struct{})
+		p.hasWaiters = false
+	}
 }
 
 // jitter is the random extra delay before a request is sent.

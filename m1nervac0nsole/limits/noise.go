@@ -2,7 +2,6 @@ package limits
 
 import (
 	"net/netip"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -76,27 +75,7 @@ func CanonicalHost(host string) string {
 	if i := strings.Index(h, "://"); i >= 0 {
 		h = h[i+3:]
 	}
-	if i := strings.IndexAny(h, "/?#"); i >= 0 {
-		h = h[:i]
-	}
-	if i := strings.LastIndex(h, "@"); i >= 0 {
-		h = h[i+1:]
-	}
-	if strings.HasPrefix(h, "[") {
-		// [::1] or [::1]:443 -> ::1
-		if end := strings.Index(h, "]"); end > 0 {
-			h = h[1:end]
-		}
-	}
-	// One colon is host:port; more is an IPv6 literal.
-	if strings.Count(h, ":") == 1 {
-		if i := strings.LastIndex(h, ":"); i > 0 {
-			if _, err := strconv.Atoi(h[i+1:]); err == nil {
-				h = h[:i]
-			}
-		}
-	}
-	h = strings.TrimSuffix(strings.Trim(h, "[]"), ".")
+	h = stripHostAuthority(h)
 	if a, err := netip.ParseAddr(h); err == nil {
 		return a.String()
 	}

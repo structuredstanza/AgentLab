@@ -72,7 +72,7 @@ type Limits struct {
 }
 
 // DefaultLimits is what the drafting tool advertises and enforces.
-var DefaultLimits = Limits{Goals: 8, Intents: 24, Hints: 16, Scope: 32}
+var defaultLimits = Limits{Goals: 8, Intents: 24, Hints: 16, Scope: 32}
 
 // Context is what the validator may assume about the task.
 type Context struct {
@@ -91,7 +91,7 @@ const (
 func Validate(p Proposal, ctx Context) []error {
 	limits := ctx.Limits
 	if limits == (Limits{}) {
-		limits = DefaultLimits
+		limits = defaultLimits
 	}
 	var errs []error
 	add := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }

@@ -6,13 +6,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// A Streamable HTTP server whose slow_call tool takes 3s, so the client's
-// per-request timeout can be observed: 1s cuts the call off, 10s lets it finish.
+// A Streamable HTTP server whose first slow_call blocks until request
+// cancellation (so the 1s client timeout fires and cuts it off promptly),
+// while subsequent calls answer quickly so 10s/0s clients succeed cleanly.
 func TestStreamableClientRequestTimeout(t *testing.T) {
+	var callNum atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req rpcRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -25,7 +28,13 @@ func TestStreamableClientRequestTimeout(t *testing.T) {
 		case "tools/list":
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[{"name":"slow_call","description":"slow","inputSchema":{"type":"object"}}]}}`, req.ID)
 		case "tools/call":
-			time.Sleep(3 * time.Second)
+			if callNum.Add(1) == 1 {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(3 * time.Second):
+				}
+			}
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"content":[{"type":"text","text":"done"}]}}`, req.ID)
 		default:
 			http.NotFound(w, r)

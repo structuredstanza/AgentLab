@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -109,9 +110,10 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		return nil, err
 	}
 	defer func() { _ = out.Close() }() // idempotent; the success path closes explicitly
+	bw := bufio.NewWriterSize(out, 64<<10)
 	// Field order is not significant to the reader, so older archives stay
 	// readable and this one is byte-compatible in meaning.
-	if _, err := out.Write([]byte(`{"version":1,"exchanges":[`)); err != nil {
+	if _, err := bw.WriteString(`{"version":1,"exchanges":[`); err != nil {
 		return nil, err
 	}
 	var ids []string
@@ -165,7 +167,7 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		// memory. Buffering them and calling json.Marshal afterwards held a
 		// second, base64-inflated copy of every body at the same time.
 		if len(ids) > 0 {
-			if _, err := out.Write([]byte(",")); err != nil {
+			if err := bw.WriteByte(','); err != nil {
 				return nil, err
 			}
 		}
@@ -173,7 +175,7 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		if err != nil {
 			return nil, err
 		}
-		if _, err := out.Write(line); err != nil {
+		if _, err := bw.Write(line); err != nil {
 			return nil, err
 		}
 		ids = append(ids, item.ID)
@@ -186,15 +188,7 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		if err != nil {
 			return nil, err
 		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return nil, err
-		}
-		sum := sha256.Sum256(data)
-		if int64(len(data)) != expected || hex.EncodeToString(sum[:]) != hash {
-			return nil, fmt.Errorf("traffic blob length or checksum mismatch: %s", hash)
-		}
-		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
+		if err := copyVerifiedBlob(source, filepath.Join(dir, "blobs", hash+".bin"), hash, expected); err != nil {
 			return nil, err
 		}
 		blobList = append(blobList, hash)
@@ -205,9 +199,12 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		return nil, err
 	}
 	for _, chunk := range [][]byte{[]byte(`],"blobs":`), tail, []byte("}")} {
-		if _, err := out.Write(chunk); err != nil {
+		if _, err := bw.Write(chunk); err != nil {
 			return nil, err
 		}
+	}
+	if err := bw.Flush(); err != nil {
+		return nil, err
 	}
 	if err := out.Sync(); err != nil {
 		return nil, err
@@ -216,6 +213,30 @@ func (t *Traffic) exportSnapshot(dir, query string, args ...any) ([]string, erro
 		return nil, err
 	}
 	return ids, nil
+}
+
+func copyVerifiedBlob(srcPath, dstPath, wantHash string, wantBytes int64) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(dst, h), src)
+	closeErr := dst.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if n != wantBytes || hex.EncodeToString(h.Sum(nil)) != wantHash {
+		_ = os.Remove(dstPath)
+		return fmt.Errorf("traffic blob length or checksum mismatch: %s", wantHash)
+	}
+	return nil
 }
 
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,

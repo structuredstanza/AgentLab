@@ -338,11 +338,7 @@ func (s *Store) copySnapshots(snapshots []db.TrafficEvidenceSnapshot, dest strin
 	return nil
 }
 
-func (s *Store) InstallSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string) error {
-	return s.WithInstalledSnapshots(ctx, snapshots, source, func() error { return nil })
-}
-
-// WithInstalledSnapshots pins installed bodies until the metadata restore finishes.
+// WithInstalledSnapshots temporarily creates a synthetic task row and rows in
 // The callback must not acquire another evidence advisory lock.
 func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.TrafficEvidenceSnapshot, source string, restore func() error) error {
 	return s.DB.WithEvidenceTx(ctx, func(*sql.Tx) error {

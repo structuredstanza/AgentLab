@@ -38,7 +38,7 @@ func TestSetPolicyDisablesSoftTrip(t *testing.T) {
 			t.Fatalf("transient failure #%d tripped the breaker, want never", i+1)
 		}
 	}
-	if reg.IsOpen(1) {
+	if reg.isOpen(1) {
 		t.Fatal("breaker should stay closed for transient failures")
 	}
 	if !reg.Trip(1, "no credit", true) {

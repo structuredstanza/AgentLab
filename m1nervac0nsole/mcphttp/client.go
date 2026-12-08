@@ -412,26 +412,34 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
-			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
-			}
-			if err := json.Unmarshal(raw, &res); err != nil {
+			text, isErr, err := decodeToolText(raw)
+			if err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
-			}
-			var text string
-			for _, blk := range res.Content {
-				text += blk.Text
 			}
 			// Consistent with built-in and custom tools: over-long output goes through Capture, based on the session MaxOutputChars (default
 			// 30000) truncation. When ToolOutputDir is configured, the full output is spilled to disk and only the head plus a pointer is kept, to avoid large
 			// MCP results flooding the context in one piece.
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
+			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: isErr}, nil
 		},
 	})
+}
+
+func decodeToolText(raw json.RawMessage) (string, bool, error) {
+	var res struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", false, err
+	}
+	var text strings.Builder
+	for _, blk := range res.Content {
+		text.WriteString(blk.Text)
+	}
+	return text.String(), res.IsError, nil
 }
 
 // Call invokes one tool and returns the concatenated text of its content blocks
@@ -443,29 +451,20 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 	if err != nil {
 		return "", err
 	}
-	var res struct {
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-		IsError bool `json:"isError"`
-	}
-	if err := json.Unmarshal(raw, &res); err != nil {
+	text, isErr, err := decodeToolText(raw)
+	if err != nil {
 		return "", fmt.Errorf("bad MCP response: %w", err)
 	}
-	var text strings.Builder
-	for _, blk := range res.Content {
-		text.WriteString(blk.Text)
+	if isErr {
+		return text, fmt.Errorf("mcp tool %q error: %s", tool, text)
 	}
-	if res.IsError {
-		return text.String(), fmt.Errorf("mcp tool %q error: %s", tool, text.String())
-	}
-	return text.String(), nil
+	return text, nil
 }
 
 // Close terminates the MCP session best-effort (DELETE with the session id, per the
 // Streamable HTTP spec). Servers that don't track sessions simply ignore it.
 func (c *Client) Close() error {
+	defer c.http.CloseIdleConnections()
 	if c.legacySSE {
 		if c.streamCancel != nil {
 			c.streamCancel()

@@ -78,9 +78,11 @@ type Transport struct {
 
 	exit atomic.Pointer[netpolicy.Exit]
 
-	mu    sync.Mutex
-	conns map[string]*connState // by proxy ConnContext id
-	pool  map[poolKey]*poolEntry
+	connsMu sync.RWMutex
+	conns   map[[16]byte]*connState // by proxy ConnContext id
+
+	mu   sync.Mutex
+	pool map[poolKey]*poolEntry
 
 	// pace is the per-host noise governor. Its profile is off unless the
 	// operator stored a noise_profile setting, so it adds no latency by default.
@@ -104,7 +106,7 @@ func New(cfg Config) *Transport {
 	t := &Transport{
 		cfg:    cfg,
 		keyLog: cfg.KeyLogWriter,
-		conns:  make(map[string]*connState),
+		conns:  make(map[[16]byte]*connState),
 		pool:   make(map[poolKey]*poolEntry),
 		pace:   NewPacer(limits.NoiseProfile{}),
 	}
@@ -165,22 +167,25 @@ func (t *Transport) state(connCtx *mproxy.ConnContext) *connState {
 	if connCtx == nil {
 		return nil
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.conns[connCtx.Id().String()]
+	id := [16]byte(connCtx.Id())
+	t.connsMu.RLock()
+	st := t.conns[id]
+	t.connsMu.RUnlock()
+	return st
 }
 
 func (t *Transport) putState(connCtx *mproxy.ConnContext, st *connState) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.conns[connCtx.Id().String()] = st
+	id := [16]byte(connCtx.Id())
+	t.connsMu.Lock()
+	t.conns[id] = st
+	t.connsMu.Unlock()
 }
 
-func (t *Transport) dropState(id string) {
-	t.mu.Lock()
+func (t *Transport) dropState(id [16]byte) {
+	t.connsMu.Lock()
 	st := t.conns[id]
 	delete(t.conns, id)
-	t.mu.Unlock()
+	t.connsMu.Unlock()
 	if st != nil && st.up != nil {
 		st.up.closeIdle()
 	}

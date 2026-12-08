@@ -170,6 +170,54 @@ func New(as *db.AssetStore, opts Options) *Engine {
 	return e
 }
 
+type cachedCAEntry struct {
+	modNS int64
+	size  int64
+	pool  *x509.CertPool
+}
+
+var caPoolCache = struct {
+	mu      sync.Mutex
+	entries map[string]cachedCAEntry
+}{
+	entries: make(map[string]cachedCAEntry),
+}
+
+func cachedCACertPool(caFile string) (*x509.CertPool, error) {
+	fi, err := os.Stat(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("recorder CA %s is unreadable: %w", caFile, err)
+	}
+	modNS, size := fi.ModTime().UnixNano(), fi.Size()
+
+	caPoolCache.mu.Lock()
+	if e, ok := caPoolCache.entries[caFile]; ok && e.modNS == modNS && e.size == size && e.pool != nil {
+		caPoolCache.mu.Unlock()
+		return e.pool, nil
+	}
+	caPoolCache.mu.Unlock()
+
+	pemBytes, err := os.ReadFile(caFile)
+	if err != nil {
+		return nil, fmt.Errorf("recorder CA %s is unreadable: %w", caFile, err)
+	}
+	roots, err := x509.SystemCertPool()
+	if err != nil || roots == nil {
+		roots = x509.NewCertPool()
+	}
+	if !roots.AppendCertsFromPEM(pemBytes) {
+		return nil, fmt.Errorf("recorder CA %s contains no certificates", caFile)
+	}
+
+	caPoolCache.mu.Lock()
+	if len(caPoolCache.entries) >= 32 {
+		clear(caPoolCache.entries)
+	}
+	caPoolCache.entries[caFile] = cachedCAEntry{modNS: modNS, size: size, pool: roots}
+	caPoolCache.mu.Unlock()
+	return roots, nil
+}
+
 // buildClient returns an HTTP client that sends every request, and every
 // redirect hop, to the recorder. Its CA is appended to the system pool, so HTTPS
 // verification stays on. An absent or unusable proxy or CA is an error, not a
@@ -182,16 +230,9 @@ func buildClient(proxy, caFile string) (*http.Client, error) {
 	if caFile == "" {
 		return nil, fmt.Errorf("no CA for %s; HTTPS through it would not verify", RedactProxyURL(proxy))
 	}
-	pemBytes, err := os.ReadFile(caFile)
+	roots, err := cachedCACertPool(caFile)
 	if err != nil {
-		return nil, fmt.Errorf("recorder CA %s is unreadable: %w", caFile, err)
-	}
-	roots, err := x509.SystemCertPool()
-	if err != nil || roots == nil {
-		roots = x509.NewCertPool()
-	}
-	if !roots.AppendCertsFromPEM(pemBytes) {
-		return nil, fmt.Errorf("recorder CA %s contains no certificates", caFile)
+		return nil, err
 	}
 	rt := &http.Transport{
 		Proxy:               http.ProxyURL(u),

@@ -113,10 +113,11 @@ func (t *Traffic) ReplayRecorded(ctx context.Context, id, proxyURL string) (Repl
 		return ReplayResult{}, err
 	}
 
-	client, err := t.replayClient(proxyURL)
+	client, closeTransport, err := t.replayClient(proxyURL)
 	if err != nil {
 		return ReplayResult{}, err
 	}
+	defer closeTransport()
 	var body io.Reader
 	if len(reqBody) > 0 {
 		body = bytes.NewReader(reqBody)
@@ -222,13 +223,42 @@ func headerTextFromMap(h http.Header) string {
 }
 
 // replayClient builds a one-shot client through the given proxy, trusting the
-// recorder CA plus the system roots (a passthrough host still verifies).
-func (t *Traffic) replayClient(proxyURL string) (*http.Client, error) {
+// cached recorder CA + system roots (a passthrough host still verifies).
+func (t *Traffic) replayClient(proxyURL string) (*http.Client, func(), error) {
 	pu, err := url.Parse(proxyURL)
 	if err != nil || pu.Host == "" {
-		return nil, fmt.Errorf("%w: proxy URL is not usable", ErrReplayNoSession)
+		return nil, nil, fmt.Errorf("%w: proxy URL is not usable", ErrReplayNoSession)
 	}
-	pem, err := os.ReadFile(t.CACertPath())
+	roots, err := t.replayCertPool()
+	if err != nil {
+		return nil, nil, err
+	}
+	transport := &http.Transport{
+		Proxy:              http.ProxyURL(pu),
+		TLSClientConfig:    &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
+		DisableCompression: true,
+		DisableKeepAlives:  true,
+	}
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}, transport.CloseIdleConnections, nil
+}
+
+func (t *Traffic) replayCertPool() (*x509.CertPool, error) {
+	caPath := t.CACertPath()
+	fi, err := os.Stat(caPath)
+	if err != nil {
+		return nil, fmt.Errorf("replay proxy CA: %w", err)
+	}
+	modNS, size := fi.ModTime().UnixNano(), fi.Size()
+
+	t.replayCAMu.Lock()
+	defer t.replayCAMu.Unlock()
+	if pool, ok := t.replayCAPool.(*x509.CertPool); ok && pool != nil && t.replayCAModNS == modNS && t.replayCASize == size {
+		return pool, nil
+	}
+	pem, err := os.ReadFile(caPath)
 	if err != nil {
 		return nil, fmt.Errorf("replay proxy CA: %w", err)
 	}
@@ -237,15 +267,10 @@ func (t *Traffic) replayClient(proxyURL string) (*http.Client, error) {
 		roots = x509.NewCertPool()
 	}
 	if !roots.AppendCertsFromPEM(pem) {
-		return nil, fmt.Errorf("replay proxy CA: no certificate in %s", t.CACertPath())
+		return nil, fmt.Errorf("replay proxy CA: no certificate in %s", caPath)
 	}
-	transport := &http.Transport{
-		Proxy:              http.ProxyURL(pu),
-		TLSClientConfig:    &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12},
-		DisableCompression: true,
-	}
-	return &http.Client{
-		Transport:     transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, nil
+	t.replayCAPool = roots
+	t.replayCAModNS = modNS
+	t.replayCASize = size
+	return roots, nil
 }

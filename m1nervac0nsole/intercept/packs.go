@@ -1,6 +1,10 @@
 package intercept
 
-import "github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
+import (
+	"strings"
+
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
+)
 
 // Rule pack names. A pack is a code-defined set of allow rules stored as
 // ordinary intercept_rules rows tagged with pack=<name>. The pack switch
@@ -73,14 +77,7 @@ func toolNameExactPattern(names []string) string {
 }
 
 func joinAlternation(names []string) string {
-	out := ""
-	for i, n := range names {
-		if i > 0 {
-			out += "|"
-		}
-		out += n
-	}
-	return out
+	return strings.Join(names, "|")
 }
 
 // HasRulePack reports whether name is a code-defined pack.

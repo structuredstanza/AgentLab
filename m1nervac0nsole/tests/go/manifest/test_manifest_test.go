@@ -193,6 +193,8 @@ func TestHTTPToolsWithoutLimitsAreKnown(t *testing.T) {
 // A tool with a native User-Agent flag must be given the engagement identity,
 // or a run that bypasses the proxy announces the tool instead.
 func TestUserAgentFlagCarriesTheEngagementIdentity(t *testing.T) {
+	prevUA := useragent.Get()
+	t.Cleanup(func() { useragent.Set(prevUA) })
 	t.Setenv("M1NERVAC0NSOLE_USER_AGENT", "Mozilla/5.0 (X11; Linux x86_64) EngagementIdentity/9.9")
 	useragent.Set("Mozilla/5.0 (X11; Linux x86_64) EngagementIdentity/9.9")
 

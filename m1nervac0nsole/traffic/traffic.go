@@ -294,6 +294,11 @@ type Traffic struct {
 	// rewriteMarks carries a flow's rewrite marker from the request hook to the
 	// one recorder path that stores its exchange.
 	rewriteMarks sync.Map // *mproxy.Flow -> string
+
+	replayCAMu    sync.Mutex
+	replayCAPool  any // *x509.CertPool
+	replayCAModNS int64
+	replayCASize  int64
 }
 
 // OpenWithTransport initializes the traffic tree, blob store and SQLite index
@@ -321,7 +326,7 @@ func OpenWithTransport(dir, addr string, ot mproxy.OriginTransport) (*Traffic, e
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -397,7 +402,7 @@ func (t *Traffic) initIndex() error {
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
 	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`} {
+	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, `PRAGMA busy_timeout=5000`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -1557,9 +1562,12 @@ func nullIfZero(n int64) any {
 	return n
 }
 
-func headerLines(h map[string][]string) string {
+func headerLinesFiltered(h map[string][]string, skipHostAndProxyAuth bool) string {
 	var b strings.Builder
 	for k, vs := range h {
+		if skipHostAndProxyAuth && (strings.EqualFold(k, "Host") || strings.EqualFold(k, "Proxy-Authorization")) {
+			continue
+		}
 		for _, v := range vs {
 			b.WriteString(k)
 			b.WriteString(": ")
@@ -1568,6 +1576,10 @@ func headerLines(h map[string][]string) string {
 		}
 	}
 	return b.String()
+}
+
+func headerLines(h map[string][]string) string {
+	return headerLinesFiltered(h, false)
 }
 
 // requestHeaderLines restores the HTTP Host header, which net/http stores on
@@ -1588,22 +1600,20 @@ func requestHeaderLines(req *mproxy.Request) string {
 			host = raw.Host
 		}
 	}
-	headers = headers.Clone()
-	headers.Del("Host")
-	headers.Del("Proxy-Authorization")
 	var b strings.Builder
 	if host = strings.TrimSpace(host); host != "" {
 		b.WriteString("Host: ")
 		b.WriteString(host)
 		b.WriteByte('\n')
 	}
-	b.WriteString(headerLines(headers))
+	b.WriteString(headerLinesFiltered(headers, true))
 	return b.String()
 }
 
+var hostSanitizer = strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
+
 func sanitize(s string) string {
-	r := strings.NewReplacer("/", "_", "\\", "_", ":", "_", "?", "_", "*", "_", "\"", "_", "<", "_", ">", "_", "|", "_")
-	out := r.Replace(s)
+	out := hostSanitizer.Replace(s)
 	if out == "" || out == "_" {
 		return "root"
 	}

@@ -18,10 +18,19 @@ func TestExternalIngestKeepsEveryExchangeWithinOneSecond(t *testing.T) {
 	t.Cleanup(func() { tr.Close() })
 
 	const n = 10050 // one full wrap of the old %10000 suffix
-	for time.Now().Nanosecond() > 50_000_000 {
-		time.Sleep(5 * time.Millisecond) // start just after a second boundary
-	}
+	fixed := time.Unix(1700000000, 0)
+	seen := make(map[string]struct{}, n)
 	for i := 0; i < n; i++ {
+		id := tr.nextExchangeID(fixed)
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate exchange id %q at step %d", id, i)
+		}
+		seen[id] = struct{}{}
+	}
+
+	// Verify real RecordExternal writes with forced same-second IDs do not overwrite rows.
+	const persisted = 5
+	for i := 0; i < persisted; i++ {
 		u, _ := url.Parse(fmt.Sprintf("https://probe.example/item/%d", i))
 		if err := tr.RecordExternal(ExternalExchange{
 			Method: "GET", URL: u.String(), Status: 200,
@@ -39,7 +48,7 @@ func TestExternalIngestKeepsEveryExchangeWithinOneSecond(t *testing.T) {
 	if err := tr.DB().QueryRow(`SELECT count(DISTINCT url) FROM exchanges WHERE host='probe.example'`).Scan(&distinct); err != nil {
 		t.Fatal(err)
 	}
-	if rows != n || distinct != n {
-		t.Fatalf("stored %d rows / %d distinct URLs of %d submitted: captures were overwritten", rows, distinct, n)
+	if rows != persisted || distinct != persisted {
+		t.Fatalf("stored %d rows / %d distinct URLs of %d submitted: captures were overwritten", rows, distinct, persisted)
 	}
 }

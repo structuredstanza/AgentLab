@@ -45,7 +45,7 @@ func (m *Manifest) ParseReader(r io.Reader) ([]Record, error) {
 	case "lines":
 		return parseLines(r, m.Emit.Fields, pf)
 	case "regex":
-		return parseRegex(r, m.Emit.Pattern, m.Emit.Fields, pf)
+		return parseRegex(r, m.Emit.Pattern, m.Emit.compiledRE, m.Emit.Fields, pf)
 	case "xml":
 		raw, err := io.ReadAll(r)
 		if err != nil {
@@ -273,10 +273,13 @@ func parseLines(r io.Reader, fields []string, pf *recordFilter) ([]Record, error
 	return out, nil
 }
 
-func parseRegex(r io.Reader, pattern string, fields []string, pf *recordFilter) ([]Record, error) {
-	re, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, fmt.Errorf("emit.pattern: %w", err)
+func parseRegex(r io.Reader, pattern string, re *regexp.Regexp, fields []string, pf *recordFilter) ([]Record, error) {
+	if re == nil {
+		var err error
+		re, err = regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("emit.pattern: %w", err)
+		}
 	}
 	var keepFields map[string]bool
 	if len(fields) > 0 {
@@ -421,28 +424,54 @@ func selectPath(doc any, path string) any {
 // fields when the manifest narrowed them. A field listed but absent is simply
 // not present, which lets an emit rule treat it as unresolved.
 func flatten(obj map[string]any, fields []string) Record {
-	out := Record{}
-	walk(obj, "", out)
 	if len(fields) == 0 {
+		out := Record{}
+		walk(obj, "", nil, out)
 		return out
 	}
-	kept := Record{}
-	for _, f := range fields {
-		if v, ok := out[f]; ok {
-			kept[f] = v
-		}
-	}
-	return kept
+	want := newFieldMatcher(fields)
+	out := Record{}
+	walk(obj, "", want, out)
+	return out
 }
 
-func walk(obj map[string]any, prefix string, out Record) {
+type fieldMatcher struct {
+	exact    map[string]bool
+	prefixes map[string]bool
+}
+
+func newFieldMatcher(fields []string) *fieldMatcher {
+	exact := make(map[string]bool, len(fields))
+	prefixes := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		exact[f] = true
+		for i := 0; i < len(f); i++ {
+			if f[i] == '.' {
+				prefixes[f[:i]] = true
+			}
+		}
+	}
+	return &fieldMatcher{exact: exact, prefixes: prefixes}
+}
+
+func (m *fieldMatcher) keepLeaf(key string) bool {
+	return m == nil || m.exact[key]
+}
+
+func (m *fieldMatcher) descend(key string) bool {
+	return m == nil || m.prefixes[key] || m.exact[key]
+}
+
+func walk(obj map[string]any, prefix string, want *fieldMatcher, out Record) {
 	for k, v := range obj {
 		key := k
 		if prefix != "" {
 			key = prefix + "." + k
 		}
 		if nested, ok := v.(map[string]any); ok {
-			walk(nested, key, out)
+			if want.descend(key) {
+				walk(nested, key, want, out)
+			}
 			continue
 		}
 		// An array of objects is indexed (`ports.0.port`) so a tool that nests a
@@ -450,18 +479,29 @@ func walk(obj map[string]any, prefix string, out Record) {
 		if list, ok := v.([]any); ok {
 			// Keep the joined value under the base key as well, so a manifest can
 			// name `cname` without knowing the element index.
-			out[key] = v
+			if want.keepLeaf(key) {
+				out[key] = v
+			}
+			if !want.descend(key) {
+				continue
+			}
 			for i, item := range list {
 				indexed := key + "." + strconv.Itoa(i)
 				if nested, ok := item.(map[string]any); ok {
-					walk(nested, indexed, out)
+					if want.descend(indexed) {
+						walk(nested, indexed, want, out)
+					}
 					continue
 				}
-				out[indexed] = item
+				if want.keepLeaf(indexed) {
+					out[indexed] = item
+				}
 			}
 			continue
 		}
-		out[key] = v
+		if want.keepLeaf(key) {
+			out[key] = v
+		}
 	}
 }
 

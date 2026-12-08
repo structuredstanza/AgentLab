@@ -48,15 +48,17 @@ func (t *Traffic) ReadEvidence(ctx context.Context, ids []string, consume func(E
 func (t *Traffic) readEvidence(tx *sql.Tx, id string, consume func(EvidenceExchange) error) error {
 	e := EvidenceExchange{ID: id}
 	var legacy string
-	if err := tx.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
-		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
-		return err
-	}
 	var req, resp []byte
 	var reqBlob, respBlob sql.NullString
-	err := tx.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
-		Scan(&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob)
-	if errors.Is(err, sql.ErrNoRows) && legacy != "" {
+	var hasBody bool
+	if err := tx.QueryRow(`SELECT e.ts,e.url,e.method,e.status,e.content_type,e.req_len,e.resp_len,e.path,
+COALESCE(b.req_head,''),b.req_body,b.req_blob,COALESCE(b.resp_head,''),b.resp_body,b.resp_blob,b.id IS NOT NULL
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id=e.id WHERE e.id=?`, id).
+		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy,
+			&e.ReqHead, &req, &reqBlob, &e.RespHead, &resp, &respBlob, &hasBody); err != nil {
+		return err
+	}
+	if !hasBody && legacy != "" {
 		request, err := t.openLegacySide(legacy, "request.http", e.ReqLen)
 		if err != nil {
 			return err
@@ -71,8 +73,8 @@ func (t *Traffic) readEvidence(tx *sql.Tx, id string, consume func(EvidenceExcha
 		e.RespHead, e.Response, e.RespHash = response.head, response.body, response.hash
 		return consume(e)
 	}
-	if err != nil {
-		return err
+	if !hasBody {
+		return sql.ErrNoRows
 	}
 	e.Request = bytes.NewReader(req)
 	e.Response = bytes.NewReader(resp)

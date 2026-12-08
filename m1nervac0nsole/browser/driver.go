@@ -934,12 +934,14 @@ func (p *pipeConn) readLoop() {
 			continue
 		}
 		p.mu.Lock()
-		handlers := append([]func(string, json.RawMessage){}, p.handlers...)
+		var handlers []func(string, json.RawMessage)
 		if scoped := p.sessionHandlers[msg.SessionID]; len(scoped) > 0 {
 			// A session with handlers of its own does not also reach the page
 			// handlers: a popup's navigation must not move the page the driver
 			// drives.
 			handlers = append([]func(string, json.RawMessage){}, scoped...)
+		} else {
+			handlers = append([]func(string, json.RawMessage){}, p.handlers...)
 		}
 		pageTarget := p.pageTarget
 		p.mu.Unlock()

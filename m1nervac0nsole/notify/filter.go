@@ -41,7 +41,7 @@ func ParseFilter(raw []byte) Filter {
 }
 
 // ValidMinSeverity reports whether s is a valid minimum-severity threshold (an empty string means no threshold is set).
-func ValidMinSeverity(s string) bool {
+func validMinSeverity(s string) bool {
 	if s == "" {
 		return true
 	}
@@ -60,7 +60,7 @@ func ValidMinSeverity(s string) bool {
 // Note that Validate is only used on the **write** path. The read path still uses the lenient semantics of ParseFilter,
 // so that bad values already present in historical data do not cause the entire channel to become unreadable.
 func (f Filter) Validate() error {
-	if !ValidMinSeverity(f.MinSeverity) {
+	if !validMinSeverity(f.MinSeverity) {
 		return fmt.Errorf("invalid minimum severity: %q. Choose from low / medium / high / critical, or leave empty for no restriction", f.MinSeverity)
 	}
 	return nil

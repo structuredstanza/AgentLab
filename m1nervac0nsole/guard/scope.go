@@ -96,7 +96,7 @@ func assetsIn(input json.RawMessage) []string {
 			if addr, _, found := strings.Cut(host, "/"); found {
 				host = addr
 			}
-			if net.ParseIP(strings.Trim(host, "[]")) != nil {
+			if net.ParseIP(host) != nil {
 				add(ip)
 			}
 		}

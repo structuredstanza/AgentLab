@@ -33,3 +33,29 @@ func TestMarkdownRanksUnknownSeverityLast(t *testing.T) {
 		t.Fatalf("order high=%d medium=%d severe=%d, want unknown severity last", hi, mid, lo)
 	}
 }
+
+func TestTaskMarkdownAndFindingsMarkdownRankUnknownSeverityLast(t *testing.T) {
+	taskOut := TaskMarkdown(TaskInput{
+		Title:       "severity order",
+		GeneratedAt: time.Unix(0, 0),
+		Findings: []FindingRecord{
+			{ID: 1, Name: "severe one", Severity: "severe"},
+			{ID: 2, Name: "high one", Severity: " High "},
+			{ID: 3, Name: "medium one", Severity: "medium"},
+		},
+	})
+	hi, mid, lo := strings.Index(taskOut, "high one"), strings.Index(taskOut, "medium one"), strings.Index(taskOut, "severe one")
+	if hi < 0 || mid < 0 || lo < 0 || !(hi < mid && mid < lo) {
+		t.Fatalf("TaskMarkdown order high=%d medium=%d severe=%d:\n%s", hi, mid, lo, taskOut)
+	}
+
+	expOut := FindingsMarkdown([]*db.DBFinding{
+		{ID: 1, Name: "severe one", Severity: "severe", CreatedAt: time.Unix(300, 0)},
+		{ID: 2, Name: "high one", Severity: " High ", CreatedAt: time.Unix(200, 0)},
+		{ID: 3, Name: "medium one", Severity: "medium", CreatedAt: time.Unix(100, 0)},
+	}, time.Unix(400, 0))
+	hi, mid, lo = strings.Index(expOut, "high one"), strings.Index(expOut, "medium one"), strings.Index(expOut, "severe one")
+	if hi < 0 || mid < 0 || lo < 0 || !(hi < mid && mid < lo) {
+		t.Fatalf("FindingsMarkdown order high=%d medium=%d severe=%d:\n%s", hi, mid, lo, expOut)
+	}
+}

@@ -96,9 +96,6 @@ func New(members []*Member, health *Registry) *Pool {
 // Members returns the chain in order (read-only).
 func (p *Pool) Members() []*Member { return p.members }
 
-// Head returns the first member of the chain.
-func (p *Pool) Head() *Member { return p.members[0] }
-
 func (p *Pool) RequiresComplete() bool {
 	for _, member := range p.members {
 		if llm.RequiresComplete(member.Prov) {
@@ -148,27 +145,9 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				p.health.Pass(m.ID) // completed (or failed in a non-failover way)
 				return
 			}
-			lastErr = failed
-			hard := isHardFailure(failed)
-			durMS := time.Since(start).Milliseconds()
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				p.trips.Add(1)
-				log.Printf("[llmpool] configuration %q(%s) id=%d status=%d hard=%t duration_ms=%d circuit breaker tripped: %s",
-					m.Name, m.Model, m.ID, statusOf(failed), hard, durMS, trimErr(failed))
-			}
-			if i+1 < len(order) {
-				p.failovers.Add(1)
-				n := order[i+1]
-				log.Printf("[llmpool] LLM failover: %q(%s) id=%d → %q(%s) id=%d, status=%d duration_ms=%d reason: %s",
-					m.Name, m.Model, m.ID, n.Name, n.Model, n.ID, statusOf(failed), durMS, trimErr(failed))
-			}
+			lastErr = p.recordFailure(order, i, m, start, failed)
 		}
-		p.exhausted.Add(1)
-		if lastErr == nil {
-			lastErr = ErrExhausted
-		}
-		log.Printf("[llmpool] fallback chain exhausted (all %d configurations failed); last error: %s", len(order), trimErr(lastErr))
-		yield(llm.StreamEvent{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr))
+		yield(llm.StreamEvent{}, p.exhaustedErr(len(order), lastErr))
 	}
 }
 
@@ -197,27 +176,36 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 			// without tripping or clearing health, matching Stream's non-failover path.
 			return llm.Message{}, "", llm.Usage{}, err
 		}
-		lastErr = err
-		hard := isHardFailure(err)
-		durMS := time.Since(start).Milliseconds()
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			p.trips.Add(1)
-			log.Printf("[llmpool] configuration %q(%s) id=%d status=%d hard=%t duration_ms=%d circuit breaker tripped: %s",
-				m.Name, m.Model, m.ID, statusOf(err), hard, durMS, trimErr(err))
-		}
-		if i+1 < len(order) {
-			p.failovers.Add(1)
-			n := order[i+1]
-			log.Printf("[llmpool] LLM failover: %q(%s) id=%d → %q(%s) id=%d, status=%d duration_ms=%d reason: %s",
-				m.Name, m.Model, m.ID, n.Name, n.Model, n.ID, statusOf(err), durMS, trimErr(err))
-		}
+		lastErr = p.recordFailure(order, i, m, start, err)
 	}
+	return llm.Message{}, "", llm.Usage{}, p.exhaustedErr(len(order), lastErr)
+}
+
+func (p *Pool) recordFailure(order []*Member, i int, m *Member, start time.Time, err error) error {
+	hard := isHardFailure(err)
+	durMS := time.Since(start).Milliseconds()
+	trimmed := trimErr(err)
+	if p.health.Trip(m.ID, trimmed, hard) {
+		p.trips.Add(1)
+		log.Printf("[llmpool] configuration %q(%s) id=%d status=%d hard=%t duration_ms=%d circuit breaker tripped: %s",
+			m.Name, m.Model, m.ID, statusOf(err), hard, durMS, trimmed)
+	}
+	if i+1 < len(order) {
+		p.failovers.Add(1)
+		n := order[i+1]
+		log.Printf("[llmpool] LLM failover: %q(%s) id=%d → %q(%s) id=%d, status=%d duration_ms=%d reason: %s",
+			m.Name, m.Model, m.ID, n.Name, n.Model, n.ID, statusOf(err), durMS, trimmed)
+	}
+	return err
+}
+
+func (p *Pool) exhaustedErr(n int, lastErr error) error {
 	p.exhausted.Add(1)
 	if lastErr == nil {
 		lastErr = ErrExhausted
 	}
-	log.Printf("[llmpool] fallback chain exhausted (all %d configurations failed); last error: %s", len(order), trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w: %v", ErrExhausted, lastErr)
+	log.Printf("[llmpool] fallback chain exhausted (all %d configurations failed); last error: %s", n, trimErr(lastErr))
+	return fmt.Errorf("%w: %v", ErrExhausted, lastErr)
 }
 
 // orderWithLeases picks the members to try, in order: skip those in a cooling-off
@@ -226,12 +214,17 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 // Never returns an empty slice — if everything is filtered out, the head of the
 // chain is tried anyway, since stalling the engine is worse than one more failed request.
 func (p *Pool) orderWithLeases(req llm.CompletionRequest) ([]*Member, func()) {
-	est := estimateTokens(req)
+	est := -1
 	var open []*Member
 	var releases []func()
 	for _, m := range p.members {
-		if m.WindowTokens > 0 && est > m.WindowTokens {
-			continue // would 400 on length — not a useful failover target
+		if m.WindowTokens > 0 {
+			if est < 0 {
+				est = estimateTokens(req)
+			}
+			if est > m.WindowTokens {
+				continue // would 400 on length — not a useful failover target
+			}
 		}
 		skip, halfOpen, rel := p.health.TryAcquire(m.ID)
 		if skip {

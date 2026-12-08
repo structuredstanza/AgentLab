@@ -47,9 +47,16 @@ type SourceInfo struct {
 	DataFile    string `json:"data_file"`
 }
 
+type entrySearchIndex struct {
+	idLower   string
+	nameLower string
+	hayLower  string
+}
+
 type source struct {
 	info    SourceInfo
 	entries []Entry
+	search  []entrySearchIndex
 	byID    map[string]int
 }
 
@@ -135,6 +142,7 @@ func Load() (*Pack, error) {
 		s := &source{
 			info:    info,
 			entries: file.Entries,
+			search:  make([]entrySearchIndex, len(file.Entries)),
 			byID:    make(map[string]int, len(file.Entries)),
 		}
 		for i, e := range file.Entries {
@@ -146,6 +154,7 @@ func Load() (*Pack, error) {
 				return nil, fmt.Errorf("knowledge: %s has duplicate id %s", name, id)
 			}
 			s.byID[id] = i
+			s.search[i] = buildSearchIndex(e)
 		}
 		p.sources[name] = s
 		p.names = append(p.names, name)
@@ -154,8 +163,18 @@ func Load() (*Pack, error) {
 	return p, nil
 }
 
-// SourceNames returns the embedded source names in stable order.
-func (p *Pack) SourceNames() []string {
+func buildSearchIndex(e Entry) entrySearchIndex {
+	return entrySearchIndex{
+		idLower:   strings.ToLower(e.ID),
+		nameLower: strings.ToLower(e.Name),
+		hayLower: strings.ToLower(strings.Join([]string{
+			e.ID, e.Name, strings.Join(e.Category, " "), e.Status, e.Description,
+		}, " ")),
+	}
+}
+
+// sourceNames returns the embedded source names in stable order.
+func (p *Pack) sourceNames() []string {
 	if p == nil {
 		return nil
 	}
@@ -220,23 +239,24 @@ func (p *Pack) Search(source, query string, limit int) ([]Entry, int, error) {
 	}
 	hits := make([]hit, 0, 16)
 	lowerQuery := strings.ToLower(q)
-	for _, e := range s.entries {
-		hay := strings.ToLower(strings.Join([]string{
-			e.ID, e.Name, strings.Join(e.Category, " "), e.Status, e.Description,
-		}, " "))
-		if !containsAll(hay, tokens) {
+	for i, e := range s.entries {
+		var idx entrySearchIndex
+		if i < len(s.search) {
+			idx = s.search[i]
+		} else {
+			idx = buildSearchIndex(e)
+		}
+		if !containsAll(idx.hayLower, tokens) {
 			continue
 		}
 		score := 1
-		name := strings.ToLower(e.Name)
-		id := strings.ToLower(e.ID)
 		switch {
-		case strings.HasPrefix(name, lowerQuery):
+		case strings.HasPrefix(idx.nameLower, lowerQuery):
 			score += 4
-		case strings.Contains(name, lowerQuery):
+		case strings.Contains(idx.nameLower, lowerQuery):
 			score += 3
 		}
-		if strings.HasPrefix(id, lowerQuery) {
+		if strings.HasPrefix(idx.idLower, lowerQuery) {
 			score += 2
 		}
 		hits = append(hits, hit{entry: e, score: score})

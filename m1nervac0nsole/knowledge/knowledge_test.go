@@ -19,7 +19,7 @@ func load(t *testing.T) *Pack {
 
 func TestLoadSources(t *testing.T) {
 	p := load(t)
-	names := p.SourceNames()
+	names := p.sourceNames()
 	if len(names) != 3 {
 		t.Fatalf("sources = %v, want attack, cwe, wstg", names)
 	}
@@ -170,7 +170,7 @@ func TestSearchErrors(t *testing.T) {
 
 func TestEveryEntryHasNameAndURL(t *testing.T) {
 	p := load(t)
-	for _, name := range p.SourceNames() {
+	for _, name := range p.sourceNames() {
 		for _, e := range p.sources[name].entries {
 			if strings.TrimSpace(e.ID) == "" || strings.TrimSpace(e.Name) == "" {
 				t.Fatalf("%s has an entry without id or name: %+v", name, e)

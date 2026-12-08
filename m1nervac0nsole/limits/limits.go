@@ -165,26 +165,32 @@ func normalize(target string) string {
 			return pf.Masked().String()
 		}
 	}
-	if i := strings.IndexAny(t, "/?#"); i >= 0 {
-		t = t[:i]
+	return stripHostAuthority(t)
+}
+
+// stripHostAuthority strips path/query/fragment, userinfo, brackets and port
+// from a scheme-stripped authority and trims any trailing root dot.
+func stripHostAuthority(s string) string {
+	if i := strings.IndexAny(s, "/?#"); i >= 0 {
+		s = s[:i]
 	}
-	if i := strings.LastIndex(t, "@"); i >= 0 {
-		t = t[i+1:]
+	if i := strings.LastIndex(s, "@"); i >= 0 {
+		s = s[i+1:]
 	}
-	if strings.HasPrefix(t, "[") {
+	if strings.HasPrefix(s, "[") {
 		// [::1] / [::1]:8080 -> ::1
-		if end := strings.Index(t, "]"); end > 0 {
-			return strings.TrimSuffix(t[1:end], ".")
+		if end := strings.Index(s, "]"); end > 0 {
+			return strings.TrimSuffix(s[1:end], ".")
 		}
-		return strings.Trim(t, "[]")
+		return strings.TrimSuffix(strings.Trim(s, "[]"), ".")
 	}
 	// One colon is a host:port pair; more is an IPv6 address.
-	if strings.Count(t, ":") == 1 {
-		if i := strings.LastIndex(t, ":"); i > 0 {
-			if _, err := strconv.Atoi(t[i+1:]); err == nil {
-				t = t[:i]
+	if strings.Count(s, ":") == 1 {
+		if i := strings.LastIndex(s, ":"); i > 0 {
+			if _, err := strconv.Atoi(s[i+1:]); err == nil {
+				s = s[:i]
 			}
 		}
 	}
-	return strings.TrimSuffix(t, ".")
+	return strings.TrimSuffix(s, ".")
 }

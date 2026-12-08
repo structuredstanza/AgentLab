@@ -1169,17 +1169,21 @@ func enableControllers(dir string) {
 	_ = os.WriteFile(filepath.Join(dir, "cgroup.subtree_control"), []byte(strings.Join(add, " ")), 0o644)
 }
 
-func (s *session) removeCgroup() {
-	if s.cgroup == "" {
+func killAndRemoveCgroup(cgroup string, attempts int) {
+	if cgroup == "" {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(s.cgroup, "cgroup.kill"), []byte("1"), 0o644)
-	for range 50 {
-		if err := os.Remove(s.cgroup); err == nil {
+	_ = os.WriteFile(filepath.Join(cgroup, "cgroup.kill"), []byte("1"), 0o644)
+	for range attempts {
+		if os.Remove(cgroup) == nil {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func (s *session) removeCgroup() {
+	killAndRemoveCgroup(s.cgroup, 50)
 }
 
 // --- startup sweep ---
@@ -1226,14 +1230,7 @@ func (s *Supervisor) sweep() {
 
 // cleanHandle removes everything one session handle may have left behind.
 func (s *Supervisor) cleanHandle(handle string) {
-	cgroup := filepath.Join(s.cfg.CgroupRoot, handle)
-	_ = os.WriteFile(filepath.Join(cgroup, "cgroup.kill"), []byte("1"), 0o644)
-	for range 25 {
-		if os.Remove(cgroup) == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+	killAndRemoveCgroup(filepath.Join(s.cfg.CgroupRoot, handle), 25)
 	outer, _ := vethNames(handle)
 	_ = exec.Command("ip", "link", "del", outer).Run()
 	unlinkSessionNetns(netnsName(handle))

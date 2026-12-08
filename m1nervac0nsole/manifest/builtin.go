@@ -18,9 +18,21 @@ import (
 //go:embed builtin/*.toml
 var builtinFS embed.FS
 
+type builtinBundle struct {
+	set     *Set
+	sources map[string]string
+	err     error
+}
+
+var loadedBuiltin = sync.OnceValue(func() builtinBundle {
+	set, sources, err := loadFS(builtinFS, "builtin")
+	return builtinBundle{set: set, sources: sources, err: err}
+})
+
 // Builtin returns the manifests compiled into this binary.
 func Builtin() (*Set, error) {
-	return loadFS(builtinFS, "builtin")
+	b := loadedBuiltin()
+	return b.set, b.err
 }
 
 // LoadBuiltin is Builtin with a panic-free error for callers that cannot
@@ -34,56 +46,45 @@ func LoadBuiltin() *Set {
 	return set
 }
 
-// builtinSources maps each shipped manifest id to its raw TOML. It is keyed by
-// the id inside the file, not the file name, so renaming a file cannot make a
-// built-in unreachable by the id the catalog shows.
-var builtinSources = sync.OnceValue(func() map[string]string {
-	out := map[string]string{}
-	entries, _ := fs.ReadDir(builtinFS, "builtin")
-	for _, e := range entries {
-		data, err := fs.ReadFile(builtinFS, "builtin/"+e.Name())
-		if err != nil {
-			continue
-		}
-		if m, err := Parse(string(data)); err == nil {
-			out[m.ID] = string(data)
-		}
-	}
-	return out
-})
-
 // BuiltinSource returns the embedded TOML text of a built-in manifest, so an
 // editor can start from it and "reset to built-in" has something to restore.
 func BuiltinSource(id string) (string, bool) {
-	text, ok := builtinSources()[id]
+	b := loadedBuiltin()
+	if b.sources == nil {
+		return "", false
+	}
+	text, ok := b.sources[id]
 	return text, ok
 }
 
 // loadFS parses every *.toml in dir within fsys.
-func loadFS(fsys fs.FS, dir string) (*Set, error) {
+func loadFS(fsys fs.FS, dir string) (*Set, map[string]string, error) {
 	entries, err := fs.ReadDir(fsys, dir)
 	if err != nil {
-		return nil, fmt.Errorf("read manifest dir: %w", err)
+		return nil, nil, fmt.Errorf("read manifest dir: %w", err)
 	}
 	set := &Set{byID: map[string]*Manifest{}}
+	sources := make(map[string]string, len(entries))
 	for _, e := range entries {
 		if e.IsDir() {
 			continue
 		}
 		data, err := fs.ReadFile(fsys, dir+"/"+e.Name())
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", e.Name(), err)
+			return nil, nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
-		m, err := Parse(string(data))
+		raw := string(data)
+		m, err := Parse(raw)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", e.Name(), err)
+			return nil, nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
 		if _, dup := set.byID[m.ID]; dup {
-			return nil, fmt.Errorf("%s: duplicate manifest id %q", e.Name(), m.ID)
+			return nil, nil, fmt.Errorf("%s: duplicate manifest id %q", e.Name(), m.ID)
 		}
 		set.byID[m.ID] = m
 		set.ids = append(set.ids, m.ID)
+		sources[m.ID] = raw
 	}
 	sort.Strings(set.ids)
-	return set, nil
+	return set, sources, nil
 }

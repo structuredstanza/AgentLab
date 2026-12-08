@@ -1,7 +1,9 @@
 package llmrec
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"log"
 	"os"
 	"strings"
@@ -43,11 +45,36 @@ type ContextMetrics struct {
 	LastMessageBytes       int64
 }
 
+type countingWriter struct{ n int64 }
+
+func (w *countingWriter) Write(p []byte) (int, error) {
+	w.n += int64(len(p))
+	return len(p), nil
+}
+
+func encodedJSONBytes(enc *json.Encoder, cw *countingWriter, v any) int64 {
+	cw.n = 0
+	if err := enc.Encode(v); err != nil || cw.n == 0 {
+		return 0
+	}
+	return cw.n - 1 // Encode appends one trailing newline.
+}
+
 // MeasureContext computes deterministic byte sizes and counts for req without
 // retaining any content. System is split at DynamicBoundary into the cacheable
 // static prefix and the per-request dynamic tail; each side is measured the way
 // norma joins the segments (trim, drop empties, join with "\n\n").
 func MeasureContext(req llm.CompletionRequest) ContextMetrics {
+	m, _ := measureContext(req, false)
+	return m
+}
+
+// measureContext computes ContextMetrics via streaming JSON encoders so large
+// requests never allocate throwaway json.Marshal buffers. When captureMessages
+// is true and req.Messages is non-empty, it also returns the encoded JSON array
+// for req.Messages so serializeRequestWithContext can reuse it without
+// re-marshaling the conversation history.
+func measureContext(req llm.CompletionRequest, captureMessages bool) (ContextMetrics, json.RawMessage) {
 	var m ContextMetrics
 
 	if len(req.System) > 0 {
@@ -60,18 +87,35 @@ func MeasureContext(req llm.CompletionRequest) ContextMetrics {
 		}
 	}
 
+	var cw countingWriter
+	cwEnc := json.NewEncoder(&cw)
+
 	m.ToolCount = len(req.Tools)
 	if len(req.Tools) > 0 {
-		if b, err := json.Marshal(req.Tools); err == nil {
-			m.ToolsBytes = int64(len(b))
-		}
+		m.ToolsBytes = encodedJSONBytes(cwEnc, &cw, req.Tools)
 	}
 
 	m.MessageCount = len(req.Messages)
+	var msgBuf bytes.Buffer
+	var bufEnc *json.Encoder
+	if captureMessages && len(req.Messages) > 0 {
+		bufEnc = json.NewEncoder(&msgBuf)
+		msgBuf.WriteByte('[')
+	}
+
 	for i, msg := range req.Messages {
 		var msgBytes int64
-		if b, err := json.Marshal(msg); err == nil {
-			msgBytes = int64(len(b))
+		if bufEnc != nil {
+			if i > 0 {
+				msgBuf.WriteByte(',')
+			}
+			start := msgBuf.Len()
+			if err := bufEnc.Encode(msg); err == nil && msgBuf.Len() > start {
+				msgBuf.Truncate(msgBuf.Len() - 1) // strip Encode's trailing '\n'
+				msgBytes = int64(msgBuf.Len() - start)
+			}
+		} else {
+			msgBytes = encodedJSONBytes(cwEnc, &cw, msg)
 		}
 		switch msg.Role {
 		case llm.RoleUser:
@@ -86,15 +130,20 @@ func MeasureContext(req llm.CompletionRequest) ContextMetrics {
 		}
 		for _, blk := range msg.Content {
 			if blk.Type == llm.BlockToolResult {
-				if b, err := json.Marshal(blk); err == nil {
-					m.ToolResultBytes += int64(len(b))
-				}
+				m.ToolResultBytes += encodedJSONBytes(cwEnc, &cw, blk)
 			}
 		}
 	}
 
-	return m
+	if bufEnc != nil {
+		msgBuf.WriteByte(']')
+		return m, json.RawMessage(msgBuf.Bytes())
+	}
+	return m, nil
 }
+
+// Keep io referenced in case countingWriter needs io.Writer checks.
+var _ io.Writer = (*countingWriter)(nil)
 
 // joinedSegmentBytes returns the byte length of segs after trimming whitespace
 // from each segment, dropping empty segments, and joining the remaining ones

@@ -81,26 +81,34 @@ type webhookItem struct {
 }
 
 func (webhookChannel) Validate(cfg map[string]any) error {
+	_, err := validateWebhookConfig(cfg)
+	return err
+}
+
+func validateWebhookConfig(cfg map[string]any) (*template.Template, error) {
 	raw := cfgString(cfg, "url")
 	if raw == "" {
-		return errors.New("target URL is missing")
+		return nil, errors.New("target URL is missing")
 	}
 	if err := validateHTTPURL(raw); err != nil {
-		return fmt.Errorf("target URL is invalid: %w", err)
+		return nil, fmt.Errorf("target URL is invalid: %w", err)
 	}
 	if m := strings.ToUpper(cfgString(cfg, "method")); m != "" && m != http.MethodGet && m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch {
-		return fmt.Errorf("unsupported method: %s (choose from GET/POST/PUT/PATCH)", m)
+		return nil, fmt.Errorf("unsupported method: %s (choose from GET/POST/PUT/PATCH)", m)
 	}
-	if tpl := cfgString(cfg, "body_template"); tpl != "" {
-		if _, err := parseWebhookTemplate(tpl); err != nil {
-			return fmt.Errorf("request body template syntax is invalid: %w", err)
+	if tpl := cfgString(cfg, "body_template"); strings.TrimSpace(tpl) != "" {
+		t, err := parseWebhookTemplate(tpl)
+		if err != nil {
+			return nil, fmt.Errorf("request body template syntax is invalid: %w", err)
 		}
+		return t, nil
 	}
-	return nil
+	return nil, nil
 }
 
 func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message) (int, error) {
-	if err := c.Validate(cfg); err != nil {
+	parsedTpl, err := validateWebhookConfig(cfg)
+	if err != nil {
 		return 0, Permanent(err)
 	}
 	method := strings.ToUpper(cfgString(cfg, "method"))
@@ -112,7 +120,7 @@ func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message)
 	// so GET is only suitable for receivers that just trigger a hook when hit.
 	var payload any
 	if method != http.MethodGet {
-		body, err := renderWebhookBody(cfgString(cfg, "body_template"), m)
+		body, err := executeWebhookTemplate(parsedTpl, m)
 		if err != nil {
 			return 0, Permanent(err)
 		}
@@ -148,6 +156,17 @@ func renderWebhookBody(tpl string, m Message) (string, error) {
 	t, err := parseWebhookTemplate(tpl)
 	if err != nil {
 		return "", fmt.Errorf("request body template syntax is invalid: %w", err)
+	}
+	return executeWebhookTemplate(t, m)
+}
+
+func executeWebhookTemplate(t *template.Template, m Message) (string, error) {
+	if t == nil {
+		var err error
+		t, err = parseWebhookTemplate(webhookDefaultTemplate)
+		if err != nil {
+			return "", fmt.Errorf("request body template syntax is invalid: %w", err)
+		}
 	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, newWebhookTemplateData(m)); err != nil {

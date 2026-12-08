@@ -87,9 +87,7 @@ func reportStateCounts(fs []FindingRecord) map[string]int {
 // TaskMarkdown renders the task-close report.
 func TaskMarkdown(in TaskInput) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "# Penetration Test Report: %s\n\n", nz(in.Title, "Unnamed task"))
-	fmt.Fprintf(&b, "- **Task goal**: %s\n", nz(in.Goal, "(not specified)"))
-	fmt.Fprintf(&b, "- **Generated at**: %s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
+	writeReportHeader(&b, in.Title, in.Goal, in.GeneratedAt)
 
 	states := reportStateCounts(in.Findings)
 	verified, failed := 0, 0
@@ -107,36 +105,14 @@ func TaskMarkdown(in TaskInput) string {
 	fmt.Fprintf(&b, "- Report state: final %d, draft %d, stale %d, not generated %d\n",
 		states["final"], states["draft"], states["stale"], states["none"])
 	fmt.Fprintf(&b, "- Coverage entries: **%d**\n", len(in.Coverage))
-	types := make([]string, 0, len(in.AssetCounts))
-	for t := range in.AssetCounts {
-		types = append(types, t)
-	}
-	sort.Strings(types)
-	if len(types) > 0 {
+	if len(in.AssetCounts) > 0 {
 		b.WriteString("- Assets: ")
-		for i, t := range types {
-			if i > 0 {
-				b.WriteString(", ")
-			}
-			fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
-		}
+		writeAssetCounts(&b, in.AssetCounts)
 		b.WriteString("\n")
 	}
 	b.WriteString("\n")
 
-	fmt.Fprintf(&b, "## Coverage\n\n")
-	switch {
-	case in.Uncovered == nil:
-		b.WriteString("_Coverage could not be determined: the in-scope asset graph could not be built, so this report makes no claim that the scope was covered._\n\n")
-	case len(in.Uncovered) == 0:
-		b.WriteString("_Every in-scope asset had recorded exploration activity._\n\n")
-	default:
-		fmt.Fprintf(&b, "**%d in-scope asset(s) had no recorded exploration activity.** No finding is claimed for them; treat them as untested, not as clean.\n\n", len(in.Uncovered))
-		for _, a := range in.Uncovered {
-			fmt.Fprintf(&b, "- `%s` %s\n", nz(a.Kind, "asset"), a.Label)
-		}
-		b.WriteString("\n")
-	}
+	writeUncoveredSection(&b, in.Uncovered)
 	if len(in.Coverage) == 0 {
 		b.WriteString("_No coverage entries were recorded: the techniques attempted are unknown, not absent._\n\n")
 	} else {
@@ -153,7 +129,7 @@ func TaskMarkdown(in TaskInput) string {
 		b.WriteString("_No vulnerabilities were confirmed this time._\n\n")
 	} else {
 		fs := append([]FindingRecord(nil), in.Findings...)
-		sort.SliceStable(fs, func(i, j int) bool { return sevRankOf(fs[i].Severity) < sevRankOf(fs[j].Severity) })
+		sort.SliceStable(fs, func(i, j int) bool { return rankSeverity(fs[i].Severity) < rankSeverity(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")),
 				nz(f.Name, nz(f.VulnClass, "Unclassified")))

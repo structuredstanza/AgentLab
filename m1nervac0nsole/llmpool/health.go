@@ -120,8 +120,8 @@ func (r *Registry) Get(id int64) State {
 	return State{}
 }
 
-// IsOpen reports whether a profile is in its cooling-off window.
-func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
+// isOpen reports whether a profile is in its cooling-off window.
+func (r *Registry) isOpen(id int64) bool { return r.Get(id).Open() }
 
 // TryAcquire checks whether a profile should be skipped and, for a half-open
 // profile whose cooling-off window just elapsed, grants a single-flight probe

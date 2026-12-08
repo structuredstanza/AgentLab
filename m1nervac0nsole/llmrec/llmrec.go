@@ -243,9 +243,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	recordBodies := r.enabled == nil || r.enabled()
 	start := time.Now()
 	telemetry := r.pg != nil && ContextTelemetryEnabled()
-	var metrics ContextMetrics
+	var (
+		metrics  ContextMetrics
+		msgsJSON json.RawMessage
+	)
 	if telemetry {
-		metrics = MeasureContext(req)
+		metrics, msgsJSON = measureContext(req, recordBodies)
 	}
 	session := transcript.SessionIDFrom(ctx)
 	parsedID, worker := parseSession(session)
@@ -268,7 +271,7 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	reqBody := ""
 	var capt *Capture
 	if recordBodies {
-		reqBody = r.serializeRequestWithContext(ctx, req)
+		reqBody = r.serializeRequestWithContext(ctx, req, msgsJSON)
 		ctx, capt = NewCaptureWithSpill(ctx, r.effectiveSpillDir())
 	}
 
@@ -375,18 +378,27 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		taskID = parsedID
 	}
 
+	telemetry := r.pg != nil && ContextTelemetryEnabled()
+	var (
+		metrics  ContextMetrics
+		msgsJSON json.RawMessage
+	)
+	if telemetry {
+		metrics, msgsJSON = measureContext(req, recordBodies)
+	}
+
 	reqBody := ""
 	var capt *Capture
 	if recordBodies {
-		reqBody = r.serializeRequestWithContext(ctx, req)
+		reqBody = r.serializeRequestWithContext(ctx, req, msgsJSON)
 		ctx, capt = NewCaptureWithSpill(ctx, r.effectiveSpillDir())
 	}
 
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
 	status := callStatus(ctx, stopReason, err)
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-	if r.pg != nil && ContextTelemetryEnabled() {
-		r.recordContext(taskID, worker, MeasureContext(req), usage, status)
+	if telemetry {
+		r.recordContext(taskID, worker, metrics, usage, status)
 	}
 	if recordBodies {
 		r.record(ctx, session, taskID, worker, reqBody, capt, start, msg, msg.Text(), thinkingText(msg), usage, stopReason, err, status)
@@ -627,10 +639,14 @@ func serializeResponse(response llm.Message, text, thinking string, usage llm.Us
 	return body
 }
 
-func (r *Recorder) serializeRequestWithContext(ctx context.Context, req llm.CompletionRequest) string {
+func (r *Recorder) serializeRequestWithContext(ctx context.Context, req llm.CompletionRequest, msgsJSON json.RawMessage) string {
+	var messages any = req.Messages
+	if len(msgsJSON) > 0 {
+		messages = msgsJSON
+	}
 	m := map[string]any{
 		"system":     req.System,
-		"messages":   req.Messages,
+		"messages":   messages,
 		"max_tokens": req.MaxTokens,
 	}
 	if handoff, ok := HandoffMetadataFrom(ctx); ok && handoff.ToModel != "" {

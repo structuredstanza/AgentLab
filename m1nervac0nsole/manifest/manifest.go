@@ -118,6 +118,8 @@ type Emit struct {
 
 	Targets []EmitTarget `toml:"targets"`
 	Facts   []EmitFact   `toml:"facts"`
+
+	compiledRE *regexp.Regexp
 }
 
 // Manifest is one tool.
@@ -287,9 +289,11 @@ func (m *Manifest) validate() error {
 		if strings.TrimSpace(m.Emit.Pattern) == "" {
 			return fmt.Errorf("%s: emit.pattern is required for parser=regex", m.ID)
 		}
-		if _, err := regexp.Compile(m.Emit.Pattern); err != nil {
+		re, err := regexp.Compile(m.Emit.Pattern)
+		if err != nil {
 			return fmt.Errorf("%s: invalid emit.pattern: %w", m.ID, err)
 		}
+		m.Emit.compiledRE = re
 	}
 	for name, p := range m.Params {
 		switch p.Type {

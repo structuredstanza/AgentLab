@@ -112,13 +112,15 @@ func taskEmitFromCtx(ctx context.Context) func(db.Activity) {
 	return f
 }
 
-// compiledRule is an InterceptRule with the regex pre-compiled (nil for string rules).
-// bad marks a deny or ask rule whose pattern does not compile: it must block
-// (and ask for a person's review) rather than silently stop enforcing.
+// compiledRule is an InterceptRule with the regex and config digest pre-compiled
+// (re is nil for string rules). bad marks a deny or ask rule whose pattern does
+// not compile: it must block (and ask for a person's review) rather than
+// silently stop enforcing.
 type compiledRule struct {
 	db.InterceptRule
-	re  *regexp.Regexp
-	bad bool
+	re           *regexp.Regexp
+	bad          bool
+	configDigest string
 }
 
 // pendingManager tracks in-flight "ask" requests via per-request channels.
@@ -317,6 +319,8 @@ func (i *Interceptor) loadLocked() error {
 				cr.re = re
 			}
 		}
+		configJSON, _ := json.Marshal(cr.InterceptRule)
+		cr.configDigest = digestInput(configJSON)
 		out = append(out, cr)
 	}
 	i.cached = out
@@ -513,20 +517,45 @@ type JudgeConfig struct {
 }
 
 // judgeConfig reads the judge configuration from settings, applying defaults for
-// missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
-// follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
+// missing/invalid keys. Read fresh via a single settings query on each fallback
+// judgement — freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
+	settings := i.loadJudgeSettings()
+	return judgeConfigFromSettings(settings)
+}
+
+func (i *Interceptor) loadJudgeSettings() map[string]string {
+	out := make(map[string]string, 8)
+	if i.db == nil {
+		return out
+	}
+	rows, err := i.db.Query(`SELECT key, value FROM settings WHERE key LIKE 'llm\_judge\_%' ESCAPE '\'`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, v string
+		if rows.Scan(&k, &v) == nil {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func judgeConfigFromSettings(settings map[string]string) JudgeConfig {
+	enabled := settings[settingJudgeEnabled]
 	c := JudgeConfig{
-		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
-		Mode:              i.judgeMode(),
-		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
-		TimeoutSeconds:    i.getSettingInt(settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
-		FailAction:        i.getSettingChoice(settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
-		AskTimeoutSeconds: i.getSettingInt(settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
-		AskTimeoutAction:  i.getSettingChoice(settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
+		Enabled:           enabled == "true" || enabled == "1",
+		Mode:              judgeModeFrom(settings),
+		ProfileID:         int64(settingIntFrom(settings, settingJudgeProfileID, 0)),
+		TimeoutSeconds:    settingIntFrom(settings, settingJudgeTimeoutSecs, defaultJudgeTimeoutSecs),
+		FailAction:        settingChoiceFrom(settings, settingJudgeFailAction, defaultJudgeFailAction, "allow", "ask", "deny"),
+		AskTimeoutSeconds: settingIntFrom(settings, settingJudgeAskTimeoutSecs, defaultJudgeAskTimeoutSecs),
+		AskTimeoutAction:  settingChoiceFrom(settings, settingJudgeAskTimeoutAction, defaultJudgeAskTimeoutAction, "allow", "deny"),
 	}
 	// Prompt: stored value if non-empty, else the built-in template.
-	if v, ok, _ := i.db.GetSetting(settingJudgePrompt); ok && strings.TrimSpace(v) != "" {
+	if v, ok := settings[settingJudgePrompt]; ok && strings.TrimSpace(v) != "" {
 		c.Prompt = v
 	} else {
 		c.Prompt = DefaultJudgePrompt
@@ -540,11 +569,11 @@ func (i *Interceptor) judgeConfig() JudgeConfig {
 	return c
 }
 
-// judgeMode resolves the judge mode. A stored closed|freeform wins. Without one,
+// judgeModeFrom resolves the judge mode. A stored closed|freeform wins. Without one,
 // an install that already configured the judge keeps the behavior it had
 // (freeform); an untouched install gets the new default, closed.
-func (i *Interceptor) judgeMode() string {
-	if v, ok, err := i.db.GetSetting(settingJudgeMode); err == nil && ok {
+func judgeModeFrom(settings map[string]string) string {
+	if v, ok := settings[settingJudgeMode]; ok {
 		v = strings.TrimSpace(v)
 		if v == JudgeModeClosed || v == JudgeModeFreeform {
 			return v
@@ -554,16 +583,16 @@ func (i *Interceptor) judgeMode() string {
 		settingJudgeEnabled, settingJudgeProfileID, settingJudgePrompt, settingJudgeTimeoutSecs,
 		settingJudgeFailAction, settingJudgeAskTimeoutSecs, settingJudgeAskTimeoutAction,
 	} {
-		if _, ok, err := i.db.GetSetting(key); err == nil && ok {
+		if _, ok := settings[key]; ok {
 			return JudgeModeFreeform
 		}
 	}
 	return JudgeModeClosed
 }
 
-func (i *Interceptor) getSettingInt(key string, def int) int {
-	v, ok, err := i.db.GetSetting(key)
-	if err != nil || !ok {
+func settingIntFrom(settings map[string]string, key string, def int) int {
+	v, ok := settings[key]
+	if !ok {
 		return def
 	}
 	n, err := strconv.Atoi(strings.TrimSpace(v))
@@ -573,9 +602,9 @@ func (i *Interceptor) getSettingInt(key string, def int) int {
 	return n
 }
 
-func (i *Interceptor) getSettingChoice(key, def string, allowed ...string) string {
-	v, ok, err := i.db.GetSetting(key)
-	if err != nil || !ok {
+func settingChoiceFrom(settings map[string]string, key, def string, allowed ...string) string {
+	v, ok := settings[key]
+	if !ok {
 		return def
 	}
 	v = strings.TrimSpace(v)
@@ -599,7 +628,7 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	// Resolved before any write, which would make this look like a configured install.
 	mode := c.Mode
 	if mode != JudgeModeClosed && mode != JudgeModeFreeform {
-		mode = i.judgeMode()
+		mode = judgeModeFrom(i.loadJudgeSettings())
 	}
 	if err := i.db.SetBool(settingJudgeEnabled, c.Enabled); err != nil {
 		return err
@@ -643,6 +672,9 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // Ask verdicts carry the human-approval timeout so the existing HandleAsk
 // consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	if i == nil || i.db == nil || !i.db.GetBool(settingJudgeEnabled, false) {
+		return Decision{}, false
+	}
 	cfg := i.judgeConfig()
 	i.mu.RLock()
 	rv, cp := i.reviewer, i.completer
@@ -742,17 +774,22 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 		}, true
 	}
 	var packAllow *Decision
+	var scratch matchScratch
 	for _, r := range rules {
-		if !ruleMatches(r, toolName, input) {
+		if !ruleMatchesWithScratch(r, toolName, input, &scratch) {
 			continue
 		}
 		msg := r.Message
 		if msg == "" {
 			msg = defaultMessage(r.Action, r.Name)
 		}
-		configJSON, _ := json.Marshal(r.InterceptRule)
+		digest := r.configDigest
+		if digest == "" {
+			configJSON, _ := json.Marshal(r.InterceptRule)
+			digest = digestInput(configJSON)
+		}
 		dec := Decision{
-			RuleName: r.Name, ConfigDigest: digestInput(configJSON),
+			RuleName: r.Name, ConfigDigest: digest,
 			Action:         r.Action,
 			Message:        msg,
 			RuleID:         r.ID,
@@ -793,7 +830,46 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	return Decision{}, false
 }
 
+type matchScratch struct {
+	inputStr      string
+	hasInputStr   bool
+	decodedLeaves []string
+	hasLeaves     bool
+	bashDecoded   string
+	bashState     bashDecodeState
+	hasBash       bool
+}
+
+func (s *matchScratch) rawText(input []byte) string {
+	if !s.hasInputStr {
+		s.inputStr = string(input)
+		s.hasInputStr = true
+	}
+	return s.inputStr
+}
+
+func (s *matchScratch) leaves(input []byte) []string {
+	if !s.hasLeaves {
+		s.decodedLeaves = decodedInputText(input)
+		s.hasLeaves = true
+	}
+	return s.decodedLeaves
+}
+
+func (s *matchScratch) bash(toolName string, input []byte) (string, bashDecodeState) {
+	if !s.hasBash {
+		s.bashDecoded, s.bashState = bashDecodedInput(toolName, input)
+		s.hasBash = true
+	}
+	return s.bashDecoded, s.bashState
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	var scratch matchScratch
+	return ruleMatchesWithScratch(r, toolName, input, &scratch)
+}
+
+func ruleMatchesWithScratch(r compiledRule, toolName string, input []byte, scratch *matchScratch) bool {
 	if r.bad {
 		return true
 	}
@@ -806,7 +882,7 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		// escape: `{"command":"\u0072m -rf /"}` decodes to `rm -rf /` and runs
 		// while no deny rule matches. Match the raw envelope and every decoded
 		// string leaf.
-		if r.matchesText(string(input)) {
+		if r.matchesText(scratch.rawText(input)) {
 			return true
 		}
 		// A pack allow is matched against the call as written only: decoding a
@@ -815,7 +891,7 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		if r.Pack != "" && r.Action == "allow" {
 			return false
 		}
-		for _, leaf := range decodedInputText(input) {
+		for _, leaf := range scratch.leaves(input) {
 			if r.matchesText(leaf) {
 				return true
 			}
@@ -829,7 +905,7 @@ func ruleMatches(r compiledRule, toolName string, input []byte) bool {
 		if r.Action != "deny" && r.Action != "ask" {
 			return false
 		}
-		decoded, state := bashDecodedInput(toolName, input)
+		decoded, state := scratch.bash(toolName, input)
 		switch state {
 		case bashDecoded:
 			return r.matchesText(decoded)

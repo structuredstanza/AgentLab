@@ -251,7 +251,7 @@ func RequireSession(ctx context.Context) (netpolicy.Session, error) { return req
 // LaneSetter is a client that can replace the direct lane of a live session.
 // It is a separate seam, like FDRunner, so a Client implementation that never
 // carries a lane stays valid.
-type LaneSetter interface {
+type laneSetter interface {
 	SetDirectLane(ctx context.Context, s netpolicy.Session, lane *DirectLane) error
 }
 
@@ -262,7 +262,7 @@ type LaneSetter interface {
 // retaining stale authority; an absent/down interface returns an error matching
 // ErrEgressUnavailable. A client that cannot carry a lane is a capability error.
 func SetDirectLane(ctx context.Context, c Client, s netpolicy.Session, lane *DirectLane) error {
-	l, ok := c.(LaneSetter)
+	l, ok := c.(laneSetter)
 	if !ok {
 		return &CapabilityError{Missing: []string{"direct-lane"}, Detail: "the installed client cannot set a direct lane"}
 	}

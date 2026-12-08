@@ -120,7 +120,7 @@ func TestHardFailureTripsBreakerImmediately(t *testing.T) {
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
 
 	_, _ = drain(p.Stream(context.Background(), llm.CompletionRequest{}))
-	if !reg.IsOpen(1) {
+	if !reg.isOpen(1) {
 		t.Fatal("402 should have tripped the breaker on the first failure")
 	}
 	_, _ = drain(p.Stream(context.Background(), llm.CompletionRequest{}))
@@ -144,7 +144,7 @@ func TestSoftFailureNeedsRepeats(t *testing.T) {
 	if !reg.Trip(1, "429", false) {
 		t.Fatalf("should trip on failure #%d", softTripAfter)
 	}
-	if !reg.IsOpen(1) {
+	if !reg.isOpen(1) {
 		t.Fatal("breaker should be open")
 	}
 }
@@ -375,7 +375,7 @@ func TestNewEmptyChainIsNil(t *testing.T) {
 func TestExpiredWindowIsClosed(t *testing.T) {
 	reg := NewRegistry(nil, nil)
 	reg.Restore(1, State{Trips: 1, OpenUntil: time.Now().Add(-time.Second)})
-	if reg.IsOpen(1) {
+	if reg.isOpen(1) {
 		t.Fatal("expired window should read as closed")
 	}
 }

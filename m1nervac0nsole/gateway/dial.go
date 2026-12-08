@@ -52,7 +52,7 @@ func (t *Transport) Dial(ctx context.Context, connCtx *mproxy.ConnContext, req *
 		return nil, &mproxy.OriginError{Stage: netpolicy.StageDial, Status: http.StatusBadGateway, Reason: err.Error()}
 	}
 
-	key := connCtx.Id().String()
+	key := [16]byte(connCtx.Id())
 	t.putState(connCtx, &connState{session: s, authority: d.Host, port: d.Port, addrs: addrs, recorded: recorded})
 	// The proxy closes the origin connection when the client connection ends;
 	// dropping the state there keeps the map bounded by live connections.

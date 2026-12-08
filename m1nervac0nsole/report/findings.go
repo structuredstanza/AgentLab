@@ -17,11 +17,10 @@ import (
 // Renders as individual Markdown or as CSV. JSON is serialized directly into a DTO by the server layer,
 // it is not handled here.
 
-// sevRankOf ranks a severity for sorting. The comparison is case-insensitive:
-// a stored "High" must not take the zero value of a missing map key and sort as
-// "critical".
+// sevRankOf ranks a severity for sorting, delegating to rankSeverity so unknown
+// or padded values sort after every known severity rather than as critical.
 func sevRankOf(severity string) int {
-	return sevRank[strings.ToLower(severity)]
+	return rankSeverity(severity)
 }
 
 // sortFindingsForExport sorts by severity in descending order, then by time in reverse order. This is the same as the grouping in the summary report.
