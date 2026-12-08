@@ -72,11 +72,15 @@ A future Loop C PR is acceptable only with:
   calls, skill misses, wall time.
 - `M1NERVAC0NSOLE_RSI_LESSONS=off|shadow|inject` (PR #104, default `off`)
   extracts evidence-gated lessons from terminal tasks as `candidate` rows and,
-  in `inject` mode, appends a code-owned data-not-instructions block after the
-  planner and worker system prompts. Selection is adopted-only
-  (`TaskLessonsAdopted`); extraction never adopts. `PATCH /api/lessons/{id}` is
-  the owner gate between `candidate`, `adopted` and `retired`, and usage is
-  logged in both shadow and inject modes.
+  in `inject` mode, appends a code-owned data-not-instructions block.
+  **Prompt-cache prefix invariance**: because `frameLessonsBlock` and memory
+  data envelopes carry per-assembly random nonces (`agent/data_envelope.go`),
+  they must be placed *after* `DynamicBoundary` (or in user input), never
+  inside the static system prefix ahead of `DynamicBoundary`, so consecutive
+  `Plan()` and `Worker.execute()` calls keep their provider KV cache hits.
+  Selection is adopted-only (`TaskLessonsAdopted`); extraction never adopts.
+  `PATCH /api/lessons/{id}` is the owner gate between `candidate`, `adopted`
+  and `retired`, and usage is logged in both shadow and inject modes.
 - `GET /api/skill-gaps` (PR #106) turns the existing miss ledger into a
   capability backlog.
 - At task close `DraftKnowledgeFromFindings` turns confirmed findings into

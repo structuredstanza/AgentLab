@@ -28,16 +28,14 @@ Standard library only; does not connect to the network. Run: `python3 -I scripts
 """
 import os
 import re
-import subprocess
-import urllib.parse
 import sys
 import unicodedata
+import urllib.parse
 from collections import defaultdict
 
-# A link in [text](path) that is not an image (`![...]`). The path runs up to the first space (excluding the title "...").
-MD_LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)")
-# ![alt](path) image link.
-MD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from md_inventory import MD_IMAGE, MD_LINK, iter_non_fenced_lines, tracked_markdown_files
+
 # <img ... src="path" ...> HTML image.
 HTML_IMAGE = re.compile(r"<img[^>]*\bsrc=[\"']([^\"']+)[\"']", re.IGNORECASE)
 
@@ -90,57 +88,23 @@ def heading_slugs(root: str, md: str) -> set:
     """
     slugs = set()
     counts = defaultdict(int)
-    in_fence = False
-    with open(os.path.join(root, md), encoding="utf-8", errors="ignore") as fh:
-        for line in fh:
-            stripped = line.lstrip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            match = ATX_HEADING.match(line.rstrip("\n"))
-            if not match:
-                continue
-            raw = match.group(2)
-            raw = MD_INLINE_LINK.sub(r"\1", raw)
-            raw = raw.replace("`", "").replace("*", "").replace("_", "")
-            base = slugify(raw)
-            seen = counts[base]
-            counts[base] += 1
-            slugs.add(base if seen == 0 else f"{base}-{seen}")
+    for _, line in iter_non_fenced_lines(os.path.join(root, md)):
+        match = ATX_HEADING.match(line.rstrip("\n"))
+        if not match:
+            continue
+        raw = match.group(2)
+        raw = MD_INLINE_LINK.sub(r"\1", raw)
+        raw = raw.replace("`", "").replace("*", "").replace("_", "")
+        base = slugify(raw)
+        seen = counts[base]
+        counts[base] += 1
+        slugs.add(base if seen == 0 else f"{base}-{seen}")
     return slugs
-
-
-# Scan scope: the module, the two root docs and the repository templates. The
-# root is the git root so relative links resolve from where they are authored.
-MODULE = "m1nervac0nsole/"
-ROOT_DOCS = ("README.md", "AGENTS.md")
-
-
-def in_scope(path: str) -> bool:
-    return path.startswith(MODULE) or path in ROOT_DOCS or path.startswith(".github/")
 
 
 def main() -> int:
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    try:
-        tracked = {p for p in subprocess.check_output(
-            ["git", "ls-files", "."], cwd=root, text=True).splitlines() if in_scope(p)}
-        deleted = {p for p in subprocess.check_output(
-            ["git", "ls-files", "--deleted", "."], cwd=root, text=True).splitlines() if in_scope(p)}
-    except Exception:
-        tracked = set()
-        for dirpath, _, filenames in os.walk(root):
-            if "/.git" in dirpath or "/node_modules" in dirpath:
-                continue
-            for f in filenames:
-                rel = os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/")
-                tracked.add(rel)
-        deleted = set()
-    for path in sorted(p for p in deleted if p.endswith(".md")):
-        print(f"note: tracked but deleted from worktree, not scanned: {path}", file=sys.stderr)
-    md_files = sorted(f for f in tracked - deleted if f.endswith(".md"))
+    md_files = tracked_markdown_files(root)
 
     slug_cache: dict = {}
 
@@ -154,17 +118,8 @@ def main() -> int:
     broken_files = []
     broken_anchors = []
     for md in md_files:
-        with open(os.path.join(root, md), encoding="utf-8", errors="ignore") as fh:
-            lines = fh.readlines()
         base_dir = os.path.dirname(md)
-        in_fence = False
-        for lineno, line in enumerate(lines, 1):
-            stripped = line.lstrip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
+        for lineno, line in iter_non_fenced_lines(os.path.join(root, md)):
             for pattern in (MD_LINK, MD_IMAGE, HTML_IMAGE):
                 for match in pattern.finditer(line):
                     target = match.group(1).strip()

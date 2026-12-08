@@ -82,7 +82,7 @@ Direct traffic has no gateway masking or HTTP recording. Preserve execution arti
 | --- | --- |
 | [`m1nervac0nsole/`](m1nervac0nsole/) | Console application, backend packages, frontend, agent tools and application documentation |
 | [`lab`](lab) | Host CLI for the optional research VM (builds, asset/binary staleness, lifecycle, exports, pruning) |
-| [`deployment/`](deployment/) | Guest image (`Dockerfile`, `Dockerfile.toolchain`, `image-capabilities.txt`), VM spec (`sandbox.yaml`), guest supervision/export (`guest-start.py`, `guest-export.py`), host provider proxy (`cliproxy/`, `build-cliproxy.sh`, `m1nervac0nsole-cliproxy.service`), trace/DPO export (`export_traces.py`), verification gates (`verify_capture.py`, `verify_completeness.py`, `verify_learning.py`), fixtures, extension capture tests (`test_extension_capture.mjs`) and the scheduled export units (`agentlab-export.service`, `agentlab-export.timer`) |
+| [`deployment/`](deployment/) | Guest image (`Dockerfile`, `image-capabilities.txt`), VM spec (`sandbox.yaml`), guest supervision/export (`guest-start.py`, `guest-export.py`), host provider proxy (`cliproxy/`, `build-cliproxy.sh`, `m1nervac0nsole-cliproxy.service`), trace/DPO export (`export_traces.py`), verification gates (`verify_capture.py`, `verify_completeness.py`, `verify_learning.py`), fixtures, extension capture tests (`test_extension_capture.mjs`) and the scheduled export units (`agentlab-export.service`, `agentlab-export.timer`) |
 | [`tests/`](tests/) | Umbrella runner (`tests/run.sh`) and Python suites (`tests/python/`) |
 | [`.github/workflows/`](.github/workflows/) | CI workflows |
 
@@ -204,7 +204,7 @@ From the repository root, [`tests/run.sh`](tests/run.sh) runs all or selected su
 
 - **Go (`go`)**: `go vet ./...` and serial `go test -p 1 ./...` inside `m1nervac0nsole/`. Database-backed Go tests silently skip without `M1NERVAC0NSOLE_PG_DSN`; use a disposable test database, never a live engagement database.
 - **Provider proxy (`proxy`)**: `deployment/cliproxy/run-tests.sh`.
-- **Python (`python`)**: 7 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_install_sh.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 266 tests).
+- **Python (`python`)**: 7 stdlib `unittest` suites under `tests/python/` (`test_lab.py`, `test_guest_start.py`, `test_export_traces.py`, `test_install_sh.py`, `test_verify_capture.py`, `test_verify_completeness.py`, `test_verify_learning.py` — 270 tests) plus benchmark script suites under `m1nervac0nsole/scripts/benchmark/` (17 tests).
 - **Web (`web`)**: Vitest suite under `m1nervac0nsole/web/tests/` (188 tests across 48 files).
 
 ## Contributing and security

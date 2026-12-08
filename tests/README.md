@@ -6,7 +6,7 @@
 tests/run.sh            # all (go, proxy, python, web)
 tests/run.sh go         # m1nervac0nsole Go vet + tests (-p 1)
 tests/run.sh proxy      # host provider-proxy tests (deployment/cliproxy/run-tests.sh)
-tests/run.sh python     # deployment/lab/verification suites (stdlib unittest, 266 tests)
+tests/run.sh python     # deployment/lab/verification + benchmark suites (stdlib unittest, 287 tests)
 tests/run.sh web        # Next.js UI (Vitest, 48 test files)
 ```
 
@@ -81,19 +81,23 @@ Fixtures for the manifest goldens live in `m1nervac0nsole/tests/go/manifest/test
 | `cmd/m1nervac0nsole/` | 2 | 3 |
 | `nativeproxy/` | 1 | 1 |
 
-### `tests/python/` -- stdlib `unittest` suites (266 tests total)
+### `tests/python/` -- stdlib `unittest` suites (270 tests total)
 
 Run with `tests/run.sh python` or `python3 -m unittest discover -s tests/python -p 'test_*.py'`. All seven suites synthesize fixtures in temporary directories and touch no live deployment state.
 
 | File | Tests | What it covers |
 |---|---|---|
-| [`test_export_traces.py`](python/test_export_traces.py) | 97 | Trace export: legacy/SDK/native v2 parsing, spill recovery, tool schema & history checks, reasoning provenance & sidecar, hardened redaction, split OpenAI deltas, atomic `.tmp` staging, DPO/ORPO contrastive pairs (`--pairs`), replay caps & `replay_manifest.json` |
-| [`test_lab.py`](python/test_lab.py) | 79 | Host control plane: tar archive safety, native proxy unit rendering/migration, shared-state VM guard, split `guest_dist_stale` / `dist_assets_stale` freshness, `image-build --load`, guarded `restart`, `export-timer`, `resize-state`, stream rotation, `export` flags (`--pairs`, `--if-due`, `--verify-learning`, auto `spill_dir`), key-material export exclusion, `prune`, failed-export cleanup, `host-events`, `execute()` hardening |
-| [`test_guest_start.py`](python/test_guest_start.py) | 44 | Guest supervisor: atomic `SKILL_MANIFEST` sync (`sync_skills`), cleanup on diagnostics failure, OpenVPN supervision, `app_env` allowlist (`M1NERVAC0NSOLE_LLM_SPILL_DIR`, `NORMA_RIPGREP_NO_INSTALL`), capture ring sizing & reserve floor, `execbox` serve/probe gate, `sample_resources` |
+| [`test_export_traces.py`](python/test_export_traces.py) | 98 | Trace export: legacy/SDK/native v2 parsing, spill recovery, tool schema & history checks, reasoning provenance & sidecar, hardened redaction, split OpenAI deltas, atomic `.tmp` staging, DPO/ORPO contrastive pairs (`--pairs`), streaming `train.jsonl` without replay caps, replay caps & `replay_manifest.json` |
+| [`test_lab.py`](python/test_lab.py) | 81 | Host control plane: tar archive safety, native proxy unit rendering/migration, shared-state VM guard, split `guest_dist_stale` / `dist_assets_stale` freshness, `image-build --load`, guarded `restart`, `export-timer`, `resize-state`, stream rotation, `export` flags (`--pairs`, `--if-due`, `--verify-learning`, auto `spill_dir`), key-material export exclusion, `prune`, failed-export cleanup, `host-events`, `execute()` hardening |
+| [`test_guest_start.py`](python/test_guest_start.py) | 46 | Guest supervisor: atomic `SKILL_MANIFEST` sync (`sync_skills`), cleanup on diagnostics failure, OpenVPN supervision, `app_env` allowlist (`M1NERVAC0NSOLE_LLM_SPILL_DIR`, `NORMA_RIPGREP_NO_INSTALL`), capture ring sizing & reserve floor, `execbox` serve/probe gate, `sample_resources` |
 | [`test_verify_completeness.py`](python/test_verify_completeness.py) | 21 | Tier-1 completeness verifier: exit codes, keylog check mapping, byte completeness across `plain`/`sse`/`big`/`ws` and `collected`/`retained`/`exported`/`consumed`, WebSocket frame/close transcript checks, ungranted-port refusal, credential isolation |
 | [`test_verify_capture.py`](python/test_verify_capture.py) | 15 | Tier-2 live-guest capture verifier: prerequisite checks (`tshark`, login, settings, marker), default loopback `403` policy refusal vs `--task-id` `200`/`blocked`, `refusal not recorded` failure, export integrity assertions |
 | [`test_install_sh.py`](python/test_install_sh.py) | 5 | `install.sh` config escaping: script parse, env round-trip with shell-metacharacter passwords, JSON/sed-safe values, numeric port validation |
 | [`test_verify_learning.py`](python/test_verify_learning.py) | 5 | Tier-3 learning eval gate: prerequisite exit `2`, full verified gate (`train.jsonl`, `pairs.jsonl`, `replay_manifest.json`, knowledge, metrics), secret leak/invalid tool JSON/provenance checks, target identifier & prompt-injection checks, replay dominance & metric regression checks |
+
+### `m1nervac0nsole/scripts/benchmark/` -- stdlib `unittest` suites (17 tests total)
+
+Run via `tests/run.sh python` or `python3 -m unittest discover -s m1nervac0nsole/scripts/benchmark -p 'test_*.py'`. Covers `drost.py` (`test_drost.py`, 12 tests) and `run_bench.py` auth (`test_run_bench.py`, 5 tests).
 
 ### `deployment/cliproxy/` -- host provider proxy tests (93 tests across 19 files)
 

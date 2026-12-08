@@ -48,7 +48,7 @@ binding, `report_finding`'s `traffic_refs`, and so on), read the
 
 ### Backend (Go)
 
-If Go is installed locally, run the following from the repository root.
+The Go module and Next.js frontend live inside `m1nervac0nsole/` (the repository root contains `lab`, `deployment/`, `tests/`, `.github/`, and `.pre-commit-config.yaml`). If Go is installed locally, run the following inside `m1nervac0nsole/` (`cd m1nervac0nsole`):
 
 ```bash
 go build ./...
@@ -56,8 +56,7 @@ go vet ./agent/
 go test ./agent/
 ```
 
-If you do not have Go locally, you can verify the same way with Docker. Keeping the module and
-build caches in named volumes makes re-runs faster.
+If you do not have Go locally, you can verify the same way with Docker from `m1nervac0nsole/` (or pass `-v "$PWD/m1nervac0nsole":/src` from the repository root). Keeping the module and build caches in named volumes makes re-runs faster.
 
 ```bash
 docker run --rm -v "$PWD":/src -w /src \
@@ -109,7 +108,7 @@ For web changes, Vitest, the static export (including TypeScript checks), and Bi
 are required merge gates.
 
 ```bash
-cd web
+cd web   # or cd m1nervac0nsole/web from the repository root
 npm ci
 npm run dev          # dev server
 npm run build        # production build
@@ -120,7 +119,7 @@ npm run check:fix    # auto-fix
 ```
 
 If you do not have Node 22 locally, or the installed native dependencies do not
-match your platform, run the three npm gates with Docker. Keeping `node_modules` in a named
+match your platform, run the three npm gates with Docker from `m1nervac0nsole/` (or mount `"$PWD/m1nervac0nsole"` from the repository root). Keeping `node_modules` in a named
 volume avoids clashing with your host's platform binaries (for example `@parcel/watcher` and
 Biome) and makes re-runs faster.
 
@@ -157,10 +156,11 @@ docker compose up -d     # start m1nervac0nsole + postgres → http://localhost:
    in-repo link/image references and document anchor (`#heading`) links are not broken. Anchors
    are built from headings into slugs with the same rule as GitHub and matched, so if you change a
    heading's text without also fixing the anchor links that pointed to it, it is caught here (CI's
-   `docs` workflow enforces the same check as a merge gate). This check is also wired as the
-   `docs` hook in the module root's [`.pre-commit-config.yaml`](.pre-commit-config.yaml), so if
-   you run `pre-commit install` it runs automatically on every commit (it uses only the Python
-   standard library and no network, so it finishes without Docker).
+   `docs` workflow enforces the same check as a merge gate). This check is wired as the
+   `docs` hook in the repository root's [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) (and
+   mirrored in [`m1nervac0nsole/.pre-commit-config.yaml`](.pre-commit-config.yaml)), so if you run
+   `pre-commit install` from the repository root it runs automatically on every commit (it uses only
+   the Python standard library and no network, so it finishes without Docker).
 4. **Open a PR.** Follow the [PR template](../.github/PULL_REQUEST_TEMPLATE.md) for the title and
    description, and write what you changed, why, and how you verified it. If you changed the UI,
    attach screenshots.

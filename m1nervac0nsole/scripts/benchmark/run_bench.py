@@ -361,7 +361,7 @@ def tally(gt_findings, verdicts, scanner_findings, invalid_ids) -> dict:
         "detection_rate": round(rate, 4),
         "detection_rate_wilson95": [round(lo, 4), round(hi, 4)],
         "gate_totals_over_detected": gates,
-        "mean_gate_score_of_6": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
+        "mean_gate_score_of_5": round(sum(gate_scores) / len(gate_scores), 2) if gate_scores else None,
         "discovery_candidates": [{"id": c["id"], "name": c["name"]} for c in candidates],
         "precision_bounds_until_verified": [round(precision_lo, 4), round(precision_hi, 4)],
         "invalid_findings_excluded": invalid_ids,
@@ -397,7 +397,7 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
         lines.append("- analysis gates: not measured (flag-only run, no judge configured)")
     else:
         lines.append(f"- detection: **{result['detected']} / {result['ground_truth_total']}** (rate {result['detection_rate']}, Wilson 95% {result['detection_rate_wilson95']})")
-        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 6: {result['mean_gate_score_of_6']}")
+        lines.append(f"- gate totals over detected: {result['gate_totals_over_detected']}, mean gate score of 5: {result['mean_gate_score_of_5']}")
     lines.append(f"- discovery candidates (findings beyond ground truth, unverified): {len(result['discovery_candidates'])}")
     if verdicts is not None:
         lines.append(f"- precision bounds until candidates verified: {result['precision_bounds_until_verified']}")
@@ -407,7 +407,7 @@ def write_report(out_dir: pathlib.Path, corpus: str, args, task_info, status, fi
             "",
             "## Per ground-truth verdicts",
             "",
-            "| gt | detected | matched | gates (C/K/P) | reason |",
+            "| gt | detected | matched | gates (C/Cl/K/P) | reason |",
             "|---|---|---|---|---|",
         ]
         for v in verdicts:

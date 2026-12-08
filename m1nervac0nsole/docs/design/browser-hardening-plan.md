@@ -1,8 +1,10 @@
 # Browser driver hardening (Plan C follow-up)
 
+> **Historical design record (2026-11-14).** H1-H8 and H10-H12 shipped; H9 and H13 are documented limits. Current browser driver behavior: [`docs/system-reference.md`](../system-reference.md) and [`docs/design/network-layer.md`](network-layer.md).
+
 Companion to `executioner-implementation-plan.md` (Plan C, shipped 2026-11-13). This
-file is the build plan for the defects and gaps found by reading the shipped code
-against the plan's own promises. Nothing here is implemented.
+file is the build plan recorded before implementation for the defects and gaps found by
+reading the shipped code against the plan's own promises.
 
 Paths are under `m1nervac0nsole/`. Every item names the file it changes, the test
 that proves it, and what an operator would observe.

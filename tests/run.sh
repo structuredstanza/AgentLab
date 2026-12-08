@@ -52,6 +52,7 @@ esac
 case "$AREA" in
 all | python)
 	run "python (lab, guest, export)" python3 -m unittest discover -s "$ROOT/tests/python" -p 'test_*.py'
+	run "python (benchmark)" python3 -m unittest discover -s "$ROOT/m1nervac0nsole/scripts/benchmark" -p 'test_*.py'
 	;;
 esac
 

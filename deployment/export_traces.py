@@ -118,9 +118,11 @@ def _private_dir(path: str) -> None:
     os.chmod(path, 0o700)
 
 
-def _open_private(path: str):
+def _open_private(path: str, *, binary: bool = False):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)
+    if binary:
+        return os.fdopen(fd, "wb")
     return os.fdopen(fd, "w", encoding="utf-8", newline="")
 
 
@@ -1195,7 +1197,14 @@ def _native_request_metadata(env: dict[str, Any], term: dict[str, Any], rec: dic
     return {"wire_request": wire, "wire_request_source": source, "wire_thinking_config": thinking}
 
 
-def _parse_native(env_value: Any, raw: str, rec: dict[str, Any]) -> dict[str, Any]:
+def _parse_native(
+    env_value: Any,
+    raw: str,
+    rec: dict[str, Any],
+    *,
+    resp_obj: dict[str, Any] | None = None,
+    raw_req_obj: Any = _ABSENT_PROVIDER_STATE,
+) -> dict[str, Any]:
     """Bind native v2 state, receipt, identity and usage to the recorded database row."""
     env = _native_envelope(env_value)
     term = _native_terminal(raw)
@@ -1230,7 +1239,8 @@ def _parse_native(env_value: Any, raw: str, rec: dict[str, Any]) -> dict[str, An
         raise Reject("native_usage_invalid", "done.usage reasoning_tokens is invalid")
     expected = tuple(usage[k] for k in usage_keys)
     row_usage = tuple(rec.get(k) for k in ("input_tokens", "output_tokens", "cache_read", "cache_write"))
-    body_usage = _json_object(rec, "response_body").get("usage")
+    resp = resp_obj if resp_obj is not None else _json_object(rec, "response_body")
+    body_usage = resp.get("usage")
     body_usage = tuple(body_usage.get(k) for k in usage_keys) if isinstance(body_usage, dict) else ()
     if row_usage != expected or body_usage != expected:
         raise Reject("native_usage_mismatch", "done.usage differs from llm_records counters or response_body.usage")
@@ -1251,8 +1261,10 @@ def _parse_native(env_value: Any, raw: str, rec: dict[str, Any]) -> dict[str, An
     return result
 
 
-def _response_provider_state(rec: dict[str, Any]) -> Any:
+def _response_provider_state(rec: dict[str, Any], resp_obj: dict[str, Any] | None = None) -> Any:
     """Read response_body.provider_state, preserving explicit malformed values for native rejection."""
+    if resp_obj is not None:
+        return resp_obj.get("provider_state", _ABSENT_PROVIDER_STATE)
     value = rec.get("response_body")
     if isinstance(value, str):
         try:
@@ -1264,13 +1276,20 @@ def _response_provider_state(rec: dict[str, Any]) -> Any:
     return value.get("provider_state", _ABSENT_PROVIDER_STATE)
 
 
-def _recover(rec: dict[str, Any], req: dict[str, Any]) -> dict[str, Any]:
+def _recover(
+    rec: dict[str, Any],
+    req: dict[str, Any],
+    *,
+    resp_obj: dict[str, Any] | None = None,
+    bridge: dict[str, Any] | None | object = _ABSENT_PROVIDER_STATE,
+) -> dict[str, Any]:
     """Parsed assistant turn: native NDJSON if response_body carries provider_state."""
     raw = _select_attempt(_as_text(rec.get("raw_response")))
-    env = _response_provider_state(rec)
+    env = _response_provider_state(rec, resp_obj=resp_obj)
     if env is not _ABSENT_PROVIDER_STATE:
-        return _parse_native(env, raw, rec)
-    bridge = _sdk_request(rec)
+        return _parse_native(env, raw, rec, resp_obj=resp_obj)
+    if bridge is _ABSENT_PROVIDER_STATE:
+        bridge = _sdk_request(rec)
     if bridge is not None:
         return _parse_sdk(raw, bridge["provider"])
     return _parse_completion(raw, _history_tool_state(req))
@@ -1551,7 +1570,7 @@ def _json_object(rec: dict[str, Any], key: str) -> dict[str, Any]:
     if isinstance(value, str):
         try:
             value = json.loads(value)
-        except ValueError as e:
+        except (ValueError, RecursionError) as e:
             raise Reject(f"unparseable_{key}", str(e)) from e
     if not isinstance(value, dict):
         raise Reject(f"unparseable_{key}", "not a JSON object")
@@ -1653,18 +1672,25 @@ def _reasoning_view(rec: dict[str, Any], mapping: dict[str, tuple[str, str]], pa
     }
 
 
-def _build_sample(rec: dict[str, Any], mapping: dict[str, tuple[str, str]]) -> dict[str, Any]:
+def _build_sample(
+    rec: dict[str, Any],
+    mapping: dict[str, tuple[str, str]],
+    *,
+    req_obj: dict[str, Any] | None = None,
+    resp_obj: dict[str, Any] | None = None,
+    out_state: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if rec.get("status") == "refused":
         raise Reject("refused", str(rec.get("error") or "provider refused"))
     if rec.get("status") != "ok":
         raise Reject("status_error", str(rec.get("error") or rec.get("status") or "no status"))
-    req = _json_object(rec, "request_body")
-    resp = _json_object(rec, "response_body")
+    req = req_obj if req_obj is not None else _json_object(rec, "request_body")
+    resp = resp_obj if resp_obj is not None else _json_object(rec, "response_body")
     raw = _as_text(rec.get("raw_response"))
     if not raw.strip():
         raise Reject("missing_raw_response", "tool calls are only recoverable from raw_response")
     bridge = _sdk_request(rec)
-    parsed = _recover(rec, req)
+    parsed = _recover(rec, req, resp_obj=resp, bridge=bridge)
     if parsed["stop_reason"] == "refusal":
         raise Reject("refused", "provider reported a refusal")
 
@@ -1681,6 +1707,8 @@ def _build_sample(rec: dict[str, Any], mapping: dict[str, tuple[str, str]]) -> d
         raise Reject("truncated_max_tokens", "response was cut off")
 
     view = _reasoning_view(rec, mapping, parsed)
+    if out_state is not None:
+        out_state["view"] = view
     tools = _sdk_tools(bridge, req) if bridge is not None else _wire_tools(parsed.get("wire_request", _as_text(rec.get("raw_request"))), req)
     history = _sdk_convert_history(bridge["context"]) if bridge is not None else _convert_history(req, _as_text(rec.get("request_body")))
     target: dict[str, Any] = {"role": "assistant", "content": parsed["text"]}
@@ -1823,8 +1851,41 @@ def _task_credential_passwords(raw_dir: str) -> tuple[str, ...]:
 class ShortSecretInSample(Reject):
     pass
 
-def _redact_arguments(value: str, secrets: tuple[str, ...]) -> str:
+
+def _compile_secret_targets(secrets: tuple[str, ...]) -> tuple[tuple[int, tuple[str, ...]], ...]:
+    """Precompute plain, JSON-escaped, Go HTML-escaped, and URL-encoded forms per secret."""
+    compiled: list[tuple[int, tuple[str, ...]]] = []
+    for secret in secrets:
+        if not secret:
+            continue
+        escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
+        go_escaped = (
+            escaped.replace("<", r"\u003c")
+            .replace(">", r"\u003e")
+            .replace("&", r"\u0026")
+            .replace("\u2028", r"\u2028")
+            .replace("\u2029", r"\u2029")
+        )
+        targets = {
+            secret,
+            escaped,
+            go_escaped,
+            json.dumps(secret)[1:-1],
+            urllib.parse.quote(secret, safe=""),
+            urllib.parse.quote_plus(secret),
+        }
+        compiled.append((len(secret), tuple(sorted(targets, key=len, reverse=True))))
+    return tuple(compiled)
+
+
+def _redact_arguments(
+    value: str,
+    secrets: tuple[str, ...],
+    *,
+    _compiled_secrets: tuple[tuple[int, tuple[str, ...]], ...] | None = None,
+) -> str:
     """Redact string spans without rounding numeric JSON argument tokens."""
+    compiled = _compile_secret_targets(secrets) if _compiled_secrets is None else _compiled_secrets
     decoder = json.JSONDecoder()
     edits = []
 
@@ -1853,7 +1914,7 @@ def _redact_arguments(value: str, secrets: tuple[str, ...]) -> str:
                     pos += 1
         parsed, end = decoder.raw_decode(value, pos)
         if isinstance(parsed, str):
-            cleaned = _redact(parsed, key, secrets)
+            cleaned = _redact(parsed, key, secrets, _compiled_secrets=compiled)
             if cleaned != parsed:
                 edits.append((pos, end, json.dumps(cleaned, ensure_ascii=False)))
         return end
@@ -1868,23 +1929,23 @@ def _redact_arguments(value: str, secrets: tuple[str, ...]) -> str:
     return "".join(parts)
 
 
-def _redact(value: Any, key: str = "", secrets: tuple[str, ...] = ()) -> Any:
+def _redact(
+    value: Any,
+    key: str = "",
+    secrets: tuple[str, ...] = (),
+    *,
+    _compiled_secrets: tuple[tuple[int, tuple[str, ...]], ...] | None = None,
+) -> Any:
+    compiled = _compile_secret_targets(secrets) if _compiled_secrets is None else _compiled_secrets
     if isinstance(value, dict):
-        return {k: _redact(v, str(k), secrets) for k, v in value.items()}
+        return {k: _redact(v, str(k), secrets, _compiled_secrets=compiled) for k, v in value.items()}
     if isinstance(value, list):
-        return [_redact(v, key, secrets) for v in value]
+        return [_redact(v, key, secrets, _compiled_secrets=compiled) for v in value]
     if isinstance(value, str):
-        for secret in secrets:
-            if not secret:
-                continue
-            escaped = json.dumps(secret, ensure_ascii=False)[1:-1]
-            go_escaped = (escaped.replace("<", r"\u003c").replace(">", r"\u003e").replace("&", r"\u0026")
-                          .replace("\u2028", r"\u2028").replace("\u2029", r"\u2029"))
-            targets = {secret, escaped, go_escaped, json.dumps(secret)[1:-1],
-                       urllib.parse.quote(secret, safe=""), urllib.parse.quote_plus(secret)}
-            for target in sorted(targets, key=len, reverse=True):
+        for secret_len, targets in compiled:
+            for target in targets:
                 if target in value:
-                    if len(secret) < 4:
+                    if secret_len < 4:
                         raise ShortSecretInSample("short_task_credential_present")
                     value = value.replace(target, "[REDACTED TASK CREDENTIAL]")
         if value and key and _SECRET_KEY.search(key):
@@ -1895,7 +1956,7 @@ def _redact(value: Any, key: str = "", secrets: tuple[str, ...] = ()) -> Any:
             except ValueError:
                 parsed = None
             if isinstance(parsed, (dict, list)):
-                return _redact_arguments(value, secrets)
+                return _redact_arguments(value, secrets, _compiled_secrets=compiled)
         for pat, repl in _SECRET_PATTERNS:
             value = pat.sub(repl, value)
         return value
@@ -1937,14 +1998,23 @@ def _write_lines(out, lines: list[dict[str, Any]]) -> None:
         out.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _reasoning_lines(lineno: int, rec: dict[str, Any] | None, mapping: dict[str, tuple[str, str]], reject: str) -> list[dict[str, Any]]:
+def _reasoning_lines(
+    lineno: int,
+    rec: dict[str, Any] | None,
+    mapping: dict[str, tuple[str, str]],
+    reject: str,
+    *,
+    req_obj: dict[str, Any] | None = None,
+    resp_obj: dict[str, Any] | None = None,
+    view: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """Sidecar lines for one source line. Opaque payloads are digests only, never text."""
     meta = {k: rec.get(k) for k in _SIDECAR_META} if rec is not None else dict.fromkeys(_SIDECAR_META)
     base = {"line": lineno, **meta, "accepted": reject == "", "reject": reject}
-    view = None
-    if rec is not None:
+    if view is None and rec is not None:
         try:
-            parsed = _recover(rec, _json_object(rec, "request_body"))
+            req = req_obj if req_obj is not None else _json_object(rec, "request_body")
+            parsed = _recover(rec, req, resp_obj=resp_obj)
             view = _reasoning_view(rec, mapping, parsed)
         except (Reject, AttributeError, TypeError, KeyError, IndexError, ValueError):
             pass  # unparseable: a single not_recovered line below
@@ -1963,7 +2033,12 @@ def _reasoning_lines(lineno: int, rec: dict[str, Any] | None, mapping: dict[str,
 _SAFE_SPILL_NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
-def _resolve_spilled_raw_response(rec: dict[str, Any], spill_dir: str | None) -> dict[str, Any]:
+def _resolve_spilled_raw_response(
+    rec: dict[str, Any],
+    spill_dir: str | None,
+    *,
+    resp_obj: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Recover untruncated attempt bytes from content-addressed spill files when present."""
     if not spill_dir or not os.path.isdir(spill_dir):
         return rec
@@ -1971,7 +2046,7 @@ def _resolve_spilled_raw_response(rec: dict[str, Any], spill_dir: str | None) ->
     if "[truncated: response body exceeded" not in raw:
         return rec
     try:
-        resp = _json_object(rec, "response_body")
+        resp = resp_obj if resp_obj is not None else _json_object(rec, "response_body")
     except Reject:
         return rec
     spills = resp.get("capture_spills")
@@ -2044,10 +2119,32 @@ def _prompt_digest(messages: list[dict[str, Any]], tools: list[dict[str, Any]] |
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _rejected_candidate_from_record(rec: dict[str, Any], mapping: dict[str, tuple[str, str]], reason: str) -> dict[str, Any] | None:
+def _sample_prompt_digest(
+    sample: dict[str, Any],
+    digest_cache: dict[int, str] | None = None,
+) -> str:
+    if "prompt_digest" in sample and "messages" not in sample:
+        return sample["prompt_digest"]
+    key = id(sample)
+    if digest_cache is not None and key in digest_cache:
+        return digest_cache[key]
+    digest = _prompt_digest(sample["messages"][:-1], sample.get("tools"))
+    if digest_cache is not None:
+        digest_cache[key] = digest
+    return digest
+
+
+def _rejected_candidate_from_record(
+    rec: dict[str, Any],
+    mapping: dict[str, tuple[str, str]],
+    reason: str,
+    *,
+    req_obj: dict[str, Any] | None = None,
+    resp_obj: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """Build a rejected turn candidate when prompt history is valid and an outcome/assistant body exists."""
     try:
-        req = _json_object(rec, "request_body")
+        req = req_obj if req_obj is not None else _json_object(rec, "request_body")
         bridge = _sdk_request(rec)
         history = _sdk_convert_history(bridge["context"]) if bridge is not None else _convert_history(req, _as_text(rec.get("request_body")))
         tools = _sdk_tools(bridge, req) if bridge is not None else _wire_tools(_as_text(rec.get("raw_request")), req)
@@ -2055,7 +2152,7 @@ def _rejected_candidate_from_record(rec: dict[str, Any], mapping: dict[str, tupl
         return None
     assistant_msg: dict[str, Any] | None = None
     try:
-        parsed = _recover(rec, req)
+        parsed = _recover(rec, req, resp_obj=resp_obj, bridge=bridge)
         assistant_msg = {"role": "assistant", "content": parsed.get("text") or ""}
         if parsed.get("thinking"):
             assistant_msg["reasoning"] = parsed["thinking"]
@@ -2066,7 +2163,7 @@ def _rejected_candidate_from_record(rec: dict[str, Any], mapping: dict[str, tupl
             ]
     except (Reject, AttributeError, TypeError, KeyError, ValueError):
         try:
-            resp = _json_object(rec, "response_body")
+            resp = resp_obj if resp_obj is not None else _json_object(rec, "response_body")
             assistant_msg = {"role": "assistant", "content": _as_text(resp.get("text"))}
             if resp.get("thinking"):
                 assistant_msg["reasoning"] = _as_text(resp.get("thinking"))
@@ -2108,21 +2205,43 @@ def _curate_contrastive_pairs(
     reflections: list[dict[str, Any]],
     findings: list[dict[str, Any]],
     secrets: tuple[str, ...],
+    *,
+    compiled_secrets: tuple[tuple[int, tuple[str, ...]], ...] | None = None,
+    digest_cache: dict[int, str] | None = None,
+    sample_loader: Any = None,
 ) -> list[dict[str, Any]]:
     """Curate redacted DPO/ORPO (prompt, chosen, rejected) pairs from pivots and outcome signals."""
+    compiled = _compile_secret_targets(secrets) if compiled_secrets is None else compiled_secrets
     pairs: list[dict[str, Any]] = []
     seen_keys: set[tuple[Any, Any, str]] = set()
+    hydrated: dict[int, dict[str, Any]] = {}
+
+    def hydrate(entry: dict[str, Any]) -> dict[str, Any]:
+        if "messages" in entry or sample_loader is None:
+            return entry
+        offset = entry["offset"]
+        if offset not in hydrated:
+            hydrated[offset] = sample_loader(offset)
+        return hydrated[offset]
 
     def add_pair(
         pair_source: str,
-        chosen_sample: dict[str, Any],
-        rejected_msg: dict[str, Any],
+        chosen_entry: dict[str, Any],
+        rejected_msg_or_entry: dict[str, Any],
         rejected_id: Any,
         extra_meta: dict[str, Any] | None = None,
+        *,
+        rejected_is_sample: bool = False,
     ) -> None:
-        key = (chosen_sample.get("id"), rejected_id, pair_source)
+        key = (chosen_entry.get("id"), rejected_id, pair_source)
         if key in seen_keys:
             return
+        chosen_sample = hydrate(chosen_entry)
+        rejected_msg = (
+            hydrate(rejected_msg_or_entry)["messages"][-1]
+            if rejected_is_sample
+            else rejected_msg_or_entry
+        )
         chosen_msg = chosen_sample["messages"][-1]
         if chosen_msg == rejected_msg:
             return
@@ -2145,7 +2264,7 @@ def _curate_contrastive_pairs(
         }
         if "tools" in chosen_sample:
             pair_obj["tools"] = chosen_sample["tools"]
-        pairs.append(_redact(pair_obj, secrets=secrets))
+        pairs.append(_redact(pair_obj, secrets=secrets, _compiled_secrets=compiled))
 
     # Index accepted samples by prompt digest and (task_id, intent_id)
     by_digest: dict[str, list[dict[str, Any]]] = {}
@@ -2153,7 +2272,7 @@ def _curate_contrastive_pairs(
     by_task_worker: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for s in accepted:
         meta = s.get("metadata") or {}
-        d = _prompt_digest(s["messages"][:-1], s.get("tools"))
+        d = _sample_prompt_digest(s, digest_cache)
         by_digest.setdefault(d, []).append(s)
         tid = str(meta.get("task_id") or "")
         iid = meta.get("intent_id")
@@ -2210,7 +2329,7 @@ def _curate_contrastive_pairs(
         else:
             earlier = [s for s in ch_list if s.get("id") != chosen.get("id")]
             if earlier:
-                add_pair("recovery_pivot", chosen, earlier[0]["messages"][-1], earlier[0].get("id"), {"pivot_signal": sig})
+                add_pair("recovery_pivot", chosen, earlier[0], earlier[0].get("id"), {"pivot_signal": sig}, rejected_is_sample=True)
 
     # 3. Finding outcome & no-yield contrasts within the same (task_id, worker).
     confirmed_tasks = {str(f.get("task_id")) for f in findings if f.get("status") in ("confirmed", "resolved", "fixed")}
@@ -2227,7 +2346,7 @@ def _curate_contrastive_pairs(
             and ((s.get("metadata") or {}).get("verifier_outcome") in ("yield_fact", "yield_finding_confirmed") or tid in confirmed_tasks)
         ]
         if good_cands:
-            add_pair("yield_contrast", good_cands[-1], bad["messages"][-1], bad.get("id"))
+            add_pair("yield_contrast", good_cands[-1], bad, bad.get("id"), rejected_is_sample=True)
 
     for tid in confirmed_tasks & rejected_finding_tasks:
         for (t, _w), group in by_task_worker.items():
@@ -2236,7 +2355,7 @@ def _curate_contrastive_pairs(
             goods = [s for s in group if (s.get("metadata") or {}).get("verifier_outcome") == "yield_finding_confirmed"]
             bads = [s for s in group if (s.get("metadata") or {}).get("verifier_outcome") == "yield_finding_rejected"]
             if goods and bads:
-                add_pair("finding_outcome", goods[0], bads[0]["messages"][-1], bads[0].get("id"))
+                add_pair("finding_outcome", goods[0], bads[0], bads[0].get("id"), rejected_is_sample=True)
 
     return pairs
 
@@ -2249,8 +2368,12 @@ def _apply_replay_sampler(
     anchor_ratio: float,
     anchors_file: str | None,
     secrets: tuple[str, ...],
+    *,
+    compiled_secrets: tuple[tuple[int, tuple[str, ...]], ...] | None = None,
+    digest_cache: dict[int, str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Bound per-task/per-prompt dominance and mix immutable anchor replay samples."""
+    compiled = _compile_secret_targets(secrets) if compiled_secrets is None else compiled_secrets
     per_task: dict[str, int] = {}
     per_prompt: dict[str, int] = {}
     kept: list[dict[str, Any]] = []
@@ -2258,7 +2381,7 @@ def _apply_replay_sampler(
     for s in accepted:
         meta = s.get("metadata") or {}
         tid = str(meta.get("task_id") or "")
-        p_digest = _prompt_digest(s["messages"][:-1], s.get("tools"))
+        p_digest = _sample_prompt_digest(s, digest_cache)
         if max_per_task > 0 and tid and per_task.get(tid, 0) >= max_per_task:
             capped_out += 1
             continue
@@ -2287,7 +2410,7 @@ def _apply_replay_sampler(
             meta = dict(a.get("metadata") or {})
             meta["is_anchor"] = True
             a["metadata"] = meta
-            kept.append(_redact(a, secrets=secrets))
+            kept.append(_redact(a, secrets=secrets, _compiled_secrets=compiled))
             anchors_added += 1
 
     manifest = {
@@ -2318,6 +2441,7 @@ def export(
     """Export raw records while scrubbing task credential passwords from training data."""
     records_path = os.path.join(raw_dir, RECORDS_FILE)
     secrets = _task_credential_passwords(raw_dir)
+    compiled_secrets = _compile_secret_targets(secrets)
     if not os.path.isfile(records_path):
         raise FileNotFoundError(f"{records_path} not found")
     mapping = _load_provenance(raw_dir)
@@ -2326,10 +2450,14 @@ def export(
     rejects_path = os.path.join(raw_dir, REJECTS_FILE)
     reasoning_path = os.path.join(raw_dir, REASONING_FILE)
     resolved_spill = spill_dir if spill_dir is not None else os.path.join(raw_dir, "llm_spills")
-    replay_active = bool(max_per_task > 0 or max_per_prompt > 0 or anchors_file or anchor_ratio > 0 or pairs)
+    replay_caps_active = bool(max_per_task > 0 or max_per_prompt > 0 or anchors_file or anchor_ratio > 0)
+    replay_active = bool(replay_caps_active or pairs)
     counts: dict[str, Any] = {"records": 0, "exported": 0, "rejected": 0, "rejects_by_reason": {}}
 
     accepted_samples: list[dict[str, Any]] = []
+    compact_accepted: list[dict[str, Any]] = []
+    per_task_counts: dict[str, int] = {}
+    digest_cache: dict[int, str] = {}
     rejected_turns: list[dict[str, Any]] = []
     tmp_train_path = train_path + ".tmp"
     tmp_rejects_path = rejects_path + ".tmp"
@@ -2337,7 +2465,7 @@ def export(
 
     try:
         with contextlib.ExitStack() as stack, open(records_path, encoding="utf-8") as src:
-            train = stack.enter_context(_open_private(tmp_train_path))
+            train = stack.enter_context(_open_private(tmp_train_path, binary=True))
             rejects = stack.enter_context(_open_private(tmp_rejects_path))
             sidecar = stack.enter_context(_open_private(tmp_reasoning_path))
             for lineno, line in enumerate(src, 1):
@@ -2351,39 +2479,109 @@ def export(
                     _reject(rejects, counts, lineno, None, r, text)
                     _write_lines(sidecar, _reasoning_lines(lineno, None, mapping, r.reason))
                     continue
-                rec_eval = _resolve_spilled_raw_response(rec, resolved_spill)
-                reject = ""
+
+                req_obj: dict[str, Any] | None = None
+                resp_obj: dict[str, Any] | None = None
                 try:
-                    sample = _build_sample(rec_eval, mapping)
-                    sample = _redact(sample, secrets=secrets)
+                    req_obj = _json_object(rec, "request_body")
+                except Reject:
+                    req_obj = None
+                try:
+                    resp_obj = _json_object(rec, "response_body")
+                except Reject:
+                    resp_obj = None
+
+                rec_eval = _resolve_spilled_raw_response(rec, resolved_spill, resp_obj=resp_obj)
+                reject = ""
+                sample_state: dict[str, Any] = {}
+                try:
+                    sample = _build_sample(
+                        rec_eval,
+                        mapping,
+                        req_obj=req_obj,
+                        resp_obj=resp_obj,
+                        out_state=sample_state,
+                    )
+                    sample = _redact(sample, secrets=secrets, _compiled_secrets=compiled_secrets)
                 except Reject as r:
                     _reject(rejects, counts, lineno, rec, r, rec)
                     reject = r.reason
                     if pairs:
-                        if cand := _rejected_candidate_from_record(rec_eval, mapping, r.reason):
+                        if cand := _rejected_candidate_from_record(
+                            rec_eval, mapping, r.reason, req_obj=req_obj, resp_obj=resp_obj
+                        ):
                             rejected_turns.append(cand)
                 except (AttributeError, TypeError, KeyError, IndexError, ValueError, RecursionError) as e:
                     r = Reject("malformed_provider_record", f"{type(e).__name__}: {e}")
                     _reject(rejects, counts, lineno, rec, r, rec)
                     reject = r.reason
                 else:
-                    if replay_active:
+                    if replay_caps_active:
                         accepted_samples.append(sample)
                     else:
-                        train.write(json.dumps(sample, ensure_ascii=False) + "\n")
+                        offset = train.tell()
+                        train.write((json.dumps(sample, ensure_ascii=False) + "\n").encode("utf-8"))
+                        if pairs:
+                            meta = sample.get("metadata") or {}
+                            tid = str(meta.get("task_id") or "")
+                            if tid:
+                                per_task_counts[tid] = per_task_counts.get(tid, 0) + 1
+                            compact_accepted.append({
+                                "id": sample.get("id"),
+                                "offset": offset,
+                                "prompt_digest": _sample_prompt_digest(sample, digest_cache),
+                                "metadata": {
+                                    "task_id": meta.get("task_id"),
+                                    "intent_id": meta.get("intent_id"),
+                                    "worker": meta.get("worker"),
+                                    "verifier_outcome": meta.get("verifier_outcome"),
+                                    "tools_called": meta.get("tools_called") or [],
+                                },
+                            })
                     counts["exported"] += 1
                 try:
-                    _write_lines(sidecar, _reasoning_lines(lineno, rec_eval, mapping, reject))
+                    _write_lines(
+                        sidecar,
+                        _reasoning_lines(
+                            lineno,
+                            rec_eval,
+                            mapping,
+                            reject,
+                            req_obj=req_obj,
+                            resp_obj=resp_obj,
+                            view=sample_state.get("view"),
+                        ),
+                    )
                 except (ValueError, RecursionError, AttributeError, TypeError, KeyError, IndexError):
                     pass
 
-            if replay_active:
+            if replay_caps_active:
                 sampled, manifest = _apply_replay_sampler(
-                    accepted_samples, raw_dir, max_per_task, max_per_prompt, anchor_ratio, anchors_file, secrets
+                    accepted_samples,
+                    raw_dir,
+                    max_per_task,
+                    max_per_prompt,
+                    anchor_ratio,
+                    anchors_file,
+                    secrets,
+                    compiled_secrets=compiled_secrets,
+                    digest_cache=digest_cache,
                 )
                 for s in sampled:
-                    train.write(json.dumps(s, ensure_ascii=False) + "\n")
+                    train.write((json.dumps(s, ensure_ascii=False) + "\n").encode("utf-8"))
                 counts["exported"] = len(sampled)
+            elif pairs:
+                manifest = {
+                    "raw_accepted": counts["exported"],
+                    "capped_out": 0,
+                    "exported_live": counts["exported"],
+                    "anchors_added": 0,
+                    "total_train": counts["exported"],
+                    "max_per_task": max_per_task,
+                    "max_per_prompt": max_per_prompt,
+                    "anchor_ratio": anchor_ratio,
+                    "per_task_counts": per_task_counts,
+                }
 
         os.replace(tmp_train_path, train_path)
         os.replace(tmp_rejects_path, rejects_path)
@@ -2397,7 +2595,31 @@ def export(
     if pairs:
         reflections = _read_optional_jsonl(os.path.join(raw_dir, "task_reflections.jsonl"))
         findings = _read_optional_jsonl(os.path.join(raw_dir, "findings.jsonl"))
-        curated = _curate_contrastive_pairs(accepted_samples, rejected_turns, reflections, findings, secrets)
+        if replay_caps_active:
+            curated = _curate_contrastive_pairs(
+                accepted_samples,
+                rejected_turns,
+                reflections,
+                findings,
+                secrets,
+                compiled_secrets=compiled_secrets,
+                digest_cache=digest_cache,
+            )
+        else:
+            with open(train_path, "rb") as tf:
+                def load_sample(offset: int) -> dict[str, Any]:
+                    tf.seek(offset)
+                    return json.loads(tf.readline().decode("utf-8"))
+
+                curated = _curate_contrastive_pairs(
+                    compact_accepted,
+                    rejected_turns,
+                    reflections,
+                    findings,
+                    secrets,
+                    compiled_secrets=compiled_secrets,
+                    sample_loader=load_sample,
+                )
         pairs_path = os.path.join(out_dir, PAIRS_FILE)
         tmp_pairs_path = pairs_path + ".tmp"
         with _open_private(tmp_pairs_path) as pf:

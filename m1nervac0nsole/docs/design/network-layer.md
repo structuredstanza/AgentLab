@@ -89,7 +89,7 @@ The backend polls every second, with one combined one-second deadline for policy
 
 ```sh
 # Supervisor (guest, root, before the app)
-m1nervac0nsole execbox serve -gateway 127.0.0.1:8788 -workspace /state/m1nervac0nsole/tasks,/state/m1nervac0nsole/sessions
+m1nervac0nsole execbox serve -socket /run/m1nervac0nsole/execbox.sock -workspace /state/m1nervac0nsole/tasks,/state/m1nervac0nsole/sessions -ca-cert /state/m1nervac0nsole/traffic/_ca/mitmproxy-ca-cert.pem
 m1nervac0nsole execbox probe   # exit 1 when isolation is not verified
 
 # Policy (admin API)

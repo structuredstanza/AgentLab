@@ -1,5 +1,7 @@
 <!-- Design record (2026-11-10). Shipped. -->
 
+> **Historical design handoff (2026-11-10, shipped).** Kept as a design record only.
+
 Cross-owner requests from ConsoleShell (shell/navigation). Please confirm or decline; I am not editing your files.
 
 To Foundations (components/ui/sidebar.tsx, primitives, globals.css):

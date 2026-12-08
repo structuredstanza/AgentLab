@@ -603,16 +603,20 @@ class ExecboxSupervisorTests(unittest.TestCase):
         self.binary.write_text(FAKE_BINARY)
         self.binary.chmod(0o755)
 
-    def reap(self, pid):
+    def reap(self, proc_or_pid):
+        if isinstance(proc_or_pid, subprocess.Popen):
+            if proc_or_pid.poll() is None:
+                proc_or_pid.kill()
+            proc_or_pid.wait()
+            return
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(proc_or_pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
 
     def test_start_gates_on_the_probe_and_stop_uses_sigterm(self):
         p = supervisor.start_execbox(self.session, str(self.binary))
-        self.addCleanup(self.reap, p.pid)
-        self.addCleanup(lambda: p.poll() is None and p.kill())
+        self.addCleanup(self.reap, p)
         box = self.session.m['execbox']
         self.assertEqual(box['status'], 'running', box)
         self.assertIn('"isolation": true', box['probe'])
@@ -647,9 +651,9 @@ class ExecboxSupervisorTests(unittest.TestCase):
 
     def test_shutdown_stops_the_boundary_after_the_app(self):
         app = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
-        self.addCleanup(self.reap, app.pid)
+        self.addCleanup(self.reap, app)
         p = supervisor.start_execbox(self.session, str(self.binary))
-        self.addCleanup(self.reap, p.pid)
+        self.addCleanup(self.reap, p)
         with mock.patch.object(supervisor, 'pg_stop', return_value=(0, 'stopped')):
             supervisor.shutdown(self.session, app, None, None, execbox=p)
         self.assertIsNotNone(app.poll(), 'the app survived shutdown')
@@ -663,7 +667,7 @@ class ExecboxSupervisorTests(unittest.TestCase):
 
     def live_app(self):
         app = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
-        self.addCleanup(self.reap, app.pid)
+        self.addCleanup(self.reap, app)
         return app
 
     def test_recorder_ca_creation_and_rotation_are_recorded(self):
@@ -738,6 +742,18 @@ class ExecboxSupervisorTests(unittest.TestCase):
             self.assertFalse(os.path.exists(manifest + '.tmp'))
             with open(manifest, encoding='utf-8') as f:
                 self.assertEqual(json.load(f), ['a.md'])
+            with mock.patch.object(supervisor.shutil, 'copy2') as copy2:
+                self.assertEqual(supervisor.sync_skills(src=src, dst=dst, manifest=manifest), 1)
+                copy2.assert_not_called()
+
+    def test_clear_stale_vpn_profile_unlinks_when_present(self):
+        with tempfile.TemporaryDirectory() as td:
+            profile = Path(td) / 'openvpn-profile.ovpn'
+            profile.write_text('client\n', encoding='utf-8')
+            with mock.patch.object(supervisor, 'VPN_PROFILE', str(profile)):
+                supervisor.clear_stale_vpn_profile()
+                self.assertFalse(profile.exists())
+                supervisor.clear_stale_vpn_profile()
 
 
 def proc_alive(pid):

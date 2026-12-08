@@ -22,6 +22,15 @@ RUN apt-get update \
       postgresql postgresql-client \
       nmap dnsutils iputils-ping netcat-openbsd whois \
       tcpdump strace procps util-linux \
+      masscan hydra whatweb sslscan mtr-tiny traceroute nbtscan \
+      smbclient ldap-utils testssl.sh libxml-writer-perl \
+      ruby ruby-dev libxml2-dev libxslt1-dev zlib1g-dev python3-dev libffi-dev gcc g++ make pkg-config \
+      gdb gdb-multiarch qemu-user qemu-user-static \
+      binwalk patchelf libc6-dbg patch \
+      ruby-full socat xxd \
+      gobuster john hashcat \
+      libimage-exiftool-perl sleuthkit steghide foremost yara \
+      openvpn iproute2 iptables openssh-client bc \
  && rm -rf /var/lib/apt/lists/*
 
 # The postgresql package creates and starts a default cluster; guest-start.py owns /state/postgres instead.
@@ -85,12 +94,6 @@ ARG WAFW00F_VERSION=2.4.2
 ARG WPSCAN_VERSION=3.8.28
 ARG SECLISTS_VERSION=2026.2
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-      masscan hydra whatweb sslscan mtr-tiny traceroute nbtscan \
-      smbclient ldap-utils testssl.sh libxml-writer-perl \
-      ruby ruby-dev libxml2-dev libxslt1-dev zlib1g-dev python3-dev libffi-dev gcc make pkg-config; \
-    rm -rf /var/lib/apt/lists/*; \
     ln -sf /usr/bin/testssl /usr/local/bin/testssl.sh; \
     gh="https://github.com"; \
     case "$TARGETARCH" in amd64) ARCH=amd64; RARCH=x86_64;; arm64) ARCH=arm64; RARCH=aarch64;; esac; \
@@ -243,22 +246,9 @@ ARG JDK_VERSION=25
 # Ghidra 12.2 declares application.java.min=25, which bookworm does not package;
 # jadx and the rest are happy with 25, so it becomes the image default.
 ENV JAVA_HOME=/opt/jdk
-# Ghidra resolves java from PATH before JAVA_HOME, and the distro's 17 is
-# first there, so 21 must lead or every headless run aborts.
+# Ghidra resolves java from PATH before JAVA_HOME; keep /opt/jdk/bin first so JDK 25 leads.
 ENV PATH=/opt/jdk/bin:$PATH
 ARG PWNDBG_COMMIT=2026.02.18
-
-RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends \
-      gdb gdb-multiarch qemu-user qemu-user-static \
-      binwalk patchelf gcc g++ make pkg-config libc6-dbg patch \
-      ruby-full socat xxd unzip curl ca-certificates \
-      openjdk-17-jdk-headless \
-      gobuster john hashcat \
-      libimage-exiftool-perl sleuthkit steghide foremost yara \
-      openvpn iproute2 iptables procps; \
-    rm -rf /var/lib/apt/lists/*
 
 # pwntools and gadget tooling into the system interpreter: the skills run
 # `python3 -c 'import pwn'`, so a private venv would not be found.
@@ -336,14 +326,9 @@ RUN set -eux; \
     ln -s /opt/exploitdb/searchsploit /usr/local/bin/searchsploit; \
     searchsploit --version >/dev/null 2>&1 || true
 
-# Gaps observed in real engagements (RedEye/TakeOff): the ssh client and bc
-# were absent mid-run (exit 127), and NetExec's pinned certipy fork installs
-# as a library with no console script, so `certipy` did not resolve. Kept in
-# its own final layer so the heavy layers above stay cacheable.
+# Gaps observed in real engagements (RedEye/TakeOff): NetExec's pinned certipy
+# fork installs as a library with no console script, so add a `certipy` wrapper.
 RUN set -eux; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends openssh-client bc; \
-    rm -rf /var/lib/apt/lists/*; \
     printf '#!/bin/sh\nexec python3 -c "from certipy.entry import main; main()" "$@"\n' > /usr/local/bin/certipy; \
     chmod 0755 /usr/local/bin/certipy; \
     for t in ssh ssh-keygen bc certipy; do \

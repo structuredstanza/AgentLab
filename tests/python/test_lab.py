@@ -335,6 +335,27 @@ class BuildFreshnessTests(unittest.TestCase):
                 self.assertEqual((dist / 'guest-start.py').read_text(), 'print("v1")\n')
                 self.assertEqual((dist / 'skills/web/guide.md').read_text(), '# v1\n')
 
+    def test_docs_screenshots_scripts_markdown_and_tests_do_not_trigger_binary_rebuild(self):
+        for rel in ('docs/guide.md', 'screenshots/ui.png', 'scripts/tool.py', 'README.md', 'server/foo_test.go'):
+            with self.subTest(rel=rel):
+                self.assertFalse(self.check(0, 60, rel))
+
+    def test_create_sandbox_omits_stale_8080_rule(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'state').mkdir()
+            (root / 'deployment').mkdir()
+            (root / 'deployment/sandbox.yaml').write_text(f'  - {root}/state:/state:quota=1024\n')
+            with mock.patch.object(lab, 'ROOT', root), \
+                    mock.patch.object(lab, 'STATE_DIR', root / 'state'), \
+                    mock.patch.object(lab, 'SANDBOX_CONF', root / 'deployment/sandbox.yaml'), \
+                    mock.patch.object(lab, 'MIN_HOST_FREE_GB', 0), \
+                    mock.patch.object(lab, 'msb') as msb:
+                lab.create_sandbox(None)
+            args = msb.call_args[0]
+            self.assertIn('allow@host:tcp:8788', args)
+            self.assertNotIn('allow@host:tcp:8080', args)
+
 
 class ImageBuildTests(unittest.TestCase):
     """`image-build` builds a candidate; only --replace may move the configured tag.
@@ -795,14 +816,14 @@ class HostEventExportTests(unittest.TestCase):
 
 
 class GuestExportRootsTests(unittest.TestCase):
-    def test_export_carries_both_runtime_logs_and_no_ca_material(self):
+    def test_export_carries_postgres_log_and_no_egress_or_ca_material(self):
         path = Path(__file__).resolve().parents[2] / 'deployment/guest-export.py'
         loader = importlib.machinery.SourceFileLoader('guest_export', str(path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
         module = importlib.util.module_from_spec(spec)
         loader.exec_module(module)
         exported = [arcname for _, arcname in module.ROOTS + module.EXTRA_FILES]
-        self.assertIn('logs/egress.log', exported)
+        self.assertNotIn('logs/egress.log', exported)
         self.assertIn('logs/postgres.log', exported)
         for source, _ in module.ROOTS + module.EXTRA_FILES:
             self.assertNotIn('egress', source.parts[2:], source)
@@ -813,7 +834,6 @@ class GuestExportRootsTests(unittest.TestCase):
                               'runtime/egress'):
                 (state / directory).mkdir(parents=True)
             (state / 'm1nervac0nsole/app.db').write_text('fixture')
-            (state / 'runtime/logs/egress.log').write_text('egress\n')
             (state / 'runtime/logs/postgres/postgres.log').write_text('postgres\n')
             (state / 'runtime/egress/ca.key').write_text('private key')
             module.ROOTS = [(state / 'm1nervac0nsole', 'application'),
@@ -824,7 +844,7 @@ class GuestExportRootsTests(unittest.TestCase):
             with mock.patch.object(module.sys, 'stdout', mock.Mock(buffer=stream)):
                 module.main()
             names = tarfile.open(fileobj=io.BytesIO(stream.getvalue())).getnames()
-        self.assertIn('logs/egress.log', names)
+        self.assertNotIn('logs/egress.log', names)
         self.assertIn('logs/postgres.log', names)
         self.assertEqual([name for name in names if 'egress/' in name or name.endswith('.key')], [])
 

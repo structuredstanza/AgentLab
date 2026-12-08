@@ -18,10 +18,9 @@ STATE = Path('/state')
 ROOTS = [(STATE / 'm1nervac0nsole', 'application'),
          (STATE / 'captures', 'captures')]
 OPTIONAL_ROOTS = [(STATE / 'llm-spills', 'llm-spills')]
-# Only these two logs are exported from the runtime tree. The egress CA directory
-# beside them holds the CA private key, so /state/runtime is never copied whole.
-EXTRA_FILES = [(STATE / 'runtime/logs/egress.log', 'logs/egress.log'),
-               (STATE / 'runtime/logs/postgres/postgres.log', 'logs/postgres.log')]
+# Only the PostgreSQL log is exported from the runtime tree. /state/runtime is
+# never copied whole so jwt.key and the DB DSN stay out of exports.
+EXTRA_FILES = [(STATE / 'runtime/logs/postgres/postgres.log', 'logs/postgres.log')]
 # Private keys that live inside an exported tree: the at-rest secret key (exports
 # carry its enc:v1: ciphertext, so shipping the key would undo that) and the
 # recorder CA private key. The CA certificate files beside it stay exported.

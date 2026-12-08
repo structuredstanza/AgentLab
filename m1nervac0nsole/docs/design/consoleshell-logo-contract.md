@@ -1,5 +1,7 @@
 <!-- Design record (2026-11-10). Shipped. -->
 
+> **Historical design handoff (2026-11-10, shipped).** Kept as a design record only.
+
 Shell wordmark contract (ConsoleShell -> ConsoleIdentity).
 
 - The sidebar renders `/logo.svg` at 20x20 CSS px (`className="size-5"`) with `alt=""`

@@ -2023,3 +2023,30 @@ class HardenedRedactionSpillsAndContrastivePairs(ExportTest):
             manifest = json.load(f)
         self.assertEqual(manifest["capped_out"], 1)
         self.assertEqual(manifest["anchors_added"], 1)
+
+    def test_pairs_curation_streams_train_when_replay_caps_are_off(self):
+        failed_raw = json.dumps({"content": [{"type": "text", "text": "bad token=secret1"}], "stop_reason": "end_turn"})
+        good_raw = json.dumps({"content": [{"type": "text", "text": "ok token=secret2"}], "stop_reason": "end_turn"})
+        r_fail = _record("p1", failed_raw, text="bad token=secret1", status="error", error="timeout")
+        r_fail["task_id"] = "10"
+        r_fail["intent_id"] = 5
+        r_good = _record("p2", good_raw, text="ok token=secret2")
+        r_good["task_id"] = "10"
+        r_good["intent_id"] = 5
+        with open(os.path.join(self.raw, et.RECORDS_FILE), "w", encoding="utf-8") as f:
+            for item in (r_fail, r_good):
+                f.write(json.dumps(item) + "\n")
+        counts = et.export(self.raw, self.out, pairs=True)
+        self.assertEqual(counts["exported"], 1)
+        self.assertEqual(counts["pairs"], 1)
+        train_rows = _jsonl(os.path.join(self.out, et.TRAIN_FILE))
+        self.assertEqual(len(train_rows), 1)
+        pairs = _jsonl(os.path.join(self.out, et.PAIRS_FILE))
+        self.assertEqual(len(pairs), 1)
+        self.assertEqual(pairs[0]["metadata"]["pair_source"], "retry_contrast")
+        self.assertNotIn("secret1", json.dumps(pairs))
+        self.assertNotIn("secret2", json.dumps(pairs))
+        with open(os.path.join(self.out, et.REPLAY_MANIFEST_FILE), encoding="utf-8") as f:
+            manifest = json.load(f)
+        self.assertEqual(manifest["pairs_count"], 1)
+        self.assertEqual(manifest["capped_out"], 0)

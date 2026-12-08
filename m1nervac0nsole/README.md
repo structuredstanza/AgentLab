@@ -46,14 +46,14 @@ Current UI with the existing local demo fixtures (`NEXT_PUBLIC_MOCK=1`), not a l
 
 ## Requirements
 
-- **Go 1.26.3** — pinned by `go.mod`; `build.sh` requires Go 1.26 or later. The server is pure Go (`CGO_ENABLED=0`), so no C toolchain is needed.
+- **Go 1.26.10** — pinned by `go.mod`; `build.sh` requires Go 1.26 or later. The server is pure Go (`CGO_ENABLED=0`), so no C toolchain is needed.
 - **Node.js 22 with npm** — the version CI builds the frontend with; `web/package.json` declares no `engines` pin.
 - **PostgreSQL 16** — the version used by `docker-compose.yml` and CI. The schema is created and migrated idempotently at startup.
 - **rsync** — required by `build.sh` to sync the static export into the embed directory.
 - **Docker + Compose** — optional, for the container path only; the image is built locally.
 - **LLM endpoint** — an Anthropic or OpenAI API key, or any OpenAI-compatible endpoint set in the UI.
 
-The console drives real tools; install what your engagements need. The container image bundles `nmap`, `ripgrep`, `curl`, `nuclei`, `httpx`, `subfinder`, `katana`, `ffuf`, `dalfox`, `sqlmap`, `bbot` and Obscura (the research browser). It installs no testing browser: Chromium comes from the guest image (see [Browser roles](#browser-roles)).
+The console drives real tools; install what your engagements need. The container image bundles `nmap`, `ripgrep`, `curl`, `nuclei`, `httpx`, `subfinder`, `katana`, `ffuf`, `dalfox`, `sqlmap`, `bbot`, Obscura (the research browser) and `rea` (REA reverse-engineering MCP). It installs no testing browser: Chromium comes from the guest image (see [Browser roles](#browser-roles)).
 
 The AgentLab root additionally provides a microsandbox VM deployment (`./lab`). That path is site-specific — `deployment/sandbox.yaml` mounts absolute host paths and pins a locally imported image — so it is not a portable installer. On a fresh checkout, use the source build below.
 

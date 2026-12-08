@@ -550,9 +550,17 @@ def sync_skills(src=f"{DIST}/skills", dst=SKILLS_DIR, manifest=SKILL_MANIFEST):
         for name in files:
             rel = os.path.relpath(os.path.join(root, name), src)
             current.add(rel)
+            src_path = os.path.join(src, rel)
             target = os.path.join(dst, rel)
+            try:
+                src_st = os.stat(src_path)
+                dst_st = os.stat(target)
+                if dst_st.st_size == src_st.st_size and dst_st.st_mtime_ns == src_st.st_mtime_ns:
+                    continue
+            except OSError:
+                pass
             os.makedirs(os.path.dirname(target), exist_ok=True)
-            shutil.copyfile(os.path.join(src, rel), target)
+            shutil.copy2(src_path, target)
     for rel in previous - current:
         path = os.path.join(dst, rel)
         if os.path.isfile(path):
@@ -963,7 +971,17 @@ def shutdown(sess, app, tcpd, bindir, vpn=None, execbox=None):
         sess.error(f"could not persist cleanup state: {error}")
 
 
-def main():
+def clear_stale_vpn_profile():
+    """Remove any leftover OpenVPN profile before starting without --vpn."""
+    try:
+        os.unlink(VPN_PROFILE)
+    except FileNotFoundError:
+        pass
+
+
+def main(argv=None):
+    args = sys.argv[1:] if argv is None else argv
+    clear_vpn = "--clear-vpn" in args
     global_lock = acquire_lock()  # noqa: F841 - held for process lifetime
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
@@ -993,6 +1011,8 @@ def main():
         if synced := sync_skills():
             log(f"skills: {synced} files synced from {DIST}/skills into {SKILLS_DIR}")
         env = app_env(dsn, admin_password(), os.path.join(sess.tls, "keys.log"))
+        if clear_vpn:
+            clear_stale_vpn_profile()
         vpn = start_vpn(sess)
         execbox = start_execbox(sess, binary)
         tcpd = start_tcpdump(sess)

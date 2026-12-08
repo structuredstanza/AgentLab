@@ -874,16 +874,13 @@ class Harness:
 
     def produce(self, work):
         """Run the fixture over work/{store,store2,export} and return its report."""
-        source = self.module / ('.verify-completeness-' + uuid.uuid4().hex[:8])
-        try:
-            source.mkdir()
-            (source / 'main.go').write_text(COMPLETENESS_FIXTURE)
+        with tempfile.TemporaryDirectory(prefix='agentlab-completeness-src-') as source:
+            main_go = Path(source) / 'main.go'
+            main_go.write_text(COMPLETENESS_FIXTURE)
             result = subprocess.run(
-                ['go', 'run', './' + source.name, str(Path(work) / 'store'),
+                ['go', 'run', str(main_go), str(Path(work) / 'store'),
                  str(Path(work) / 'store2'), str(Path(work) / 'export')],
                 cwd=self.module, capture_output=True, text=True, timeout=900)
-        finally:
-            shutil.rmtree(source, ignore_errors=True)
         if result.returncode != 0:
             raise ValueError('the harness fixture failed: ' + result.stderr.strip()[-800:])
         lines = [line for line in result.stdout.splitlines() if line.startswith('{')]
@@ -1028,10 +1025,8 @@ def keylog_fixture():
     if missing:
         return {'status': 'skipped', 'reason': 'not installed: ' + ', '.join(missing)}
     module = ROOT / 'm1nervac0nsole'
-    for stale in module.glob('.verify-keylog-*'):
-        shutil.rmtree(stale, ignore_errors=True)
     work = Path(tempfile.mkdtemp(prefix='agentlab-keylog-'))
-    fixture = module / ('.verify-keylog-' + uuid.uuid4().hex[:8])
+    fixture = work / 'fixture'
     nonce = uuid.uuid4().hex
     origin = None
     try:
@@ -1046,10 +1041,11 @@ def keylog_fixture():
         threading.Thread(target=record_flow,
                          args=(relay_port, origin.server_port, pcap, finished), daemon=True).start()
         fixture.mkdir()
-        (fixture / 'main.go').write_text(KEYLOG_FIXTURE)
+        main_go = fixture / 'main.go'
+        main_go.write_text(KEYLOG_FIXTURE)
         keylog = work / 'tls.keys'
         env = dict(os.environ, SSLKEYLOGFILE=str(keylog))
-        result = subprocess.run(['go', 'run', './' + fixture.name, '127.0.0.1:%d' % relay_port,
+        result = subprocess.run(['go', 'run', str(main_go), '127.0.0.1:%d' % relay_port,
                                  '127.0.0.1:%d' % free_port(), str(work / 'store'),
                                  'keylog-fixture', '/nonce-' + nonce],
                                 cwd=module, env=env, capture_output=True, text=True, timeout=600)
@@ -1089,7 +1085,6 @@ def keylog_fixture():
         if origin is not None:
             origin.shutdown()
             origin.server_close()
-        shutil.rmtree(fixture, ignore_errors=True)
         shutil.rmtree(work, ignore_errors=True)
 
 

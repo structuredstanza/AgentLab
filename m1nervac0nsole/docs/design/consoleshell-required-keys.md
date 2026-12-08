@@ -1,5 +1,7 @@
 <!-- Design record (2026-11-10). Shipped. -->
 
+> **Historical design handoff (2026-11-10, shipped).** Kept as a design record only.
+
 Required en.json changes for the shell (parent owns the file).
 
 Add under "nav.group" (new keys, translated group labels):

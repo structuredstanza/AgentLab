@@ -3,7 +3,6 @@
 # Run-only image (do not compile inside the image): install only the commercial tools and place a **pre-compiled Linux single binary**.
 # The binary is cross-compiled by the binaries job in CI (pure Go, no QEMU), and placed for each target architecture
 # at dist/<TARGETARCH>/m1nervac0nsole in the build context. This way, in a multi-architecture build, arm64 only needs emulation for the apt layer, and Next/Go compilation is no longer emulated, which is much faster.
-# Emulating works, and Next/Go compilation no longer emulates, so it is much faster.
 #
 # When manually building the image locally, first prepare the binaries directly:
 #   cd web && npm run build:static && cd ..
@@ -13,12 +12,12 @@
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
 # Commercial tools: a bundle of commonly used recon tools in addition to ripgrep / curl / vim (add or remove as needed).
-# Install Node 20.x from NodeSource: the default apt nodejs on bookworm is 18, and the
-# npm-installed tools below need a newer Node.
+# Install Node 22.x from NodeSource: the default apt nodejs on bookworm is 18, and
+# rea-agents below requires Node >=22.23.4.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 # Web-recon toolbox: pinned release binaries installed into /usr/local/bin
@@ -75,7 +74,7 @@ RUN set -eux; \
     obscura --version
 
 # REA (Reverse Engineer Anything) MCP server: `rea mcp` speaks stdio MCP and backs
-# the `rea` skill. Pinned; Node >=22.23.4 is required and provided by the base image.
+# the `rea` skill. Pinned; Node >=22.23.4 is required and provided by NodeSource Node 22 above.
 RUN npm install -g rea-agents@6.8.0 && rea --version
 
 WORKDIR /app

@@ -8,37 +8,29 @@ name: ci
 on:
   push:
     branches: ["**"]
+    paths-ignore:
+      - "**/*.md"
+      - "m1nervac0nsole/screenshots/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "m1nervac0nsole/screenshots/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/PULL_REQUEST_TEMPLATE.md"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  # Runs the build, static analysis, and tests without a database. After a contributor clones the repository
-  # Reproduce the environment where `go test ./...` runs without PostgreSQL. The database
-  # that require a database are skipped in this environment via t.Skipf (skips are counted as passes),
-  # All unit tests that do not use the build, go vet, or DB must be green. This combination alone
-  # catches regressions that cross package boundaries (for example, changing a string in one package while
-  # ...can catch cases that break assertions before merge.
+  # Runs the build, static analysis, and unit tests without a database.
   go:
     runs-on: ubuntu-latest
-    # One disposable database for TestKernelServerRealFFUFManifest, the only
-    # kernel test that stores its manifest run. It creates its own scratch
-    # database from this DSN and drops it again.
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: m1nervac0nsole
-          POSTGRES_PASSWORD: m1nervac0nsole
-          POSTGRES_DB: m1nervac0nsole
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U m1nervac0nsole -d m1nervac0nsole"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
     defaults:
       run:
         working-directory: m1nervac0nsole
@@ -60,9 +52,35 @@ jobs:
         run: go test ./... -count=1
       - name: go test (owned SDK)
         run: go test github.com/structuredstanza/norma/... -count=1
-      # The browser driver's unit tests run against a fake CDP; this is the only
-      # job that launches a real browser, so a launch-flag or pipe regression
-      # cannot reach main unobserved.
+
+  # Runs real-Chromium browser integration and root execbox kernel tests in parallel with `go`.
+  go-kernel-browser:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: m1nervac0nsole
+          POSTGRES_PASSWORD: m1nervac0nsole
+          POSTGRES_DB: m1nervac0nsole
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U m1nervac0nsole -d m1nervac0nsole"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    defaults:
+      run:
+        working-directory: m1nervac0nsole
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: m1nervac0nsole/go.mod
+          cache: true
+          cache-dependency-path: m1nervac0nsole/go.sum
+      # The browser driver's unit tests run against a fake CDP; this job launches a real Chromium.
       - uses: browser-actions/setup-chrome@v1
         id: chrome
       - name: go test (real Chromium driver)
@@ -70,26 +88,27 @@ jobs:
           M1NERVAC0NSOLE_BROWSER_INTEGRATION: "1"
           M1NERVAC0NSOLE_CHROMIUM: ${{ steps.chrome.outputs.chrome-path }}
         run: go test ./browser/ -run TestIntegration -count=1 -v
-      # The direct-lane kernel tests drive real nmap and ffuf binaries the same
-      # way the lab guest does; the stock runner image ships neither, and the
-      # tests fail closed (BLOCKED) rather than skip. ffuf is pinned to the
-      # image's FFUF_VERSION so manifest expectations match the guest.
+      - name: cache ffuf binary
+        id: cache-ffuf
+        uses: actions/cache@v4
+        with:
+          path: /tmp/ci-bin/ffuf
+          key: ffuf-v2.3.0-${{ runner.os }}-amd64
+      # The direct-lane kernel tests drive real nmap and ffuf binaries; pinned to FFUF_VERSION.
       - name: install direct-lane tools (nmap, ffuf)
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq nmap
-          curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v2.3.0/ffuf_2.3.0_linux_amd64.tar.gz" \
-            | sudo tar -xz -C /usr/local/bin ffuf
+          if [ ! -x /tmp/ci-bin/ffuf ]; then
+            mkdir -p /tmp/ci-bin
+            curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v2.3.0/ffuf_2.3.0_linux_amd64.tar.gz" \
+              | tar -xz -C /tmp/ci-bin ffuf
+          fi
+          sudo install -m 0755 /tmp/ci-bin/ffuf /usr/local/bin/ffuf
           nmap --version | head -1
           ffuf -V
-      # The isolation proof is the one suite that must never pass by skipping:
-      # without root every kernel test reports BLOCKED, so a green run would say
-      # nothing about the boundary. This step runs it as root and fails when a
-      # test skipped, so "the boundary was not exercised" is a red build.
-      # The kernel tests assert host-wide state (netns, iptables chains), so the
-      # packages must not overlap: `-p 1` runs them one after the other. Running
-      # them together let one package's live session fail the other's teardown check.
+      # Run kernel tests as root sequentially (`-p 1`) and fail if any test skips.
       - name: go test (execbox kernel · root · fails on skip)
         env:
           M1NERVAC0NSOLE_PG_DSN: postgres://m1nervac0nsole:m1nervac0nsole@localhost:5432/m1nervac0nsole?sslmode=disable
@@ -104,18 +123,7 @@ jobs:
             exit 1
           fi
 
-  # Takes charge of DB integration tests (notifications, evidence, usage metering, etc.) that only run when a real PostgreSQL is available.
-  # Forces the paths the go job above skips (notification channel validation, evidence storage, llm_usage metering, etc.) against a real
-  # database, so integration-only regressions are caught before merge.
-  #
-  # The upstream test harness is designed for all packages to share one database, with tables created only once
-  # Running everything against one database therefore breaks in different ways: accumulated data
-  # so running everything against one database breaks in different ways (accumulated data
-  # contamination, connection teardown races, and cross-package schema dependencies on reset). That is why each package is run here separately.
-  # Spin up a dedicated PostgreSQL service so each run is isolated as "empty database + single package." Each
-  # package runs as its own independent job (matrix), so none of them touch each other's data, connections, or schema; that conflict is structurally eliminated.
-  # db.Open automatically migrates the schema. Tables that db.Open does not create, such as llm_usage,
-  # Each test ensures on its own, via EnsureLLMUsageTable, that any table db.Open does not create exists.
+  # DB integration suites grouped across 3 runners, each package getting a fresh empty database.
   go-db:
     runs-on: ubuntu-latest
     defaults:
@@ -124,7 +132,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pkg: [agent, config, db, enrich, evidence, guard, intercept, llmrec, server]
+        pkgs:
+          - "agent config enrich"
+          - "db evidence guard"
+          - "intercept llmrec server"
     services:
       postgres:
         image: postgres:16-alpine
@@ -146,16 +157,21 @@ jobs:
           go-version-file: m1nervac0nsole/go.mod
           cache: true
           cache-dependency-path: m1nervac0nsole/go.sum
-      - name: go test (DB integration · isolated ${{ matrix.pkg }} package)
-        env:
-          M1NERVAC0NSOLE_PG_DSN: postgres://m1nervac0nsole:m1nervac0nsole@localhost:5432/m1nervac0nsole?sslmode=disable
-        run: go test ./${{ matrix.pkg }}/ -count=1
+      - name: install postgresql-client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client
+      - name: go test (DB integration · isolated DBs for [${{ matrix.pkgs }}])
+        run: |
+          set -euo pipefail
+          for pkg in ${{ matrix.pkgs }}; do
+            db="test_${pkg}"
+            PGPASSWORD=m1nervac0nsole psql -h 127.0.0.1 -U m1nervac0nsole -d m1nervac0nsole -c "CREATE DATABASE \"${db}\";"
+            echo "=== ./${pkg}/ (db=${db}) ==="
+            M1NERVAC0NSOLE_PG_DSN="postgres://m1nervac0nsole:m1nervac0nsole@127.0.0.1:5432/${db}?sslmode=disable" \
+              go test "./${pkg}/" -count=1
+          done
 
-  # The exporter and the browser extension have their own suites under deployment/ at the git root, and
-  # nothing ran them: test_export_traces.py carries the training-data redaction and malformed-record cases,
-  # and test_extension_capture.mjs covers what the extension posts to /api/traffic/ingest. Both are plain
-  # interpreters with no services, so they run here rather than in a database job. The lab/guest tests
-  # share the same stdlib unittest discovery.
   deployment-scripts:
     runs-on: ubuntu-latest
     steps:
@@ -165,5 +181,7 @@ jobs:
           node-version: "22"
       - name: deployment and lab suites (stdlib unittest · redaction, malformed records, VM guard)
         run: python3 -m unittest discover -s tests/python -p 'test_*.py' -v
+      - name: benchmark script suites (stdlib unittest)
+        run: python3 -m unittest discover -s m1nervac0nsole/scripts/benchmark -p 'test_*.py' -v
       - name: extension capture suite (CDP events → ingest payload)
         run: node --test deployment/test_extension_capture.mjs

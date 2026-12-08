@@ -58,7 +58,6 @@ import os
 import re
 import socket
 import ssl
-import subprocess
 import sys
 import time
 import urllib.error
@@ -66,9 +65,9 @@ import urllib.request
 from collections import defaultdict
 from urllib.parse import urlsplit
 
-# [text](url) for body links (not images) and ![alt](url) for images. The path runs up to whitespace or the closing parenthesis.
-MD_LINK = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)\s]+)")
-MD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from md_inventory import MD_IMAGE, MD_LINK, iter_non_fenced_lines, tracked_markdown_files
+
 # <https://...> autolinks.
 AUTOLINK = re.compile(r"<(https?://[^>\s]+)>")
 # Bare URL inside prose. Strip trailing punctuation from the end.
@@ -91,16 +90,6 @@ BROWSER_UA = (
 RESTRICTED_CODES = {401, 403, 405, 429}
 
 ALLOWLIST_PATH = os.path.join("m1nervac0nsole", "scripts", "external-links-allowlist.txt")
-
-
-# Scan scope: the module, the two root docs and the repository templates. The
-# root is the git root so relative links resolve from where they are authored.
-MODULE = "m1nervac0nsole/"
-ROOT_DOCS = ("README.md", "AGENTS.md")
-
-
-def in_scope(path: str) -> bool:
-    return path.startswith(MODULE) or path in ROOT_DOCS or path.startswith(".github/")
 
 
 def load_allowlist(root: str) -> set:
@@ -155,16 +144,7 @@ def extract(root: str, md_files: list) -> dict:
     """Build a dict mapping external URLs to check in tracked .md files to [(file, line number), ...]."""
     found = defaultdict(list)
     for md in md_files:
-        with open(os.path.join(root, md), encoding="utf-8", errors="ignore") as fh:
-            lines = fh.readlines()
-        in_fence = False
-        for lineno, raw in enumerate(lines, 1):
-            stripped = raw.lstrip()
-            if stripped.startswith("```") or stripped.startswith("~~~"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
+        for lineno, raw in iter_non_fenced_lines(os.path.join(root, md)):
             line = strip_code(raw)
             candidates = []
             for pattern in (MD_LINK, MD_IMAGE, AUTOLINK):
@@ -238,21 +218,7 @@ def main() -> int:
     args = ap.parse_args()
 
     root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-    try:
-        tracked = {p for p in subprocess.check_output(["git", "ls-files", "."], cwd=root, text=True).splitlines() if in_scope(p)}
-        deleted = {p for p in subprocess.check_output(["git", "ls-files", "--deleted", "."], cwd=root, text=True).splitlines() if in_scope(p)}
-    except Exception:
-        tracked = set()
-        for dirpath, _, filenames in os.walk(root):
-            if "/.git" in dirpath or "/node_modules" in dirpath:
-                continue
-            for f in filenames:
-                rel = os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/")
-                tracked.add(rel)
-        deleted = set()
-    for path in sorted(p for p in deleted if p.endswith(".md")):
-        print(f"note: tracked but deleted from worktree, not scanned: {path}", file=sys.stderr)
-    md_files = sorted(f for f in tracked - deleted if f.endswith(".md"))
+    md_files = tracked_markdown_files(root)
 
     allow = load_allowlist(root)
     found = extract(root, md_files)

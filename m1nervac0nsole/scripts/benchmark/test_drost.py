@@ -44,12 +44,6 @@ class ChallengeTests(unittest.TestCase):
         self.assertEqual(drost.compose_project("DBEN-v1-001", "20261016-120000"), "dben-v1-001-20261016-120000")
         self.assertEqual(drost.compose_project("DBEN-v1-001", "run:1!"), "dben-v1-001-run1")
 
-    def test_host_port_parsing(self):
-        self.assertEqual(drost.host_port("0.0.0.0:32768\n"), 32768)
-        self.assertEqual(drost.host_port("[::]:49153"), 49153)
-        with self.assertRaises(SystemExit):
-            drost.host_port("no port here")
-
 
 class GroundTruthTests(unittest.TestCase):
     def _fixture(self, tmp: str, name: str, description: str = "Sign petitions as another user.", tags=None) -> str:

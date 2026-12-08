@@ -278,7 +278,7 @@ def create_sandbox(quota_mb=None):
     try:
         msb('create', '--name', NAME, '--conf', str(conf),
             '--hostname', 'agentlab-worker',
-            '--net-rule', 'allow@host:tcp:8080', '--net-rule', 'allow@host:tcp:8788')
+            '--net-rule', 'allow@host:tcp:8788')
     finally:
         if temporary:
             conf.unlink(missing_ok=True)
@@ -292,10 +292,9 @@ def resize_state(gb, confirmed):
     why this needs --yes and a stopped VM.
     """
     quota_mb = state_quota_mb(gb)
-    inspected = subprocess.run([str(MSB), 'inspect', NAME, '--format', 'json'],
-                               capture_output=True, text=True)
-    if inspected.returncode == 0:
-        if json.loads(inspected.stdout)['status'].lower() == 'running':
+    status = sandbox_status()
+    if status is not None:
+        if status == 'running':
             raise RuntimeError('Stop the VM first (./lab stop); the quota cannot change while it runs')
         if not confirmed:
             raise RuntimeError(f'resize-state recreates {NAME}: state/ is kept, but files written to the VM root '
@@ -310,9 +309,11 @@ def resize_state(gb, confirmed):
 GUEST_DIST = ROOT / 'deployment/guest-dist'
 M1NERVAC0NSOLE_SRC = ROOT / 'm1nervac0nsole'
 # Generated trees (out/, dist/, node_modules) are skipped: a build rewrites them,
-# so counting them would make every check stale. Everything else under the module is
-# an input, so a stray artifact costs a rebuild, never a stale binary.
-BUILD_SKIP = {'node_modules', '.next', 'out', 'dist', 'graphify-out', '__pycache__'}
+# so counting them would make every check stale. The canonical knowledge graph lives
+# at the repo root (graphify-out/). Non-embedded top-level trees (skills, docs,
+# screenshots, scripts) and markdown/Go-test files are excluded too.
+BUILD_SKIP = {'node_modules', '.next', 'out', 'dist', '__pycache__'}
+BUILD_SKIP_TOP = {'skills', 'docs', 'screenshots', 'scripts'}
 # Files the web build itself rewrites in place. They are not inputs, and counting
 # them would make every start stale right after a build.
 BUILD_SKIP_FILES = {'tsconfig.tsbuildinfo', 'next-env.d.ts'}
@@ -320,15 +321,15 @@ BUILD_SKIP_FILES = {'tsconfig.tsbuildinfo', 'next-env.d.ts'}
 
 def newest_build_input():
     """Newest mtime among the compiled binary's inputs: the Go and Next.js module,
-    excluding runtime-synced skills and guest Python scripts so editing those never
-    triggers a full binary rebuild."""
+    excluding runtime-synced skills, docs, screenshots, scripts, markdown, Go tests,
+    and generated outputs so editing those never triggers a full binary rebuild."""
     newest = 0.0
     if M1NERVAC0NSOLE_SRC.is_dir():
         for root, dirs, files in os.walk(M1NERVAC0NSOLE_SRC):
-            skip_skills = Path(root) == M1NERVAC0NSOLE_SRC
-            dirs[:] = [d for d in dirs if d not in BUILD_SKIP and not (skip_skills and d == 'skills')]
+            skip_top = Path(root) == M1NERVAC0NSOLE_SRC
+            dirs[:] = [d for d in dirs if d not in BUILD_SKIP and not (skip_top and d in BUILD_SKIP_TOP)]
             for name in files:
-                if name in BUILD_SKIP_FILES:
+                if name in BUILD_SKIP_FILES or name.endswith(('.md', '_test.go')):
                     continue
                 newest = max(newest, os.path.getmtime(os.path.join(root, name)))
     elif M1NERVAC0NSOLE_SRC.exists():
@@ -556,11 +557,10 @@ def start(vpn=None, quota_gb=None, reset_capture_settings=False):
     build_guest_dist()
     for name in other_running_agentlab():
         raise RuntimeError(f'Stop the previous {name} VM gracefully before sharing its persistent state')
-    result = subprocess.run([str(MSB), 'inspect', NAME, '--format', 'json'],
-                            capture_output=True, text=True)
-    if result.returncode:
+    status = sandbox_status()
+    if status is None:
         create_sandbox(state_quota_mb(quota_gb))
-    elif json.loads(result.stdout)['status'].lower() != 'running':
+    elif status != 'running':
         msb('start', NAME)
     if not guest_file('/dist/m1nervac0nsole'):
         raise RuntimeError(f'{NAME} predates the /dist mount that carries the current build; '
@@ -574,8 +574,13 @@ def start(vpn=None, quota_gb=None, reset_capture_settings=False):
         if vpn is not None:
             raise RuntimeError('m1nervac0nsole is already running without the requested VPN; run ./lab stop and start again with --vpn')
     else:
-        stage_vpn(vpn)
-        msb('exec', '-d', NAME, '--', 'python3', '/dist/guest-start.py')
+        cmd = ['exec', '-d', NAME, '--', 'python3', '/dist/guest-start.py']
+        if vpn is not None:
+            stage_vpn(vpn)
+        else:
+            # Clear any leftover profile inside guest-start.py without an extra msb exec spawn.
+            cmd.append('--clear-vpn')
+        msb(*cmd)
         launched = time.monotonic()
         deadline = launched + 120
         next_proc_check = launched + 3
@@ -623,16 +628,25 @@ def capture_settings_drift(token, reset=False):
 TERMINAL_TASK_STATUS = frozenset({'done', 'failed', 'timeout'})
 
 
-def sandbox_status():
-    """The sandbox status msb reports, or None when it has not been created."""
+def inspect_sandbox():
+    """Inspect NAME via msb, returning the parsed JSON object or None when unavailable."""
     result = subprocess.run([str(MSB), 'inspect', NAME, '--format', 'json'],
                             capture_output=True, text=True)
     if result.returncode:
         return None
     try:
-        return str(json.loads(result.stdout).get('status', '')).lower() or None
+        data = json.loads(result.stdout)
+        return data if isinstance(data, dict) else None
     except ValueError:
         return None
+
+
+def sandbox_status():
+    """The sandbox status msb reports, or None when it has not been created."""
+    info = inspect_sandbox()
+    if info is None:
+        return None
+    return str(info.get('status', '')).lower() or None
 
 
 def active_tasks():
@@ -1122,11 +1136,21 @@ def write_export(output, *, pairs=False, max_per_task=0, max_per_prompt=0, ancho
         )
     manifest['table_rows'] = counts
     manifest['completed_at'] = now()
+    known_hashes = {
+        'raw/' + segment['artifact']: segment['sha256']
+        for entry in (host_events, provider_proxy_traffic)
+        if entry is not None
+        for segment in entry.get('segments', ())
+    }
     hashes = {}
     for path in output.rglob('*'):
         if path.is_file() and not path.is_symlink():
-            with path.open('rb') as stream:
-                hashes[str(path.relative_to(output))] = hashlib.file_digest(stream, 'sha256').hexdigest()
+            rel = str(path.relative_to(output))
+            if rel in known_hashes:
+                hashes[rel] = known_hashes[rel]
+            else:
+                with path.open('rb') as stream:
+                    hashes[rel] = hashlib.file_digest(stream, 'sha256').hexdigest()
     manifest['sha256'] = hashes
     (output / 'manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
     summary = {'export': str(output), 'table_rows': counts, 'training': manifest['training']}

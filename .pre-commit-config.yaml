@@ -1,0 +1,15 @@
+# Root pre-commit configuration for AgentLab (see https://pre-commit.com).
+# Install from the repository root: pip install pre-commit && pre-commit install
+# Manual run: pre-commit run --all-files
+#
+# Mirrors the deterministic doc-link gate in .github/workflows/docs.yml and keeps
+# compatibility with m1nervac0nsole/.pre-commit-config.yaml.
+repos:
+  - repo: local
+    hooks:
+      - id: docs
+        name: Check internal document links, images, and anchor (#heading) integrity
+        entry: python3 -I m1nervac0nsole/scripts/check-doc-links.py
+        language: system
+        pass_filenames: false
+        always_run: true

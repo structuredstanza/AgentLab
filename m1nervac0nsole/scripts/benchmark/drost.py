@@ -78,14 +78,6 @@ def compose_project(challenge: str, run_id: str) -> str:
     return re.sub(r"[^a-z0-9_-]", "", f"{challenge.lower()}-{run_id}".lower())
 
 
-def host_port(output: str) -> int:
-    """Parse the host port out of `docker compose port` output."""
-    line = output.strip().splitlines()[-1] if output.strip() else ""
-    if ":" not in line:
-        raise SystemExit(f"could not parse a host port from docker compose output: {output!r}")
-    return int(line.rsplit(":", 1)[1])
-
-
 def container_host_port(project: str, cdir: pathlib.Path) -> int:
     """Host port published by the app service, whatever container port the
     challenge declares (most challenges use 8080, some use 5000: never assume)."""
