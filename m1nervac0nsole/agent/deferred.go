@@ -10,19 +10,19 @@ import (
 // deferredSystem builds an agent's system-prompt segments and cache boundary from
 // its DeferredInfo. When globally-available MCP tools are present, their names + a
 // "prefer core tools" instruction render into a <available-deferred-tools> block
-// placed as the LAST system-prompt segment, with DynamicBoundary set so the whole
-// (session-fixed) system prompt — including the block — is cached (design doc
-// §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
-// skill loads. Returns a single plain segment + boundary 0 when there is no global
-// block to add.
+// placed as the LAST static system-prompt segment. DynamicBoundary is always set
+// to len(system) so the static prefix — with or without global deferred tools —
+// carries a prompt-cache breakpoint; callers append per-run dynamic segments
+// after that boundary. Skill-gated MCP names stay out of the global block.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
-		return []string{sysText}, 0
+		system = []string{sysText}
+		return system, len(system)
 	}
 	system = []string{sysText, block}
-	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
+	boundary = len(system) // b >= len → whole static system prefix cached
 	return system, boundary
 }
 

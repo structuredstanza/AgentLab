@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/structuredstanza/AgentLab/m1nervac0nsole/notify"
 )
 
 // DBFinding is a row in the standalone findings table. It persists across task
@@ -785,6 +787,112 @@ func (d *DB) SetFindingStatusWithNode(ctx context.Context, id int64, status stri
 		return true, err
 	}
 	return true, nil
+}
+
+// BulkSetFindingStatusWithNode updates multiple findings' triage status, mirrors
+// into exploration_nodes, and records notification events inside a single tx.
+func (d *DB) BulkSetFindingStatusWithNode(ctx context.Context, ids []int64, status string) (int, error) {
+	seen := make(map[int64]struct{}, len(ids))
+	uniq := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id > 0 {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				uniq = append(uniq, id)
+			}
+		}
+	}
+	if len(uniq) == 0 {
+		return 0, nil
+	}
+	sort.Slice(uniq, func(i, j int) bool { return uniq[i] < uniq[j] })
+
+	var found int
+	err := d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, `
+SELECT id, vulnclass, name, severity, summary, task_id, asset_ids, status, node_id
+FROM findings
+WHERE id = ANY($1)
+ORDER BY id
+FOR UPDATE`, uniq)
+		if err != nil {
+			return err
+		}
+		type targetRow struct {
+			id        int64
+			vulnclass string
+			name      string
+			severity  string
+			summary   string
+			taskID    sql.NullInt64
+			assetIDs  []byte
+			from      string
+			nodeID    sql.NullInt64
+		}
+		var targets []targetRow
+		for rows.Next() {
+			var r targetRow
+			if err := rows.Scan(&r.id, &r.vulnclass, &r.name, &r.severity, &r.summary,
+				&r.taskID, &r.assetIDs, &r.from, &r.nodeID); err != nil {
+				rows.Close()
+				return err
+			}
+			targets = append(targets, r)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+
+		found = len(targets)
+		var changedIDs, changedNodeIDs []int64
+		var changedRows []targetRow
+		for _, r := range targets {
+			if r.from == status {
+				continue
+			}
+			changedIDs = append(changedIDs, r.id)
+			if r.nodeID.Valid {
+				changedNodeIDs = append(changedNodeIDs, r.nodeID.Int64)
+			}
+			changedRows = append(changedRows, r)
+		}
+		if len(changedIDs) == 0 {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id = ANY($1)`, changedIDs, status); err != nil {
+			return err
+		}
+		if len(changedNodeIDs) > 0 {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE exploration_nodes SET payload=jsonb_set(payload,'{status}',to_jsonb($2::text)) WHERE id = ANY($1)`,
+				changedNodeIDs, status); err != nil {
+				return err
+			}
+		}
+		for _, r := range changedRows {
+			var assets []int64
+			_ = json.Unmarshal(r.assetIDs, &assets)
+			RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, r.id, notify.Snapshot{
+				Kind:       notify.EventFindingStatusChanged,
+				FindingID:  r.id,
+				TaskID:     r.taskID.Int64,
+				VulnClass:  r.vulnclass,
+				Name:       r.name,
+				Severity:   r.severity,
+				Summary:    r.summary,
+				AssetIDs:   assets,
+				FromStatus: r.from,
+				ToStatus:   status,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return found, nil
 }
 
 // StaleFinding is one finding whose evidence moved past the report the

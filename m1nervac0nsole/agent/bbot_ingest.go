@@ -72,10 +72,7 @@ var (
 func readBbotJSONL(r io.Reader) (bbotIngest, int, error) {
 	var out bbotIngest
 	oversized, err := readJSONLines(r, func(line []byte) {
-		res, _ := parseBbotJSONL(bytes.NewReader(line)) // a bytes.Reader never fails
-		out.InScope = append(out.InScope, res.InScope...)
-		out.Intel = append(out.Intel, res.Intel...)
-		out.Skipped += res.Skipped
+		parseBbotLine(line, &out)
 	})
 	return out, oversized, err
 }
@@ -88,22 +85,26 @@ func parseBbotJSONL(r io.Reader) (bbotIngest, error) {
 		return out, err
 	}
 	for _, line := range bytes.Split(data, []byte{'\n'}) {
-		if len(bytes.TrimSpace(line)) == 0 {
-			continue
-		}
-		var raw bbotRawEvent
-		if json.Unmarshal(line, &raw) != nil {
-			out.Skipped++
-			continue
-		}
-		ev := bbotTyped(raw)
-		if raw.ScopeDistance != nil && *raw.ScopeDistance == 0 {
-			out.InScope = append(out.InScope, ev)
-		} else {
-			out.Intel = append(out.Intel, ev)
-		}
+		parseBbotLine(line, &out)
 	}
 	return out, nil
+}
+
+func parseBbotLine(line []byte, out *bbotIngest) {
+	if len(bytes.TrimSpace(line)) == 0 {
+		return
+	}
+	var raw bbotRawEvent
+	if json.Unmarshal(line, &raw) != nil {
+		out.Skipped++
+		return
+	}
+	ev := bbotTyped(raw)
+	if raw.ScopeDistance != nil && *raw.ScopeDistance == 0 {
+		out.InScope = append(out.InScope, ev)
+	} else {
+		out.Intel = append(out.Intel, ev)
+	}
 }
 
 // bbotTyped validates the typed fields and quotes the free text.

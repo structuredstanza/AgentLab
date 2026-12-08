@@ -11,9 +11,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
-	"github.com/structuredstanza/norma/agentcore"
 	"github.com/structuredstanza/norma/llm"
-	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
 	"github.com/structuredstanza/norma/transcript"
 )
@@ -140,61 +138,34 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = intercept.WithToolAliases(ctx, def.ToolAliases)
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir), def)
-	// The gateway accepts no anonymous request, so both the Bash env and WebFetch
-	// carry this run's session credential, never the bare address.
-	proxy := runProxyURL(ctx, c.proxyAddr)
-	opts := agentcore.Options{
+	spec := baseAgentSpec{
 		Provider:        c.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // Go through the recording proxy to leave a trace; load the proxy CA to verify the HTTPS certificates re-signed by MITM
-		WebFetchProxy:   proxy,
-		WebFetchCACert:  c.proxyCACert,
-		// Web search (optional). ddgs requires no key; brave-free requires BraveKey; tavily requires TavilyKey.
-		// WebSearchProxy is a standalone egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic; if empty, connect directly.
-		EnableWebSearch:       ws.Enabled,
-		WebSearchBackend:      ws.Backend,
-		BraveSearchAPIKey:     ws.BraveKey,
-		TavilySearchAPIKey:    ws.TavilyKey,
-		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
-		DeepSeekSearchModel:   ws.DeepSeekModel,
-		WebSearchProxy:        ws.Proxy,
-		BashEnv:               ProxyEnv(proxy, c.proxyCACert), // Bash subcommands go through the proxy and trust the CA by default
-		WorkingDir:            sessionWorkDir,
-		MaxTurns:              maxTurns,
-		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
-		Todos:                 actool.NewTodoStore(),
-		// large tool output spills to cmd-output/ under the session dir.
-		// The spill file keeps everything; MaxToolOutputChars bounds only the head
-		// fed back to the model. 30k (the default) is generous enough that a live
-		// worker call carried 253 KB of tool results — 76% of a 341 KB request —
-		// where 5 messages over 8 KB accounted for 22% of it, re-sent every turn.
-		// The median result is 3.4 KB, so most outputs are untouched at this cap.
-		ToolOutputDir:      filepath.Join(sessionWorkDir, "cmd-output"),
-		MaxToolOutputChars: 8000,
-		// When the budget (step count) is hit, the SDK runs a wrap-up: it outputs a one-sentence summary. The prompt and wrap-up turn count are editable in the backend per agent key
-		// (each custom agent has its own copy; empty or 0 uses the general default of 10 turns).
-		Settlement:   wrapupSettlement(agentKey, nil),
-		NonStreaming: c.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
-		MaxTokens:    c.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
-		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
-		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
+		Deferred:        def,
+		Proxy:           runProxyURL(ctx, c.proxyAddr),
+		ProxyCACert:     c.proxyCACert,
+		WebSearch:       ws,
+		WorkingDir:      sessionWorkDir,
+		ToolOutputDir:   chatToolOutputDir(sessionWorkDir),
+		MaxTurns:        maxTurns,
+		MaxDuration:     maxDuration,
+		Window:          c.window,
+		Todos:           actool.NewTodoStore(),
+		Settlement:      wrapupSettlement(agentKey, nil),
+		Transcript:      c.tx,
+		SessionID:       sessionID,
+		NonStreaming:    c.nonStreaming(),
+		MaxTokens:       c.maxTokens(),
+		NoaEnabled:      c.noaEnabledFn,
+		NoaArchiveRoot:  c.workDir,
+		NoaSessionID:    "chat-" + sessionID,
 	}
 	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
+		spec.Hooks = c.guard.Hooks()
 	}
-	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
-		opts.Transcript = c.tx
-		opts.SessionID = sessionID
-	}
-	// Experimental feature: when enabled, context compression is taken over by noa (archives are kept persistently under <workDir>/noa/<SessionID>).
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	opts := baseAgentOptions(spec)
 	ctx, s := newSession(ctx, opts)
 	defer s.Close()
 	// reload prior conversation so the agent has context across turns (each Chat is

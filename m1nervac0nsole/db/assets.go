@@ -61,23 +61,6 @@ type Asset struct {
 	TaskSourceNodeID  *int64         `json:"task_source_node_id,omitempty"`
 }
 
-// AuthItem is one entry in the auth array.
-type AuthItem struct {
-	Type        string `json:"type,omitempty"`
-	Username    string `json:"username,omitempty"`
-	Password    string `json:"password,omitempty"`
-	Token       string `json:"token,omitempty"`
-	Description string `json:"description,omitempty"`
-}
-
-// ParamItem is one entry in the params array.
-type ParamItem struct {
-	Location string `json:"location"`
-	Name     string `json:"name"`
-	Value    string `json:"value,omitempty"`
-	Type     string `json:"type,omitempty"`
-}
-
 // Port provenance values. A port is either asserted by a model (insert_assets
 // and every other writer) or observed by a connection this process made. Rows
 // written before the field existed carry none and read as model.
@@ -252,13 +235,36 @@ func marshalPortServices(ps []PortService) (string, error) {
 	return marshalJSONBArray(items)
 }
 
-// nullableInt64 returns sql.NullInt64.
+// nullableInt returns nil when v is 0 so optional integer columns store NULL.
 func nullableInt(v int) interface{} {
 	if v == 0 {
 		return nil
 	}
 	return v
 }
+
+const (
+	sqlMergeScopeCompany = `    company_id     = CASE
+        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
+        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
+    END,
+    company_source = CASE
+        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
+        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
+        ELSE assets.company_source
+    END,`
+	sqlMergeAppCompany = `    company_id      = CASE
+        WHEN EXCLUDED.company_source = 'explicit' THEN EXCLUDED.company_id
+        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
+        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
+    END,
+    company_source  = CASE
+        WHEN EXCLUDED.company_source = 'explicit' THEN 'explicit'
+        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
+        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
+        ELSE assets.company_source
+    END,`
+)
 
 // =====================================================================
 // UpsertRootDomain
@@ -305,15 +311,7 @@ INSERT INTO assets(type, domain, root_domain, icp, company_id, company_source, t
 VALUES ('root_domain', $1, $1, $2, $3, 'scope', $4::bigint[])
 ON CONFLICT (domain) WHERE type = 'root_domain' DO UPDATE SET
     icp        = COALESCE(EXCLUDED.icp, assets.icp),
-    company_id = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     extra      = assets.extra || EXCLUDED.extra,
     last_seen  = now()
@@ -407,15 +405,7 @@ ON CONFLICT (ip) WHERE type = 'ip' DO UPDATE SET
         )
     ),
     c_segment  = COALESCE(assets.c_segment, EXCLUDED.c_segment),
-    company_id = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen  = now()
 RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs).Scan(&id)
@@ -561,19 +551,6 @@ LIMIT $2`, taskID, limit)
 	return out, rows.Err()
 }
 
-// AppendIPBoundDomain appends a domain to an existing IP asset's bound_domains.
-func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
-	if ipStr == "" || domain == "" {
-		return nil
-	}
-	_, err := s.db.Exec(`
-UPDATE assets SET
-    bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(bound_domains || ARRAY[$1::text]))),
-    last_seen = now()
-WHERE type = 'ip' AND ip = $2`, domain, ipStr)
-	return err
-}
-
 // =====================================================================
 // UpsertSubdomain
 // =====================================================================
@@ -671,15 +648,7 @@ ON CONFLICT (domain, COALESCE(record_type,'')) WHERE type = 'subdomain' DO UPDAT
     ip           = COALESCE(EXCLUDED.ip, assets.ip),
     c_segment    = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     icp          = COALESCE(EXCLUDED.icp, assets.icp),
-    company_id   = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     task_ids     = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     record_value = (SELECT ARRAY(SELECT DISTINCT unnest(assets.record_value || EXCLUDED.record_value))),
     extra        = assets.extra || EXCLUDED.extra,
@@ -760,17 +729,7 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    company_id      = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN EXCLUDED.company_id
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source  = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN 'explicit'
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeAppCompany + `
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -782,17 +741,7 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
     app_icp         = COALESCE(EXCLUDED.app_icp, assets.app_icp),
-    company_id      = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN EXCLUDED.company_id
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source  = CASE
-        WHEN EXCLUDED.company_source = 'explicit' THEN 'explicit'
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeAppCompany + `
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     last_seen       = now()
 RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
@@ -901,15 +850,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
         )
     ),
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    company_id     = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     last_seen      = now()
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
@@ -1037,15 +978,7 @@ ON CONFLICT (COALESCE(domain,''), COALESCE(ip,''), port, service_name) WHERE typ
         )
     ),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    company_id = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     last_seen  = now()
 RETURNING id`,
 		serviceName, domainVal, ipVal, req.Port, rootDomainVal,
@@ -1172,15 +1105,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     ip         = COALESCE(EXCLUDED.ip,        assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
-    company_id = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
-        ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
-    END,
-    company_source = CASE
-        WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN 'explicit'
-        WHEN EXCLUDED.company_id IS NOT NULL THEN 'scope'
-        ELSE assets.company_source
-    END,
+` + sqlMergeScopeCompany + `
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
@@ -1558,15 +1483,6 @@ func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 	}
 	defer rows.Close()
 	return scanAssets(rows)
-}
-
-// DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.
-func (s *AssetStore) DeleteByCompanyID(companyID int64) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM assets WHERE company_id = $1`, companyID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
 }
 
 // DeleteByHost hard-deletes every asset whose host exactly matches the given value:

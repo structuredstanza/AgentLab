@@ -1201,6 +1201,7 @@ ALTER TABLE findings ADD COLUMN IF NOT EXISTS screenshots JSONB NOT NULL DEFAULT
 CREATE INDEX IF NOT EXISTS idx_findings_task ON findings(task_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_time ON findings(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_findings_status ON findings(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_findings_node ON findings(node_id) WHERE node_id IS NOT NULL;
 -- The "by asset" view looks up findings via asset_ids @> '[<id>]'; without this GIN index it becomes a full table scan.
 CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_ids jsonb_path_ops);
 

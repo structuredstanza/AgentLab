@@ -43,13 +43,17 @@ func ParseFindingProofArgs(raw json.RawMessage) (quotes []string, poe int, err e
 	if err = json.Unmarshal(raw, &args); err != nil {
 		return nil, 0, err
 	}
-	if args.PoELevel != nil {
-		poe = *args.PoELevel
+	return validateFindingProofArgs(args.EvidenceQuotes, args.PoELevel)
+}
+
+func validateFindingProofArgs(rawQuotes []string, poeLevel *int) (quotes []string, poe int, err error) {
+	if poeLevel != nil {
+		poe = *poeLevel
 	}
 	if !db.ValidPoELevel(poe) {
 		return nil, 0, fmt.Errorf("poe_level must be 0-4 (got %d)", poe)
 	}
-	for _, q := range args.EvidenceQuotes {
+	for _, q := range rawQuotes {
 		if q = strings.TrimSpace(q); q != "" {
 			quotes = append(quotes, q)
 		}

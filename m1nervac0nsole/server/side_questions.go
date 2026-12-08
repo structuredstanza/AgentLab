@@ -52,8 +52,45 @@ type sideQuestionState struct {
 	latest       map[string]sidequestion.Snapshot
 	seen         map[string][2]int64
 	runs         map[string]sideRun
+	watchers     map[string]map[chan struct{}]struct{}
 	done         chan struct{}
 	outputTokens int
+}
+
+func (s *Server) subscribeSide(id string) (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	s.side.mu.Lock()
+	if s.side.watchers == nil {
+		s.side.watchers = map[string]map[chan struct{}]struct{}{}
+	}
+	set := s.side.watchers[id]
+	if set == nil {
+		set = map[chan struct{}]struct{}{}
+		s.side.watchers[id] = set
+	}
+	set[ch] = struct{}{}
+	s.side.mu.Unlock()
+	return ch, func() {
+		s.side.mu.Lock()
+		if set := s.side.watchers[id]; set != nil {
+			delete(set, ch)
+			if len(set) == 0 {
+				delete(s.side.watchers, id)
+			}
+		}
+		s.side.mu.Unlock()
+	}
+}
+
+func (s *Server) notifySide(id string) {
+	s.side.mu.Lock()
+	for ch := range s.side.watchers[id] {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+	s.side.mu.Unlock()
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
@@ -306,16 +343,21 @@ func (s *Server) handleSideQuestions(w http.ResponseWriter, r *http.Request, p s
 	if r.Method == "DELETE" {
 		s.side.commands.Lock()
 		defer s.side.commands.Unlock()
+		var clearedIDs []string
 		s.side.mu.Lock()
-		for _, run := range s.side.runs {
+		for id, run := range s.side.runs {
 			if run.key == key {
 				run.cancel()
+				clearedIDs = append(clearedIDs, id)
 			}
 		}
 		s.side.mu.Unlock()
 		if err := s.m.pg.ClearSideHistory(r.Context(), key); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+		for _, id := range clearedIDs {
+			s.notifySide(id)
 		}
 		writeJSON(w, 200, map[string]bool{"cleared": true})
 		return
@@ -443,26 +485,30 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 		}
 		delete(s.side.runs, e.ID)
 		s.side.mu.Unlock()
+		s.notifySide(e.ID)
 	}()
 	ctx = transcript.WithSessionID(ctx, fmt.Sprintf("exp%d-btw-%s", parent.ExplorationID, e.ID))
 	if parent.TaskID > 0 {
 		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(parent.TaskID, 10))
 	}
-	// Deletions can race between request insertion and registration. Observe the
-	// persisted lifecycle even while a provider is blocked without emitting text.
+	// Deletions can race between request insertion and registration. Wake on
+	// explicit notifications and keep a slow fallback poll for out-of-band DB deletes.
 	go func() {
-		tick := time.NewTicker(500 * time.Millisecond)
+		watchCh, unwatch := s.subscribeSide(e.ID)
+		defer unwatch()
+		tick := time.NewTicker(5 * time.Second)
 		defer tick.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-watchCh:
 			case <-tick.C:
-				row, err := s.m.pg.SideRequest(ctx, e.ID)
-				if err == nil && (row == nil || !row.Running()) {
-					cancel()
-					return
-				}
+			}
+			row, err := s.m.pg.SideRequest(ctx, e.ID)
+			if err == nil && (row == nil || !row.Running()) {
+				cancel()
+				return
 			}
 		}
 	}()
@@ -476,6 +522,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			log.Printf("[btw] answer persistence: %v", err)
 			return true, err
 		}
+		s.notifySide(e.ID)
 		return ok, nil
 	}
 	memory, runErr := s.m.pg.SideMemory(ctx, e)
@@ -538,6 +585,7 @@ func (s *Server) cancelSideRequest(w http.ResponseWriter, r *http.Request) {
 		run.cancel()
 	}
 	s.side.mu.Unlock()
+	s.notifySide(e.ID)
 	writeJSON(w, 200, map[string]bool{"cancelled": true})
 }
 
@@ -561,7 +609,9 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
 	seq := int64(-1)
-	tick := time.NewTicker(250 * time.Millisecond)
+	watchCh, unwatch := s.subscribeSide(id)
+	defer unwatch()
+	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
@@ -593,6 +643,7 @@ func (s *Server) sideEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-s.ctx.Done():
 			return
+		case <-watchCh:
 		case <-tick.C:
 		case <-heartbeat.C:
 			fmt.Fprint(w, ": keepalive\n\n")

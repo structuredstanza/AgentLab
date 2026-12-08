@@ -451,9 +451,6 @@ func (m *Manager) SetWorkers(n int) error {
 	return m.pg.SetSetting(settingWorkers, strconv.Itoa(n))
 }
 
-// Enrich returns the asset auto-completion engine (may be nil if init failed).
-func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
-
 // ManagerOption configures NewManager. Secrets at rest is opt-in because it
 // encrypts credential columns under a key file: tests build managers with
 // throwaway data dirs against a shared database, and encrypting there would

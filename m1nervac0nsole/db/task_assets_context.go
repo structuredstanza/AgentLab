@@ -177,13 +177,7 @@ ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs..
 	return out, total, rows.Err()
 }
 
-// HostsByTaskWithSources resolves exact HTTP host candidates from assets that
-// are attached to, anchored by, or in scope for the current task or a direct
-// source. Traffic remains global and is not copied. This read helper must not be
-// used for destructive task cleanup; HostsByTask intentionally retains that
-// narrower, task-owned behavior.
-func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
-	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`,
+const taskContextAssetsCTE = `WITH ` + directTaskContextCTE + `,
 context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
@@ -207,7 +201,46 @@ context_assets AS (
        ))
   )
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+)`
+
+// HostCountByTaskWithSources returns the number of distinct HTTP host
+// candidates in the task's context without transferring or sorting host strings.
+func (s *AssetStore) HostCountByTaskWithSources(taskID int64) (int, error) {
+	var count int
+	err := s.db.QueryRow(taskContextAssetsCTE+`,
+ctx_rows AS (
+  SELECT COALESCE(a.domain,'') AS domain, COALESCE(a.ip,'') AS ip, COALESCE(a.url,'') AS url
+  FROM assets a JOIN context_assets ctx ON ctx.id=a.id
+),
+host_candidates AS (
+  SELECT lower(btrim(domain)) AS host FROM ctx_rows WHERE btrim(domain) <> ''
+  UNION
+  SELECT lower(btrim(ip)) AS host FROM ctx_rows WHERE btrim(ip) <> ''
+  UNION
+  SELECT lower(
+    CASE
+      WHEN hostport ~ '^\[[^\]]+\]' THEN regexp_replace(hostport, '^\[([^\]]+)\].*$', '\1')
+      ELSE split_part(hostport, ':', 1)
+    END
+  ) AS host
+  FROM (
+    SELECT regexp_replace(regexp_replace(regexp_replace(btrim(url), '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[/?#].*$', ''), '^[^@]*@', '') AS hostport
+    FROM ctx_rows
+    WHERE url ~ '^[A-Za-z][A-Za-z0-9+.-]*://'
+  ) u
+  WHERE hostport <> ''
 )
+SELECT COUNT(DISTINCT host) FROM host_candidates WHERE host <> ''`, taskID).Scan(&count)
+	return count, err
+}
+
+// HostsByTaskWithSources resolves exact HTTP host candidates from assets that
+// are attached to, anchored by, or in scope for the current task or a direct
+// source. Traffic remains global and is not copied. This read helper must not be
+// used for destructive task cleanup; HostsByTask intentionally retains that
+// narrower, task-owned behavior.
+func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
+	rows, err := s.db.Query(taskContextAssetsCTE+`
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a JOIN context_assets ctx ON ctx.id=a.id`, taskID)
 	if err != nil {

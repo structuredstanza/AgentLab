@@ -275,9 +275,6 @@ func parseSecretKey(s string) ([]byte, error) {
 	return nil, errors.New("must be 32 bytes, base64 or hex encoded")
 }
 
-// ParseSecretKey parses a 32-byte base64- or hex-encoded secret key.
-func ParseSecretKey(s string) ([]byte, error) { return parseSecretKey(s) }
-
 func secretKeyPath(keyDir string) string {
 	if v := strings.TrimSpace(os.Getenv(secretKeyFileEnv)); v != "" {
 		return v

@@ -612,62 +612,6 @@ func (s *Server) resolveFindingEvidence(f *db.DBFinding) {
 	f.Evidence = body
 }
 
-// resolveReportEvidence fills each finding node's evidence from the spilled file
-// when its standalone row kept only a path. The deliverable report renders the
-// node payload, and the body lives only in the file, so it is read here rather
-// than stored back on the node (a list query must not carry it).
-func (s *Server) resolveReportEvidence(taskID int64, nodes []*db.Node) {
-	rows, err := s.m.pg.Query(`SELECT node_id, evidence_path FROM findings
-WHERE task_id=$1 AND node_id IS NOT NULL AND evidence_path <> ''`, taskID)
-	if err != nil {
-		log.Printf("[report] resolve spilled evidence for task %d: %v", taskID, err)
-		return
-	}
-	defer rows.Close()
-	paths := map[int64]string{}
-	for rows.Next() {
-		var nodeID int64
-		var path string
-		if err := rows.Scan(&nodeID, &path); err != nil {
-			log.Printf("[report] resolve spilled evidence for task %d: %v", taskID, err)
-			return
-		}
-		paths[nodeID] = path
-	}
-	if err := rows.Err(); err != nil {
-		log.Printf("[report] resolve spilled evidence for task %d: %v", taskID, err)
-		return
-	}
-	for i, n := range nodes {
-		path := paths[n.ID]
-		if path == "" {
-			continue
-		}
-		body, err := s.evidenceStore().ReadFindingEvidence(path)
-		if err != nil {
-			log.Printf("[report] read spilled evidence for node #%d: %v", n.ID, err)
-			continue
-		}
-		var payload map[string]any
-		if err := json.Unmarshal(n.Payload, &payload); err != nil {
-			continue
-		}
-		evidence, _ := payload["evidence"].(map[string]any)
-		if evidence == nil {
-			evidence = map[string]any{}
-		}
-		evidence["poc"] = body
-		payload["evidence"] = evidence
-		raw, err := json.Marshal(payload)
-		if err != nil {
-			continue
-		}
-		patched := *n
-		patched.Payload = raw
-		nodes[i] = &patched
-	}
-}
-
 // ---- Activity (frontend "Activity") ----
 
 type ActivityDTO struct {

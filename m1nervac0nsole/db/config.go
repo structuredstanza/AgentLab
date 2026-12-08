@@ -1008,24 +1008,6 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	return out, nil
 }
 
-// MCPToolNames returns the cached tool names for a server (empty until discovered).
-func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT tool_name FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var n string
-		if err := rows.Scan(&n); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
-}
-
 // MCPTool is one cached tool of an MCP server (name + description).
 type MCPTool struct {
 	Name        string `json:"name"`

@@ -103,6 +103,7 @@ type BudgetLedger struct {
 	plannerRuns  int64
 	plannerSpent Spend
 	wrapup       bool // the forced wrap-up has started
+	watchers     map[chan struct{}]struct{}
 }
 
 // NewBudgetLedger returns nil when no budget is set: callers then change nothing.
@@ -133,9 +134,42 @@ func (l *BudgetLedger) SyncSpent(total Spend) {
 		return
 	}
 	l.mu.Lock()
+	changed := total.Tokens > l.spent.Tokens || total.Turns > l.spent.Turns
 	l.spent.Tokens = max(l.spent.Tokens, total.Tokens)
 	l.spent.Turns = max(l.spent.Turns, total.Turns)
+	if changed {
+		l.notifyLocked()
+	}
 	l.mu.Unlock()
+}
+
+// Watch returns a notification channel signaled whenever spend increases on
+// this ledger, plus an unsubscribe function.
+func (l *BudgetLedger) Watch() (<-chan struct{}, func()) {
+	if l == nil {
+		return make(chan struct{}), func() {}
+	}
+	ch := make(chan struct{}, 1)
+	l.mu.Lock()
+	if l.watchers == nil {
+		l.watchers = make(map[chan struct{}]struct{})
+	}
+	l.watchers[ch] = struct{}{}
+	l.mu.Unlock()
+	return ch, func() {
+		l.mu.Lock()
+		delete(l.watchers, ch)
+		l.mu.Unlock()
+	}
+}
+
+func (l *BudgetLedger) notifyLocked() {
+	for ch := range l.watchers {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
 }
 
 // Record meters one task-level call (the planner's own rounds).
@@ -146,6 +180,7 @@ func (l *BudgetLedger) Record(u llm.Usage) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.spent = addUsage(l.spent, u)
+	l.notifyLocked()
 }
 
 // BudgetState is one decision snapshot of the task level.
@@ -205,19 +240,6 @@ func (l *BudgetLedger) State() BudgetState {
 	}
 }
 
-// BeginWrapup marks the forced wrap-up; true only for the first caller, so the
-// wrap-up runs exactly once. Running workers see an exhausted budget from here on.
-func (l *BudgetLedger) BeginWrapup() bool {
-	if l == nil {
-		return false
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	first := !l.wrapup
-	l.wrapup = true
-	return first
-}
-
 // Line is the one-line remaining budget shown to the planner and logged.
 func (s BudgetState) Line() string {
 	of := func(rem, capacity int64) string {
@@ -248,6 +270,7 @@ func (m *IntentMeter) Record(u llm.Usage) {
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
+	m.l.notifyLocked()
 }
 
 // SetSpent raises the run's spend to an absolute value (the engine syncs it from
@@ -332,6 +355,7 @@ func (m *PlannerMeter) Record(u llm.Usage) {
 	m.l.mu.Lock()
 	defer m.l.mu.Unlock()
 	m.spent, m.l.spent = addUsage(m.spent, u), addUsage(m.l.spent, u)
+	m.l.notifyLocked()
 }
 
 // Remaining is this planner round's effective remaining budget. Normal rounds

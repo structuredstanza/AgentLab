@@ -12,16 +12,11 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/nativeproxy"
 )
 
-var (
-	usageCacheInst *usageCache
-	usageCacheOnce sync.Once
-)
-
 func (s *Server) getUsageCache() *usageCache {
-	usageCacheOnce.Do(func() {
-		usageCacheInst = newUsageCache()
+	s.usageCacheOnce.Do(func() {
+		s.usageCacheInst = newUsageCache()
 	})
-	return usageCacheInst
+	return s.usageCacheInst
 }
 
 // ProfileUsageEntry matches Contract 3 for a single profile quota status.
@@ -291,17 +286,26 @@ func (s *Server) getUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var results []ProfileUsageEntry
+	oauthProfiles := make([]*db.LLMProfile, 0, len(profiles))
 	for _, p := range profiles {
 		if nativeProxyProvider(p.AuthMethod) == "" {
 			continue // api-key profiles omitted
 		}
-		entry := s.getOrFetchUsage(r.Context(), p)
-		results = append(results, entry)
+		oauthProfiles = append(oauthProfiles, p)
 	}
 
-	if results == nil {
-		results = []ProfileUsageEntry{}
+	results := make([]ProfileUsageEntry, len(oauthProfiles))
+	if len(oauthProfiles) > 0 {
+		var wg sync.WaitGroup
+		for i, p := range oauthProfiles {
+			wg.Add(1)
+			go func(idx int, prof *db.LLMProfile) {
+				defer wg.Done()
+				results[idx] = s.getOrFetchUsage(r.Context(), prof)
+			}(i, p)
+		}
+		wg.Wait()
 	}
+
 	writeJSON(w, 200, UsageListResponse{Profiles: results})
 }

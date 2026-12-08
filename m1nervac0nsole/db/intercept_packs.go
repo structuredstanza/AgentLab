@@ -19,33 +19,43 @@ type InterceptRulePack struct {
 // Rows outside the packs are never touched.
 func (d *DB) SeedInterceptRulePacks(packs []InterceptRulePack) error {
 	for _, p := range packs {
-		var packEnabled bool
-		if err := d.QueryRow(`SELECT COALESCE(bool_or(enabled), false) FROM intercept_rules WHERE pack=$1`,
-			p.Name).Scan(&packEnabled); err != nil {
-			return fmt.Errorf("rule pack %s: %w", p.Name, err)
+		if len(p.Rules) == 0 {
+			continue
 		}
-		for _, r := range p.Rules {
-			var exists bool
-			if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE pack=$1 AND name=$2)`,
-				p.Name, r.Name).Scan(&exists); err != nil {
-				return fmt.Errorf("rule pack %s/%s: %w", p.Name, r.Name, err)
-			}
-			if exists {
-				if _, err := d.Exec(`
-UPDATE intercept_rules
-   SET priority=$3, match_target=$4, match_type=$5, pattern=$6, action=$7, message=$8
- WHERE pack=$1 AND name=$2`,
-					p.Name, r.Name, r.Priority, r.MatchTarget, r.MatchType, r.Pattern, r.Action, r.Message); err != nil {
-					return fmt.Errorf("update rule pack %s/%s: %w", p.Name, r.Name, err)
-				}
-				continue
-			}
-			if _, err := d.Exec(`
+		names := make([]string, len(p.Rules))
+		priorities := make([]int32, len(p.Rules))
+		targets := make([]string, len(p.Rules))
+		types := make([]string, len(p.Rules))
+		patterns := make([]string, len(p.Rules))
+		actions := make([]string, len(p.Rules))
+		messages := make([]string, len(p.Rules))
+		for i, r := range p.Rules {
+			names[i] = r.Name
+			priorities[i] = int32(r.Priority)
+			targets[i] = r.MatchTarget
+			types[i] = r.MatchType
+			patterns[i] = r.Pattern
+			actions[i] = r.Action
+			messages[i] = r.Message
+		}
+		if _, err := d.Exec(`
+WITH cur AS (
+	SELECT COALESCE(bool_or(enabled), false) AS pack_enabled
+	FROM intercept_rules WHERE pack=$1
+)
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, pack, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, false, 60, 'deny')`,
-				r.Name, packEnabled, r.Priority, r.MatchTarget, r.MatchType, r.Pattern, r.Action, r.Message, p.Name); err != nil {
-				return fmt.Errorf("insert rule pack %s/%s: %w", p.Name, r.Name, err)
-			}
+SELECT u.name, cur.pack_enabled, u.priority, u.match_target, u.match_type, u.pattern, u.action, u.message, $1, false, 60, 'deny'
+FROM cur, unnest($2::text[], $3::int[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[])
+	AS u(name, priority, match_target, match_type, pattern, action, message)
+ON CONFLICT (pack, name) WHERE pack <> '' DO UPDATE SET
+	priority=EXCLUDED.priority,
+	match_target=EXCLUDED.match_target,
+	match_type=EXCLUDED.match_type,
+	pattern=EXCLUDED.pattern,
+	action=EXCLUDED.action,
+	message=EXCLUDED.message`,
+			p.Name, names, priorities, targets, types, patterns, actions, messages); err != nil {
+			return fmt.Errorf("seed rule pack %s: %w", p.Name, err)
 		}
 	}
 	return nil

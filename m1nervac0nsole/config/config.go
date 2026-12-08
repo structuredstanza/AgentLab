@@ -102,15 +102,21 @@ func Path() string {
 // does not: silently ignoring it would run with defaults while the operator
 // believes the file is in effect.
 func Load() (Config, error) {
+	cfg, _, err := loadWithPath()
+	return cfg, err
+}
+
+func loadWithPath() (Config, string, error) {
 	var c Config
-	b, err := os.ReadFile(Path())
+	path := Path()
+	b, err := os.ReadFile(path)
 	if err != nil {
-		return c, nil
+		return c, path, nil
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
-		return Config{}, fmt.Errorf("configuration file %s is not valid JSON: %w", Path(), err)
+		return Config{}, path, fmt.Errorf("configuration file %s is not valid JSON: %w", path, err)
 	}
-	return c, nil
+	return c, path, nil
 }
 
 // SkillDir returns the skill root directory with precedence:
@@ -143,18 +149,18 @@ func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("M1NERVAC0NSOLE_PG_DSN")); v != "" {
 		return v, "environment variable M1NERVAC0NSOLE_PG_DSN", nil
 	}
-	cfg, err := Load()
+	cfg, path, err := loadWithPath()
 	if err != nil {
 		return "", "", err
 	}
 	db := cfg.Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
-		return d, fmt.Sprintf("configuration file %s (database.dsn)", Path()), nil
+		return d, fmt.Sprintf("configuration file %s (database.dsn)", path), nil
 	}
 	if db.Host != "" || db.DBName != "" || db.User != "" {
-		return db.buildDSN(), fmt.Sprintf("configuration file %s (database field)", Path()), nil
+		return db.buildDSN(), fmt.Sprintf("configuration file %s (database field)", path), nil
 	}
-	return "", "", fmt.Errorf("no database settings found: environment variable M1NERVAC0NSOLE_PG_DSN is not set, and the configuration file %s has no database setting (dsn or host/user/dbname). Create the configuration file or set the environment variable, then try again", Path())
+	return "", "", fmt.Errorf("no database settings found: environment variable M1NERVAC0NSOLE_PG_DSN is not set, and the configuration file %s has no database setting (dsn or host/user/dbname). Create the configuration file or set the environment variable, then try again", path)
 }
 
 func (d Database) buildDSN() string {

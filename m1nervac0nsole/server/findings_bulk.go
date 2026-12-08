@@ -40,20 +40,11 @@ func (s *Server) bulkFindingStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "at most 200 ids per batch")
 		return
 	}
-	updated := 0
-	for _, id := range body.IDs {
-		if id <= 0 {
-			continue
-		}
-		found, err := s.m.pg.SetFindingStatusWithNode(r.Context(), id, status)
-		if err != nil {
-			log.Printf("[findings] bulk status %d failed: %v", id, err)
-			writeErr(w, http.StatusInternalServerError, "finding status update failed")
-			return
-		}
-		if found {
-			updated++
-		}
+	updated, err := s.m.pg.BulkSetFindingStatusWithNode(r.Context(), body.IDs, status)
+	if err != nil {
+		log.Printf("[findings] bulk status failed: %v", err)
+		writeErr(w, http.StatusInternalServerError, "finding status update failed")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"updated": updated})
 }

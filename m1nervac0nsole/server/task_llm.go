@@ -490,23 +490,82 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks(ctx))
 }
 
+type taskLLMCallState struct {
+	selCtx          context.Context
+	currentProvider llm.Provider
+	currentRetry    agent.RetryConfig
+	fallbackIndex   int
+}
+
+func newTaskLLMCallState(ctx context.Context, selection taskLLMSelection) taskLLMCallState {
+	selCtx := ctx
+	if len(selection.refusalFallback) > 0 {
+		selCtx = agent.WithAllowedFallbackChoices(selCtx, selection.fallbackChoices())
+	}
+	fallbackIndex := selection.initialFallbackIndex
+	if selection.currentModel == "" {
+		fallbackIndex = -1
+	}
+	return taskLLMCallState{
+		selCtx:          selCtx,
+		currentProvider: selection.provider,
+		currentRetry:    selection.retry,
+		fallbackIndex:   fallbackIndex,
+	}
+}
+
+func (st *taskLLMCallState) tryRefusalFallback(selection taskLLMSelection, msgCount int) (bool, error) {
+	if st.fallbackIndex+1 >= len(selection.refusalFallback) || selection.fallbackProvider == nil {
+		return false, nil
+	}
+	st.fallbackIndex++
+	entry := selection.refusalFallback[st.fallbackIndex]
+	fbProv, fbRetry, fbErr := selection.fallbackProvider(entry)
+	if fbErr != nil {
+		return false, fbErr
+	}
+	st.currentProvider = fbProv
+	st.currentRetry = fbRetry
+	if selection.isNative {
+		fromList := make([]string, 0, st.fallbackIndex+1)
+		if selection.currentModel != "" {
+			fromList = append(fromList, selection.currentModel)
+		} else if selection.primaryModel != "" {
+			fromList = append(fromList, selection.primaryModel)
+		}
+		for k := range st.fallbackIndex {
+			if selection.refusalFallback[k].Model != "" {
+				fromList = append(fromList, selection.refusalFallback[k].Model)
+			}
+		}
+		st.selCtx = llmrec.WithHandoffMetadata(st.selCtx, llmrec.HandoffMetadata{
+			FromModels:  fromList,
+			ToModel:     entry.Model,
+			Kind:        "readable_history",
+			PrefixCount: msgCount,
+		})
+	}
+	return true, nil
+}
+
+func exhaustTaskLLMSelection(selection taskLLMSelection, hooks taskLLMStreamHooks, exhaustCause, notifyCause error) (db.TaskLLMTransition, error) {
+	transition, markErr := hooks.exhaust(selection, exhaustCause)
+	if markErr != nil {
+		return db.TaskLLMTransition{}, markErr
+	}
+	if transition.Advanced && !transition.Stale && hooks.transition != nil {
+		hooks.transition(selection, transition, notifyCause)
+	}
+	return transition, nil
+}
+
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
 	for {
 		selection, err := hooks.resolveCurrent(ctx)
 		if err != nil {
 			return llm.Message{}, "", llm.Usage{}, err
 		}
-		selCtx := ctx
-		if len(selection.refusalFallback) > 0 {
-			selCtx = agent.WithAllowedFallbackChoices(selCtx, selection.fallbackChoices())
-		}
-
-		currentProvider := selection.provider
-		currentRetry := selection.retry
-		fallbackIndex := selection.initialFallbackIndex
-		if selection.currentModel == "" {
-			fallbackIndex = -1
-		}
+		state := newTaskLLMCallState(ctx, selection)
 		for {
 			var (
 				msg     llm.Message
@@ -517,10 +576,10 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			// Retries within the same provider's safety window: a non-streaming call either succeeds as a whole or fails as a whole, with no
 			// partially delivered output midway, so any transient failure can be retried as-is.
 			var callCtx context.Context
-			retries, backoffOf := sameProviderRetryPolicy(currentRetry)
+			retries, backoffOf := sameProviderRetryPolicy(state.currentRetry)
 			for attempt := 0; ; attempt++ {
-				callCtx = llmrec.WithRefusalSink(selCtx)
-				msg, sr, usage, callErr = currentProvider.Complete(callCtx, req)
+				callCtx = llmrec.WithRefusalSink(state.selCtx)
+				msg, sr, usage, callErr = state.currentProvider.Complete(callCtx, req)
 				if callErr != nil && !errors.Is(callErr, llm.ErrHistoryRejected) && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(callErr) {
 					backoff := backoffOf(attempt)
@@ -543,43 +602,17 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 					return msg, sr, usage, nil
 				}
 				// Before advancing the task chain, try the next entry in this profile's refusal fallback chain.
-				if fallbackIndex+1 < len(selection.refusalFallback) && selection.fallbackProvider != nil {
-					fallbackIndex++
-					entry := selection.refusalFallback[fallbackIndex]
-					fbProv, fbRetry, fbErr := selection.fallbackProvider(entry)
-					if fbErr != nil {
-						return llm.Message{}, "", llm.Usage{}, fbErr
-					}
-					currentProvider = fbProv
-					currentRetry = fbRetry
-					if selection.isNative {
-						fromList := make([]string, 0, fallbackIndex+1)
-						if selection.currentModel != "" {
-							fromList = append(fromList, selection.currentModel)
-						} else if selection.primaryModel != "" {
-							fromList = append(fromList, selection.primaryModel)
-						}
-						for k := range fallbackIndex {
-							if selection.refusalFallback[k].Model != "" {
-								fromList = append(fromList, selection.refusalFallback[k].Model)
-							}
-						}
-						selCtx = llmrec.WithHandoffMetadata(selCtx, llmrec.HandoffMetadata{
-							FromModels:  fromList,
-							ToModel:     entry.Model,
-							Kind:        "readable_history",
-							PrefixCount: len(req.Messages),
-						})
-					}
+				advanced, fbErr := state.tryRefusalFallback(selection, len(req.Messages))
+				if fbErr != nil {
+					return llm.Message{}, "", llm.Usage{}, fbErr
+				}
+				if advanced {
 					continue
 				}
 				// Complete is atomic and nothing was delivered, so the same request can move on.
-				transition, markErr := hooks.exhaust(selection, errProviderRefused)
+				transition, markErr := exhaustTaskLLMSelection(selection, hooks, errProviderRefused, errProviderRefused)
 				if markErr != nil {
 					return llm.Message{}, "", llm.Usage{}, fmt.Errorf("mark profile refused: %w", markErr)
-				}
-				if transition.Advanced && !transition.Stale && hooks.transition != nil {
-					hooks.transition(selection, transition, errProviderRefused)
 				}
 				if !transition.Stale && transition.NextProfileID == nil {
 					return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: errProviderRefused}
@@ -592,12 +625,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			if selection.profileID != 0 && !isQuotaExhaustedError(callErr) && ctx.Err() == nil {
 				if noteLLMCallFailure(taskID, selection.profileID) {
 					cause := fmt.Errorf("profile #%d failed %d consecutive calls (last: %w)", selection.profileID, llmFailStreakThreshold, callErr)
-					transition, markErr := hooks.exhaust(selection, cause)
+					transition, markErr := exhaustTaskLLMSelection(selection, hooks, cause, callErr)
 					if markErr != nil {
 						return llm.Message{}, "", llm.Usage{}, fmt.Errorf("mark profile exhausted after %v: %w", callErr, markErr)
-					}
-					if transition.Advanced && !transition.Stale && hooks.transition != nil {
-						hooks.transition(selection, transition, callErr)
 					}
 					if !transition.Stale && transition.NextProfileID == nil {
 						return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
@@ -610,12 +640,9 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
 				return llm.Message{}, "", llm.Usage{}, callErr
 			}
-			transition, markErr := hooks.exhaust(selection, callErr)
+			transition, markErr := exhaustTaskLLMSelection(selection, hooks, callErr, callErr)
 			if markErr != nil {
 				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("mark profile quota exhausted after %v: %w", callErr, markErr)
-			}
-			if transition.Advanced && !transition.Stale && hooks.transition != nil {
-				hooks.transition(selection, transition, callErr)
 			}
 			if !transition.Stale && transition.NextProfileID == nil {
 				return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
@@ -639,24 +666,14 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				return
 			}
 
-			selCtx := ctx
-			if len(selection.refusalFallback) > 0 {
-				selCtx = agent.WithAllowedFallbackChoices(selCtx, selection.fallbackChoices())
-			}
-
-			currentProvider := selection.provider
-			currentRetry := selection.retry
-			fallbackIndex := selection.initialFallbackIndex
-			if selection.currentModel == "" {
-				fallbackIndex = -1
-			}
+			state := newTaskLLMCallState(ctx, selection)
 			var committed bool
 			for {
 				var pending []llm.StreamEvent
 				var streamErr error
 				var refused bool
 				var callCtx context.Context
-				retries, backoffOf := sameProviderRetryPolicy(currentRetry)
+				retries, backoffOf := sameProviderRetryPolicy(state.currentRetry)
 				// Retry within the same provider's safe window: before committed (no output has been delivered to the caller yet)
 				// transient failures can be replayed as-is without repeating model output or tool execution. After committed,
 				// a ctx cancellation, or a deterministic/quota error, breaks out and hands off to the existing passthrough/failover logic below.
@@ -665,8 +682,8 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					pending = nil
 					streamErr = nil
 					refused = false
-					callCtx = llmrec.WithRefusalSink(selCtx)
-					for event, err := range currentProvider.Stream(callCtx, req) {
+					callCtx = llmrec.WithRefusalSink(state.selCtx)
+					for event, err := range state.currentProvider.Stream(callCtx, req) {
 						if err != nil {
 							streamErr = err
 							break
@@ -710,44 +727,20 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				if streamErr == nil {
 					if (refused || llmrec.RefusalObserved(callCtx)) && selection.profileID != 0 && hooks.refusalFallbackOn() {
 						// Before advancing the task chain, try the next entry in this profile's refusal fallback chain (if output not committed).
-						if !committed && fallbackIndex+1 < len(selection.refusalFallback) && selection.fallbackProvider != nil {
-							fallbackIndex++
-							entry := selection.refusalFallback[fallbackIndex]
-							fbProv, fbRetry, fbErr := selection.fallbackProvider(entry)
+						if !committed {
+							advanced, fbErr := state.tryRefusalFallback(selection, len(req.Messages))
 							if fbErr != nil {
 								yield(llm.StreamEvent{}, fbErr)
 								return
 							}
-							currentProvider = fbProv
-							currentRetry = fbRetry
-							if selection.isNative {
-								fromList := make([]string, 0, fallbackIndex+1)
-								if selection.currentModel != "" {
-									fromList = append(fromList, selection.currentModel)
-								} else if selection.primaryModel != "" {
-									fromList = append(fromList, selection.primaryModel)
-								}
-								for k := range fallbackIndex {
-									if selection.refusalFallback[k].Model != "" {
-										fromList = append(fromList, selection.refusalFallback[k].Model)
-									}
-								}
-								selCtx = llmrec.WithHandoffMetadata(selCtx, llmrec.HandoffMetadata{
-									FromModels:  fromList,
-									ToModel:     entry.Model,
-									Kind:        "readable_history",
-									PrefixCount: len(req.Messages),
-								})
+							if advanced {
+								continue
 							}
-							continue
 						}
-						transition, markErr := hooks.exhaust(selection, errProviderRefused)
+						transition, markErr := exhaustTaskLLMSelection(selection, hooks, errProviderRefused, errProviderRefused)
 						if markErr != nil {
 							yield(llm.StreamEvent{}, fmt.Errorf("mark profile refused: %w", markErr))
 							return
-						}
-						if transition.Advanced && !transition.Stale && hooks.transition != nil {
-							hooks.transition(selection, transition, errProviderRefused)
 						}
 						// Nothing reached the caller yet: drop the pending refusal and replay the same request on next profile in task chain.
 						if !committed && (transition.Stale || transition.NextProfileID != nil) {
@@ -773,13 +766,10 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				if selection.profileID != 0 && !committed && !isQuotaExhaustedError(streamErr) && ctx.Err() == nil {
 					if noteLLMCallFailure(taskID, selection.profileID) {
 						cause := fmt.Errorf("profile #%d failed %d consecutive calls (last: %w)", selection.profileID, llmFailStreakThreshold, streamErr)
-						transition, markErr := hooks.exhaust(selection, cause)
+						transition, markErr := exhaustTaskLLMSelection(selection, hooks, cause, streamErr)
 						if markErr != nil {
 							yield(llm.StreamEvent{}, fmt.Errorf("mark profile exhausted after %v: %w", streamErr, markErr))
 							return
-						}
-						if transition.Advanced && !transition.Stale && hooks.transition != nil {
-							hooks.transition(selection, transition, streamErr)
 						}
 						if !transition.Stale && transition.NextProfileID == nil {
 							yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
@@ -800,7 +790,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					yield(llm.StreamEvent{}, streamErr)
 					return
 				}
-				transition, markErr := hooks.exhaust(selection, streamErr)
+				transition, markErr := exhaustTaskLLMSelection(selection, hooks, streamErr, streamErr)
 				if markErr != nil {
 					cause := fmt.Errorf("mark profile quota exhausted after %v: %w", streamErr, markErr)
 					if committed {
@@ -812,9 +802,6 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 						yield(llm.StreamEvent{}, cause)
 					}
 					return
-				}
-				if transition.Advanced && !transition.Stale && hooks.transition != nil {
-					hooks.transition(selection, transition, streamErr)
 				}
 				if committed || (!transition.Stale && transition.NextProfileID == nil) {
 					yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})

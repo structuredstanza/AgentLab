@@ -7,9 +7,7 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
-	"github.com/structuredstanza/norma/agentcore"
 	"github.com/structuredstanza/norma/llm"
-	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
 	"github.com/structuredstanza/norma/transcript"
 )
@@ -156,62 +154,39 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
-	// The gateway accepts no anonymous request, so both the Bash env and WebFetch
-	// carry this run's session credential, never the bare address.
-	proxy := runProxyURL(ctx, m.proxyAddr)
-	opts := agentcore.Options{
+	// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
+	// load; each new session (seg>=1) gets its own file for a clean context.
+	sessionID := fmt.Sprintf("exp%d-main", ts.ID())
+	if mainSeg > 0 {
+		sessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
+	}
+	var mainHooks = m.guard
+	spec := baseAgentSpec{
 		Provider:        m.prov,
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // Go through the recording proxy to leave a trace; load the proxy CA to verify the HTTPS certificates re-signed by MITM
-		WebFetchProxy:   proxy,
-		WebFetchCACert:  m.proxyCACert,
-		// Web search (optional). ddgs requires no key; brave-free requires BraveKey; tavily requires TavilyKey.
-		// WebSearchProxy is a standalone egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic; if empty, connect directly.
-		EnableWebSearch:       m.webSearch.Enabled,
-		WebSearchBackend:      m.webSearch.Backend,
-		BraveSearchAPIKey:     m.webSearch.BraveKey,
-		TavilySearchAPIKey:    m.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: m.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
-		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               ProxyEnv(proxy, m.proxyCACert), // Bash subcommands go through the proxy and trust the CA by default
-		WorkingDir:            mainDir,                        // Working directory for this task: <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(mainDir),
-		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
-		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window
-		Todos:                 actool.NewTodoStore(),                  // Session-level temporary to-do list (TodoWrite), for planning only; discarded on exit.
-		// When the budget (step count) is hit, the SDK runs a wrap-up: output one sentence summarizing progress to the user. The prompt and the number of wrap-up turns can be edited in the background (default 10 turns).
-		Settlement:   wrapupSettlement("mainagent", nil),
-		NonStreaming: m.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
-		MaxTokens:    m.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
-		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
-		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
+		Deferred:        def,
+		Proxy:           runProxyURL(ctx, m.proxyAddr),
+		ProxyCACert:     m.proxyCACert,
+		WebSearch:       m.webSearch,
+		WorkingDir:      mainDir,
+		MaxTurns:        m.maxTurns,
+		Window:          m.compactionWindow(),
+		Todos:           actool.NewTodoStore(),
+		Settlement:      wrapupSettlement("mainagent", nil),
+		Transcript:      m.tx,
+		SessionID:       sessionID,
+		NonStreaming:    m.nonStreaming(),
+		MaxTokens:       m.maxTokens(),
+		NoaEnabled:      m.noaEnabledFn,
+		NoaArchiveRoot:  m.workDir,
+		NoaSessionID:    sessionID,
 	}
-	if m.guard != nil {
-		opts.Hooks = m.guard.Hooks()
+	if mainHooks != nil {
+		spec.Hooks = mainHooks.Hooks()
 	}
-	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
-		opts.Transcript = m.tx
-		// Segment 0 keeps the legacy "exp%d-main" name so existing transcripts still
-		// load; each new session (seg>=1) gets its own file for a clean context.
-		opts.SessionID = fmt.Sprintf("exp%d-main", ts.ID())
-		if mainSeg > 0 {
-			opts.SessionID = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-		}
-	}
-	// Experimental feature: when enabled, context compression is taken over by noa (archives are kept persistently under <workDir>/noa/<SessionID>).
-	// Session id follows the same rules as the transcript (segment-aware), so that archiving and recovery stay aligned.
-	noaSession := fmt.Sprintf("exp%d-main", ts.ID())
-	if mainSeg > 0 {
-		noaSession = fmt.Sprintf("exp%d-main-s%d", ts.ID(), mainSeg)
-	}
-	enableNoa(&opts, m.noaEnabledFn, m.workDir, noaSession, noaWarn(noaSession))
+	opts := baseAgentOptions(spec)
 	ctx, s := newSession(ctx, opts)
 	defer s.Close()
 	// reload the prior conversation from the transcript so the agent has context

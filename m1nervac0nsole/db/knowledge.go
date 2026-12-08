@@ -1360,22 +1360,56 @@ ORDER BY k.id`)
 	}
 	rows.Close()
 
-	promoted := 0
+	titleSet := make(map[string]struct{}, len(candidates))
+	titles := make([]string, 0, len(candidates))
 	for _, c := range candidates {
-		var tasks int
-		if err := d.QueryRowContext(ctx, `
-SELECT count(DISTINCT u.task_id)
+		lt := strings.ToLower(c.title)
+		if _, seen := titleSet[lt]; !seen {
+			titleSet[lt] = struct{}{}
+			titles = append(titles, lt)
+		}
+	}
+	usageByTitle := make(map[string]int, len(titles))
+	if len(titles) > 0 {
+		uRows, err := d.QueryContext(ctx, `
+SELECT lower(e.title), count(DISTINCT u.task_id)
 FROM knowledge_usage u
 JOIN knowledge_entries e ON e.id=u.knowledge_id
-WHERE lower(e.title)=lower($1) AND u.task_id IS NOT NULL`, c.title).Scan(&tasks); err != nil {
-			return promoted, fmt.Errorf("auto-promote usage count: %w", err)
+WHERE lower(e.title) = ANY($1) AND u.task_id IS NOT NULL
+GROUP BY lower(e.title)`, titles)
+		if err != nil {
+			return 0, fmt.Errorf("auto-promote usage count: %w", err)
 		}
-		if tasks < minTasks {
+		for uRows.Next() {
+			var lt string
+			var cnt int
+			if err := uRows.Scan(&lt, &cnt); err != nil {
+				uRows.Close()
+				return 0, fmt.Errorf("auto-promote usage count: %w", err)
+			}
+			usageByTitle[lt] = cnt
+		}
+		if err := uRows.Err(); err != nil {
+			uRows.Close()
+			return 0, fmt.Errorf("auto-promote usage count: %w", err)
+		}
+		uRows.Close()
+	}
+
+	taskCompanyCache := map[int64][]int64{}
+	promoted := 0
+	for _, c := range candidates {
+		if usageByTitle[strings.ToLower(c.title)] < minTasks {
 			continue
 		}
-		companies, err := d.taskCompanyIDs(ctx, c.origin)
-		if err != nil {
-			return promoted, err
+		companies, cached := taskCompanyCache[c.origin]
+		if !cached {
+			var err error
+			companies, err = d.taskCompanyIDs(ctx, c.origin)
+			if err != nil {
+				return promoted, err
+			}
+			taskCompanyCache[c.origin] = companies
 		}
 		if len(companies) == 0 {
 			// Company scope needs a company; an engagement without one keeps the

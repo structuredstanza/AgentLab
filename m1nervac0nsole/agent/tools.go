@@ -409,7 +409,12 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// overviewSnap holds cold-graph state already loaded by Compactor.maintain
+	// for the current planner round so graphOverviewData skips duplicate queries.
+	overviewSnap *coldGraphSnapshot
 }
+
+func (t *ToolSet) setOverviewSnapshot(s *coldGraphSnapshot) { t.overviewSnap = s }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
@@ -669,10 +674,121 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 // graph_overview tool and the planner's wake-up prompt (which pre-injects it so
 // the model needn't spend a turn calling the tool — every plan round starts with
 // an empty context and always needs this first).
+// graphOverviewData builds the full planner overview payload (including
+// cross-task related_tasks and asset coverage metrics).
 func (t *ToolSet) graphOverviewData() map[string]any {
+	return t.graphOverviewDataWithOptions(true, true)
+}
+
+// workerGraphOverviewData builds a lighter overview for worker system prompts,
+// skipping cross-task related_tasks and asset coverage queries that workers
+// do not need at boot.
+func (t *ToolSet) workerGraphOverviewData() map[string]any {
+	return t.graphOverviewDataWithOptions(false, false)
+}
+
+func (t *ToolSet) graphOverviewDataWithOptions(includeRelated, includeCoverage bool) map[string]any {
 	out := map[string]any{}
+	const (
+		openIntentsCap  = 30
+		pausedIntentsCap = 12
+		findingListCap  = 10
+		recentFactsCap  = 20
+		recentDoneCap   = 12
+		coldDigestsCap  = 15
+	)
+
+	var (
+		goals           []*db.Node
+		hints           []*db.Node
+		edges           []db.Edge
+		covered         map[int64]int64
+		hotAtRender     map[int64]bool
+		activeDigests   []*db.Node
+		allIntents      []*db.Node
+		doneIntentsTot  int
+		frontierOpen    int
+		hasIntentTotals bool
+		vulnNodes       []*db.Node
+		factNodes       []*db.Node
+		findingsTotal   int
+		factsTotal      int
+		hasTotals       bool
+	)
+
+	if snap := t.overviewSnap; snap != nil {
+		covered = snap.covered
+		hotAtRender = snap.hot
+		activeDigests = snap.activeDigests
+		edges = snap.edges
+		hasIntentTotals = true
+		hasTotals = true
+		hiddenSnap := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
+		// snap.nodes is ordered id ASC; scan backwards to match ListByKind DESC order.
+		for i := len(snap.nodes) - 1; i >= 0; i-- {
+			n := snap.nodes[i]
+			switch n.Kind {
+			case db.KindGoal:
+				if len(goals) < 100 {
+					goals = append(goals, n)
+				}
+			case db.KindHint:
+				if n.State == "active" && len(hints) < 50 {
+					hints = append(hints, n)
+				}
+			case db.KindIntent:
+				switch n.State {
+				case "done", "blocked", "exhausted":
+					doneIntentsTot++
+				case "open":
+					frontierOpen++
+				}
+				if len(allIntents) < 300 {
+					allIntents = append(allIntents, n)
+				}
+			case db.KindFinding:
+				findingsTotal++
+				if len(vulnNodes) < findingListCap {
+					vulnNodes = append(vulnNodes, n)
+				}
+			case db.KindFact:
+				factsTotal++
+				if len(factNodes) < recentFactsCap && !hiddenSnap(n.ID) {
+					factNodes = append(factNodes, n)
+				}
+			}
+		}
+	} else {
+		goals, _ = t.ts.ListByKind(db.KindGoal, 100)
+		hints, _ = t.ts.ListByKindState(db.KindHint, "active", 50)
+		edges, _ = t.ts.Edges(5000)
+		covered, _ = t.ts.CoveredMembers()
+		if len(covered) > 0 {
+			if cg, _, err := loadColdGraph(t.ts); err == nil {
+				hotAtRender = cg.hotSet()
+			}
+		}
+		allIntents, _ = t.ts.ListByKind(db.KindIntent, 300)
+		if stats, err := t.ts.Stats(); err == nil {
+			findingsTotal = stats[db.KindFinding]
+			factsTotal = stats[db.KindFact]
+			hasTotals = true
+		}
+		vulnNodes, _ = t.ts.ListByKind(db.KindFinding, findingListCap)
+		factCap := recentFactsCap + len(covered)
+		if factCap < 50 {
+			factCap = 50
+		} else if factCap > 1000 {
+			factCap = 1000
+		}
+		factNodes, _ = t.ts.ListByKind(db.KindFact, factCap)
+		if !hasTotals {
+			findingsTotal = len(vulnNodes)
+			factsTotal = len(factNodes)
+		}
+	}
+
 	// goals summary folded in so the planner needn't call list_goals each round.
-	goals, _ := t.ts.ListByKind(db.KindGoal, 100)
 	gsum := make([]map[string]any, 0, len(goals))
 	for _, g := range goals {
 		var p map[string]any
@@ -683,7 +799,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// hints: strategic hints that a human/main agent attaches to the graph via add_hint; folded in so the
 	// planner reads them every round when generating intents (otherwise write-only). Only active hints:
 	// a consumed hint was superseded or closed and must stop steering the planner.
-	hints, _ := t.ts.ListByKindState(db.KindHint, "active", 50)
 	hsum := make([]map[string]any, 0, len(hints))
 	for _, h := range hints {
 		var p map[string]any
@@ -697,42 +812,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["hints"] = hsum
 	// lineage from the exploration edges: an intent's parents (what it
 	// derived_from — possibly several facts combined) and its yields (the
-	// facts/findings it produced). factFrom maps a fact → the intent that
+	// facts/findings it produced). factFrom maps a fact -> the intent that
 	// produced it. This is the relationship layer the flat lists lacked.
-	edges, _ := t.ts.Edges(5000)
 	parentsOf := map[int64][]int64{}
 	yieldsOf := map[int64][]int64{}
 	factFrom := map[int64]int64{}
 	for _, e := range edges {
 		switch e.Rel {
-		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
+		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent->intent) or spawns (origin fact->goal, legacy begin->intent)
 			parentsOf[e.To] = append(parentsOf[e.To], e.From)
 		case db.RelYields: // intent --yields--> fact/finding
 			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
 			factFrom[e.To] = e.From
 		}
 	}
-	// cold-digest §6: members folded into an active digest are shown via cold_digests
-	// (below), not the flat recent_* lists. `covered` maps member id → its digest id.
-	// §6 render-time revival check: a covered member that has become hot again (a new
-	// intent derived from it) must reappear this round — so `hidden` folds a member out
-	// only when it is covered AND still cold.
-	covered, _ := t.ts.CoveredMembers()
-	// Render-time hot set (ancestor of a live intent / fact under a live intent).
-	// §6 revival check: a covered member that revived (now hot) must NOT stay folded
-	// — hidden() only folds a member out when it is covered AND still cold. Computed
-	// every round (cheap for real graph sizes); nil map degrades safely.
-	var hotAtRender map[int64]bool
-	if cg, _, err := loadColdGraph(t.ts); err == nil {
-		hotAtRender = cg.hotSet()
-	}
 	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
-	const openIntentsCap = 30
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC — the top N highest-priority items; the true total is in frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
-	all, _ := t.ts.ListByKind(db.KindIntent, 300)
 	var running, paused, recentDone []*db.Node
-	for _, n := range all {
+	for _, n := range allIntents {
 		switch n.State {
 		case "running":
 			running = append(running, n)
@@ -749,31 +847,27 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// paused_intents: an intent parked on a human (ask_operator). It is in play,
 	// not a stalled frontier, so it must be visible: the flat open/running lists
 	// would otherwise make a paused engagement read as "nothing is happening".
-	const pausedIntentsCap = 12
 	if len(paused) > pausedIntentsCap {
 		paused = paused[:pausedIntentsCap] // newest first, like recent_done_intents
 	}
 	out["paused_intents"] = compactIntents(paused, parentsOf, yieldsOf)
 	// done_intents_total: total count of finished intents (done/blocked/exhausted), parallel to recent_done_intents
-	// naming — the latter is merely its latest-window truncated view. Showing the two keys side by side makes them self-describing: "what is seen is N/total",
-	// so the planner, when deduplicating, does not mistake "not displayed" for "never dispatched", with no need for a separate explanation in the prompt.
-	if dt, err := t.ts.CountFinishedIntents(); err == nil {
-		out["done_intents_total"] = dt
-	}
-	// frontier_open: true total count of open intents (open_intents is only the top-priority N-item truncated view of it).
-	if fo, err := t.ts.CountOpenIntents(); err == nil {
-		out["frontier_open"] = fo
+	// naming — the latter is merely its latest-window truncated view.
+	if hasIntentTotals {
+		out["done_intents_total"] = doneIntentsTot
+		out["frontier_open"] = frontierOpen
 	} else {
-		out["frontier_open"] = len(fr)
+		if dt, err := t.ts.CountFinishedIntents(); err == nil {
+			out["done_intents_total"] = dt
+		}
+		if fo, err := t.ts.CountOpenIntents(); err == nil {
+			out["frontier_open"] = fo
+		} else {
+			out["frontier_open"] = len(fr)
+		}
 	}
-	// findings (confirmed vulns) and facts (worker exploration results) are
-	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
-	// negative results) so the planner sees them in one call; full content
-	// via node_detail(id).
-	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // Total count of confirmed vulnerabilities (goal judgment uses this); details in finding_list (latest window)
-	out["facts"] = len(factNodes)                      // Count of exploration facts/conclusions (including negative conclusions)
+	out["findings_total"] = findingsTotal // Total count of confirmed vulnerabilities (goal judgment uses this); details in finding_list (latest window)
+	out["facts"] = factsTotal             // Count of exploration facts/conclusions (including negative conclusions)
 	if creds := t.taskCredentialOverview(); creds != nil {
 		out["task_credentials"] = creds
 		out["task_credentials_note"] = "test accounts for this task; reuse matching entries for authenticated testing; an empty password means register the account with a strong unique password and record it with save_task_credential"
@@ -784,11 +878,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"instruction": "these directions were dispatched repeatedly with zero findings produced since their first attempt — do NOT re-dispatch the same approach again; open a materially different direction, or judge the goal on the existing evidence instead of grinding",
 		}
 	}
-	// findings are the highest-value output of the task → the overview carries the latest window (≤10 items; vulnNodes is already sorted by id descending, so newest first),
-	// Lets the planner see the most recently confirmed vulnerabilities at a glance each round when deciding goals; use list_findings for the full set or older ones.
-	// Each entry keeps only {id, summary, from_intent?}: from_intent is the intent that produced this vulnerability.
-	// evidence/assets/vulnclass/severity/state etc. can still be fetched via list_findings / node_detail(id).
-	const findingListCap = 10
+	// findings are the highest-value output of the task -> the overview carries the latest window (<=10 items; vulnNodes is sorted newest first).
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
 		if len(findingList) >= findingListCap {
@@ -803,10 +893,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
-	// recent_facts: the newest window of non-folded facts (≤N, factNodes sorted by id descending, newest first). Those already folded into
-	// digest and still cold (hidden) go through cold_digests and are not repeated here. Each entry {id, summary, from_intent?,
-	// confidence?}; for details such as evidence, use node_detail(id). For older entries, page through with list_facts.
-	const recentFactsCap = 20
+	// recent_facts: the newest window of non-folded facts (<=N, sorted newest first).
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	for _, n := range factNodes {
 		if len(recentFacts) >= recentFactsCap {
@@ -819,29 +906,26 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // Which intent produced this fact
 		}
-		// Bring confidence into the overview so the planner can see at a glance which conclusions are only inferred (especially negative conclusions
-		// not to be treated as airtight); evidence is long, so leave it for node_detail(id).
-		var fp map[string]any
-		if json.Unmarshal(n.Payload, &fp) == nil {
-			if c, ok := fp["confidence"].(string); ok && c != "" {
-				m["confidence"] = c
-			}
-		}
 		recentFacts = append(recentFacts, m)
 	}
 	out["recent_facts"] = recentFacts
-	// recent_done_intents: the newest window of non-folded finished intents (≤N; recentDone is already sorted by id in descending order).
-	// For earlier ones, see the done_intents_total count + node_detail(id).
-	const recentDoneCap = 12
+	// recent_done_intents: the newest window of non-folded finished intents (<=N).
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
 	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
-	// Cold-digest §6.1: collapse the digest body of cold zones, keep the top N by latest member time in descending order; older digests that get truncated
-	// Only return the bare id (it can still be expanded via expand_digest), to avoid making the cold zone's sole exit unbounded in length.
-	const coldDigestsCap = 15
-	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
-		out["cold_digests"] = cds // [{id, body, member_count}] —— read body directly (§6.1)
+	// Cold-digest §6.1: collapse the digest body of cold zones, keep the top N by latest member time in descending order.
+	var (
+		cds  []map[string]any
+		more []int64
+	)
+	if activeDigests != nil {
+		cds, more = coldDigestsRecentFrom(t.ts, activeDigests, covered, coldDigestsCap)
+	} else {
+		cds, more = coldDigestsRecent(t.ts, coldDigestsCap)
+	}
+	if len(cds) > 0 {
+		out["cold_digests"] = cds // [{id, body, member_count}]
 		if len(more) > 0 {
 			out["cold_digests_more"] = more // The id of a truncated older digest; use expand_digest(id) to expand it
 		}
@@ -851,16 +935,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if description, goal, err := t.ts.Root(); err == nil {
 		out["task"] = map[string]any{"description": description, "goal": goal}
 	}
-	// Direct source tasks are a live, read-only blackboard view. Keep their
-	// summaries in a separate field so their intents never enter this task's
-	// frontier or get mistaken for locally claimable work.
-	out["related_tasks"] = t.relatedTaskOverviews()
-	// coverage: a rough reference for asset test coverage—among the assets within task_scope, the proportion touched by a fact
-	// coverage: a rough reference for asset test coverage — among the assets in scope (task_scope), the proportion touched by a fact, plus by_type (total / tested per type). To see the specific untested assets, the agent calls list_untested_assets on demand and judges for itself. Present only in task context.
-	// When asset coverage is disabled (coverageDisabled): keep only host_count (awareness of the total number of target hosts),
-	// drop the coverage metrics such as denominator/tested/pct/by_type/note, to avoid cluttering the context and to avoid inducing
-	// add_task_scope/list_untested_assets are hidden.
-	if t.as != nil && t.ts != nil && t.taskID > 0 {
+	if includeRelated {
+		// Direct source tasks are a live, read-only blackboard view. Keep their
+		// summaries in a separate field so their intents never enter this task's
+		// frontier or get mistaken for locally claimable work.
+		out["related_tasks"] = t.relatedTaskOverviews()
+	}
+	if includeCoverage && t.as != nil && t.ts != nil && t.taskID > 0 {
 		m := map[string]any{}
 		if !t.coverageDisabled {
 			if cov, err := t.as.TaskCoverageWithSources(t.taskID); err == nil {
@@ -876,19 +957,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				}
 			}
 		}
-		if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
-			// Only provide the total host count; do not flatten the host list into graph_overview (in large-scope tasks it is a large set of strings
-			// Large strings that are repeated everywhere carry limited value for planning decisions); for specific hosts, query with list_assets as needed.
-			m["host_count"] = len(hosts)
+		if hostCount, err := t.as.HostCountByTaskWithSources(t.taskID); err == nil {
+			// Only provide the total host count; do not flatten the host list into graph_overview.
+			m["host_count"] = hostCount
 		}
 		if len(m) > 0 {
 			out["coverage"] = m
 		}
 	}
-	// target_liveness: hosts a direct probe could not reach. It exists so a
-	// host that has gone dark is a machine fact: without it the planner spends
-	// rounds dispatching availability checks it could already know are futile.
-	// Absence of a host here means no probe has failed, not that it is up.
+	// target_liveness: hosts a direct probe could not reach.
 	const targetLivenessCap = 10
 	if t.as != nil && t.ts != nil {
 		if hosts, err := t.as.UnreachableHosts(t.taskID, targetLivenessCap); err == nil && len(hosts) > 0 {
@@ -1110,12 +1187,6 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 			if from := factFrom[fact.ID]; from > 0 && terminalIntent[from] {
 				m["from_intent"] = from
 			}
-			var payload map[string]any
-			if json.Unmarshal(fact.Payload, &payload) == nil {
-				if confidence, ok := payload["confidence"].(string); ok && confidence != "" {
-					m["confidence"] = confidence
-				}
-			}
 			recentFacts = append(recentFacts, m)
 		}
 		item["recent_facts"] = recentFacts
@@ -1133,25 +1204,14 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 			intent.SourceTaskID = source.Task.TaskID
 		}
 		intentResults := compactIntents(recentDone, parentsOf, yieldsOf)
+		recentIDs := make([]int64, len(recentDone))
+		for i, intent := range recentDone {
+			recentIDs[i] = intent.ID
+		}
+		actSummaries, _ := ts.ActivitySummariesForTerminalIntents(recentIDs)
 		for i, intent := range recentDone {
 			intentResults[i]["summary"] = budget.take(intentResults[i]["summary"], 400)
-			acts, _, err := ts.ActivityPageForTerminalIntent(intent.ID, 0, 20)
-			if err != nil {
-				continue
-			}
-			var resultSummary, textFallback string
-			for _, activity := range acts {
-				switch activity.Kind {
-				case "result":
-					resultSummary = activity.Summary
-				case "text":
-					textFallback = activity.Summary
-				}
-			}
-			if resultSummary == "" {
-				resultSummary = textFallback
-			}
-			if resultSummary != "" {
+			if resultSummary := actSummaries[intent.ID]; resultSummary != "" {
 				intentResults[i]["result_summary"] = budget.take(resultSummary, 800)
 			}
 		}
@@ -1198,12 +1258,14 @@ func (t *ToolSet) relatedTaskOverviews() []map[string]any {
 				item["asset_scope"] = scope
 				item["asset_scope_count"] = scopeCount
 			}
-			if coverage, err := t.as.TaskCoverage(source.Task.TaskID, source.Task.ExplorationID); err == nil {
-				item["asset_coverage"] = map[string]any{
-					"denominator": coverage.Denominator,
-					"tested":      coverage.Tested,
-					"pct":         coverage.Pct,
-					"by_type":     coverage.ByType,
+			if !t.coverageDisabled {
+				if coverage, err := t.as.TaskCoverage(source.Task.TaskID, source.Task.ExplorationID); err == nil {
+					item["asset_coverage"] = map[string]any{
+						"denominator": coverage.Denominator,
+						"tested":      coverage.Tested,
+						"pct":         coverage.Pct,
+						"by_type":     coverage.ByType,
+					}
 				}
 			}
 		}
@@ -1236,6 +1298,10 @@ func inheritedIntentSummaryState(state string) bool {
 func compactNode(n *db.Node) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(n.Payload, &p)
+	return compactNodeFromPayload(n, p)
+}
+
+func compactNodeFromPayload(n *db.Node, p map[string]any) map[string]any {
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
 	if s, ok := p["summary"].(string); ok {
 		clipped, cut := clipRunes(s, compactSummaryRunes)
@@ -1243,6 +1309,9 @@ func compactNode(n *db.Node) map[string]any {
 		if cut {
 			m["summary_truncated"] = true
 		}
+	}
+	if c, ok := p["confidence"].(string); ok && c != "" {
+		m["confidence"] = c
 	}
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
@@ -1280,7 +1349,7 @@ func clipRunes(s string, n int) (string, bool) {
 func compactFinding(n *db.Node) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(n.Payload, &p)
-	m := compactNode(n)
+	m := compactNodeFromPayload(n, p)
 	if vc, ok := p["vulnclass"]; ok && vc != nil && vc != "" {
 		m["vulnclass"] = vc
 	}
@@ -1470,14 +1539,10 @@ func sameInt64Set(a, b []int64) bool {
 // anchor set and >= 0.8 token overlap in its summary. It returns the node and
 // its summary; nil = no duplicate. A read failure is reported, not swallowed:
 // silently skipping the gate on a database error would let the duplicate in.
-func (t *ToolSet) duplicateIntent(summary string, anchors []int64) (*db.Node, string, error) {
-	live, err := t.ts.ListByKind(db.KindIntent, 300)
-	if err != nil {
-		return nil, "", err
-	}
+func duplicateIntentFrom(live []*db.Node, summary string, anchors []int64) (*db.Node, string) {
 	tokens := intentTokens(summary)
 	if len(tokens) == 0 {
-		return nil, "", nil
+		return nil, ""
 	}
 	for _, n := range live {
 		switch n.State {
@@ -1495,9 +1560,9 @@ func (t *ToolSet) duplicateIntent(summary string, anchors []int64) (*db.Node, st
 		if !sameInt64Set(p.AssetIDs, anchors) || tokenOverlap(tokens, intentTokens(p.Summary)) < 0.8 {
 			continue
 		}
-		return n, p.Summary, nil
+		return n, p.Summary
 	}
-	return nil, "", nil
+	return nil, ""
 }
 
 // addOneIntent creates one intent node, links it to its upstream lineage, and returns its id.
@@ -1505,6 +1570,10 @@ func (t *ToolSet) duplicateIntent(summary string, anchors []int64) (*db.Node, st
 // Node (must not be attached under another intent/goal/hint). For a completely new top-level direction, leave parent_ids empty; as a fallback, link to the origin fact.
 // This enforces, at creation time, that every intent connects to a fact node and is discovery-driven rather than planned out of thin air.
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
+	return t.addOneIntentWithLive(it, nil, nil)
+}
+
+func (t *ToolSet) addOneIntentWithLive(it intentItem, liveIntents *[]*db.Node, liveErr error) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary must not be empty")
 	}
@@ -1548,17 +1617,31 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// duplicate of a live intent and name it; override_duplicate is the
 	// explicit way past (never a silent merge).
 	if !it.OverrideDuplicate && intentDedupMode() != "off" {
-		dup, dupSummary, err := t.duplicateIntent(it.Summary, anchors)
-		if err != nil {
-			return 0, fmt.Errorf("intent duplicate check failed: %w", err)
+		if liveErr != nil {
+			return 0, fmt.Errorf("intent duplicate check failed: %w", liveErr)
 		}
-		if dup != nil {
+		var live []*db.Node
+		if liveIntents != nil {
+			live = *liveIntents
+		} else {
+			var err error
+			live, err = t.ts.ListByKind(db.KindIntent, 300)
+			if err != nil {
+				return 0, fmt.Errorf("intent duplicate check failed: %w", err)
+			}
+		}
+		if dup, dupSummary := duplicateIntentFrom(live, it.Summary, anchors); dup != nil {
 			return 0, fmt.Errorf("intent %d already covers this direction (%q, %s); pass override_duplicate: true to create it anyway", dup.ID, dupSummary, dup.State)
 		}
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
+	}
+	if liveIntents != nil {
+		if raw, merr := json.Marshal(payload); merr == nil {
+			*liveIntents = append(*liveIntents, &db.Node{ID: id, Kind: db.KindIntent, State: "open", Payload: raw})
+		}
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
@@ -1600,11 +1683,26 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				items = []intentItem{a.intentItem}
 			}
 
+			var liveIntents []*db.Node
+			var liveErr error
+			if intentDedupMode() != "off" {
+				needDedup := false
+				for _, it := range items {
+					if !it.OverrideDuplicate {
+						needDedup = true
+						break
+					}
+				}
+				if needDedup {
+					liveIntents, liveErr = t.ts.ListByKind(db.KindIntent, 300)
+				}
+			}
+
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
 			createdAny := false
 			for i, it := range items {
-				id, err := t.addOneIntent(it)
+				id, err := t.addOneIntentWithLive(it, &liveIntents, liveErr)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
@@ -1894,6 +1992,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			TrafficIDs                                   []string          `json:"traffic_ids"`
 			Artifacts                                    []string          `json:"artifacts"`
 			Flows                                        []findingFlow     `json:"flows"`
+			EvidenceQuotes                               []string          `json:"evidence_quotes"`
+			PoELevel                                     *int              `json:"poe_level"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1952,7 +2052,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// verification is a state stored on the row, never a gate on the report.
 		// Called even with no proof, because a re-report must clear a stale
 		// verified state rather than inherit it.
-		quotes, poe, perr := ParseFindingProofArgs(in)
+		quotes, poe, perr := validateFindingProofArgs(a.EvidenceQuotes, a.PoELevel)
 		if perr != nil {
 			return actool.Errorf("evidence quotes / poe level: " + perr.Error()), nil
 		}

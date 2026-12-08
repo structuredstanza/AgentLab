@@ -82,33 +82,51 @@ func NewCompactor(prov llm.Provider, model string) *Compactor {
 	}
 }
 
+// coldGraphSnapshot carries the exploration graph state already loaded by
+// Compactor.maintain so graphOverviewData can reuse it in the same planner round
+// instead of re-querying all nodes, edges, covered members, and active digests.
+type coldGraphSnapshot struct {
+	nodes         []*db.Node
+	edges         []db.Edge
+	covered       map[int64]int64
+	hot           map[int64]bool
+	activeDigests []*db.Node
+}
+
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
 // round, maintains the cold stamps synchronously, then (if a threshold is hit and
 // no compaction is running / cooling down) launches a background compaction that
 // outlives this planner round.
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
+	_ = c.OnPlannerRoundSnapshot(ctx, ts)
+}
+
+// OnPlannerRoundSnapshot runs OnPlannerRound and returns the already-loaded
+// graph snapshot (nil if compactor/provider is nil or maintain failed) so the
+// planner can reuse it when building graph_overview.
+func (c *Compactor) OnPlannerRoundSnapshot(ctx context.Context, ts *db.ExplorationStore) *coldGraphSnapshot {
 	if c == nil || c.prov == nil || ts == nil {
-		return
+		return nil
 	}
-	round, uncompressed, activeDigests, err := c.maintain(ts)
+	round, uncompressed, activeDigests, snap, err := c.maintain(ts)
 	if err != nil {
 		log.Printf("[compaction] maintain exp=%d: %v", ts.ID(), err)
-		return
+		return nil
 	}
 	needMinor := uncompressed >= c.n
 	needMajor := activeDigests >= c.m
 	if !needMinor && !needMajor {
-		return
+		return snap
 	}
 	if !c.tryStart(ts.ID()) {
-		return // already running, or within cooldown — derived state is eventually consistent; compress in the next round
+		return snap // already running, or within cooldown — derived state is eventually consistent; compress in the next round
 	}
 	c.mu.Lock()
 	hooks := c.hooks
 	c.mu.Unlock()
 	if hooks.BeginOp != nil && !hooks.BeginOp() {
 		c.finish(ts.ID())
-		return
+		return snap
 	}
 	base := context.WithoutCancel(ctx)
 	if hooks.RootCtx != nil {
@@ -121,7 +139,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 			hooks.EndOp()
 		}
 		c.finish(ts.ID())
-		return
+		return snap
 	}
 	go func() {
 		if hooks.EndOp != nil {
@@ -143,18 +161,19 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		}
 	}()
 	_ = round
+	return snap
 }
 
 // maintain bumps round_no, recomputes hot/cold over the whole graph, and applies
 // the cold_since_round stamp/clear ops (§2.3). Returns the new round plus the
 // counts that drive the trigger: how many eligible-cold nodes are not yet covered
 // (minor) and how many active digests exist (major).
-func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, err error) {
+func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed, activeDigests int, snap *coldGraphSnapshot, err error) {
 	round, err = ts.BumpRound()
 	if err != nil {
 		return
 	}
-	g, _, err := loadColdGraph(ts)
+	g, _, rawNodes, rawEdges, err := loadColdGraphRaw(ts)
 	if err != nil {
 		return
 	}
@@ -184,6 +203,13 @@ func (c *Compactor) maintain(ts *db.ExplorationStore) (round int64, uncompressed
 		return
 	}
 	activeDigests = len(ad)
+	snap = &coldGraphSnapshot{
+		nodes:         rawNodes,
+		edges:         rawEdges,
+		covered:       covered,
+		hot:           hot,
+		activeDigests: ad,
+	}
 	return
 }
 
@@ -385,16 +411,21 @@ func (c *Compactor) finish(expID int64) {
 // loadColdGraph reads the exploration's nodes + edges and builds the cold-graph
 // view plus an id→node index (for summaries/payload during compression).
 func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, error) {
+	g, byID, _, _, err := loadColdGraphRaw(ts)
+	return g, byID, err
+}
+
+func loadColdGraphRaw(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, []*db.Node, []db.Edge, error) {
 	// Compaction must see the WHOLE graph, not the default row caps — pass a very
 	// high limit so the LIMIT clause is effectively unbounded for real task sizes.
 	const allRows = 1 << 30
 	nodes, err := ts.Nodes(allRows)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	edges, err := ts.Edges(allRows)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cgNodes := make([]cgNode, 0, len(nodes))
 	byID := make(map[int64]*db.Node, len(nodes))
@@ -406,7 +437,7 @@ func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, err
 	for _, e := range edges {
 		cgEdges = append(cgEdges, cgEdge{From: e.From, Rel: e.Rel, To: e.To})
 	}
-	return newColdGraph(cgNodes, cgEdges), byID, nil
+	return newColdGraph(cgNodes, cgEdges), byID, nodes, edges, nil
 }
 
 func toDBStampOps(ops []stampOp) []db.StampOp {

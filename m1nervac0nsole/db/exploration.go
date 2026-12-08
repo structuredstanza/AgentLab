@@ -1725,6 +1725,17 @@ func (s *ExplorationStore) Stats() (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// TaskNodeCounts returns in-flight intent and goal totals for one exploration
+// in a single aggregate query without transferring node payloads.
+func (s *ExplorationStore) TaskNodeCounts() (inFlight, goalsTotal, goalsMet int, err error) {
+	err = s.db.QueryRow(`SELECT
+		COUNT(*) FILTER (WHERE kind='intent' AND state='running'),
+		COUNT(*) FILTER (WHERE kind='goal'),
+		COUNT(*) FILTER (WHERE kind='goal' AND state='met')
+	FROM exploration_nodes WHERE exploration_id=$1`, s.expID).Scan(&inFlight, &goalsTotal, &goalsMet)
+	return
+}
+
 // --- activity (poll by global id cursor) ---
 
 // AppendActivity records one worker step and returns its id.
@@ -1771,30 +1782,6 @@ func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 	return u, err
 }
 
-// TokenTotalsAll returns the whole-task token total for every exploration in one
-// query (exploration_id → total), so the task list can show per-task consumption
-// without a query per row.
-func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
-	rows, err := d.Query(`SELECT exploration_id,
-		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE kind='result' GROUP BY exploration_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]TokenUsage{}
-	for rows.Next() {
-		var eid int64
-		var u TokenUsage
-		if err := rows.Scan(&eid, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out[eid] = u
-	}
-	return out, rows.Err()
-}
-
 // LastActivityAll returns the unix time of the most recent activity per
 // exploration (exploration_id → max created_at epoch), one query for all tasks.
 // Persisted (unlike Engine.LastActivity's in-memory map), so it survives restarts
@@ -1830,6 +1817,8 @@ type TaskListMetrics struct {
 	Goals          GoalCounts
 	RunningIntents int                   // The number of entries where kind='intent' and state='running', i.e., the number of running Worker processes
 	Findings       FindingSeverityCounts // Number of findings for this task in the findings table, bucketed by severity
+	BlockedReason  string
+	SpeedProfile   string
 }
 
 // TaskListMetricsAll returns list aggregates for every live task in one query.
@@ -1849,7 +1838,9 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 		       COALESCE(finding_metrics.critical,0),
 		       COALESCE(finding_metrics.high,0),
 		       COALESCE(finding_metrics.medium,0),
-		       COALESCE(finding_metrics.low,0)
+		       COALESCE(finding_metrics.low,0),
+		       COALESCE(task.blocked_reason,''),
+		       COALESCE(task.speed_profile,'')
 		FROM tasks task
 		LEFT JOIN LATERAL (
 			SELECT SUM(input_tokens) AS input_tokens,
@@ -1908,6 +1899,8 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			&metrics.Findings.High,
 			&metrics.Findings.Medium,
 			&metrics.Findings.Low,
+			&metrics.BlockedReason,
+			&metrics.SpeedProfile,
 		); err != nil {
 			return nil, err
 		}
@@ -1972,6 +1965,49 @@ func (s *ExplorationStore) TokenStatsBySession() ([]SessionTokenUsage, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// ActivitySummariesForTerminalIntents fetches the latest result (else text)
+// summary for a batch of terminal intent node IDs in one query.
+func (s *ExplorationStore) ActivitySummariesForTerminalIntents(nodeIDs []int64) (map[int64]string, error) {
+	out := make(map[int64]string, len(nodeIDs))
+	if len(nodeIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.db.Query(`SELECT DISTINCT ON (a.node_id, a.kind) a.node_id, a.kind, COALESCE(a.summary,'')
+	FROM activity a
+	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
+	WHERE a.exploration_id=$1
+	  AND a.node_id = ANY($2)
+	  AND n.kind='intent' AND n.state IN ('done','blocked','exhausted','stopped')
+	  AND a.kind IN ('result','text')
+	ORDER BY a.node_id, a.kind, a.id DESC`, s.expID, nodeIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	textFallback := make(map[int64]string, len(nodeIDs))
+	for rows.Next() {
+		var nid int64
+		var kind, summary string
+		if err := rows.Scan(&nid, &kind, &summary); err != nil {
+			return nil, err
+		}
+		if kind == "result" {
+			out[nid] = summary
+		} else if kind == "text" {
+			textFallback[nid] = summary
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, nid := range nodeIDs {
+		if out[nid] == "" && textFallback[nid] != "" {
+			out[nid] = textFallback[nid]
+		}
+	}
+	return out, nil
 }
 
 // ActivityList returns steps after sinceID (exclusive), optionally filtered by node.

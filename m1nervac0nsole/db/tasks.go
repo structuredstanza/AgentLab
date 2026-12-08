@@ -601,21 +601,6 @@ UPDATE tasks
 	return err
 }
 
-// SetUnblockProbe stores (p != nil) or clears (p == nil) one task's unblock
-// probe without touching its status.
-func (d *DB) SetUnblockProbe(id int64, p *UnblockProbe) error {
-	var raw any
-	if p != nil {
-		b, err := json.Marshal(p)
-		if err != nil {
-			return err
-		}
-		raw = string(b)
-	}
-	_, err := d.Exec(`UPDATE tasks SET unblock_probe=$2::jsonb WHERE id=$1`, id, raw)
-	return err
-}
-
 // UnblockProbes returns every live task's persisted probe keyed by task id.
 func (d *DB) UnblockProbes() (map[int64]UnblockProbe, error) {
 	rows, err := d.Query(`SELECT id, unblock_probe::text FROM tasks

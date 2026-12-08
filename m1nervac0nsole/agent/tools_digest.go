@@ -24,15 +24,7 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 	if n == nil {
 		return map[string]any{"id": id, "missing": true}
 	}
-	m := compactNode(n)
-	m["state"] = n.State
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if c, ok := p["confidence"].(string); ok && c != "" {
-			m["confidence"] = c
-		}
-	}
-	return m
+	return compactNode(n)
 }
 
 // coldDigestsRecent returns a store's active digests as flat bodies for
@@ -43,9 +35,31 @@ func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[st
 // only exit for folded cold nodes. Shared by the current task overview and the
 // read-only related-task overview (§2 cross-task reuse).
 func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]any, moreIDs []int64) {
-	ads, err := store.ActiveDigests()
-	if err != nil || len(ads) == 0 {
+	return coldDigestsRecentFrom(store, nil, nil, cap)
+}
+
+func coldDigestsRecentFrom(store *db.ExplorationStore, ads []*db.Node, covered map[int64]int64, cap int) (shown []map[string]any, moreIDs []int64) {
+	if ads == nil && store != nil {
+		var err error
+		ads, err = store.ActiveDigests()
+		if err != nil {
+			return nil, nil
+		}
+	}
+	if len(ads) == 0 {
 		return nil, nil
+	}
+	var counts map[int64]int
+	var maxMember map[int64]int64
+	if covered != nil {
+		counts = make(map[int64]int, len(ads))
+		maxMember = make(map[int64]int64, len(ads))
+		for memberID, digestID := range covered {
+			counts[digestID]++
+			if memberID > maxMember[digestID] {
+				maxMember[digestID] = memberID
+			}
+		}
 	}
 	type dg struct {
 		id        int64
@@ -58,14 +72,21 @@ func coldDigestsRecent(store *db.ExplorationStore, cap int) (shown []map[string]
 			Body string `json:"body"`
 		}
 		_ = json.Unmarshal(d.Payload, &p)
-		ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
+		memberCount := 0
 		var fresh int64
-		if len(ms) > 0 {
-			fresh = ms[len(ms)-1]
+		if counts != nil {
+			memberCount = counts[d.ID]
+			fresh = maxMember[d.ID]
+		} else if store != nil {
+			ms, _ := store.DigestMembers(d.ID) // sorted asc → last = freshest
+			memberCount = len(ms)
+			if memberCount > 0 {
+				fresh = ms[memberCount-1]
+			}
 		}
 		items = append(items, dg{
 			id:        d.ID,
-			entry:     map[string]any{"id": d.ID, "body": p.Body, "member_count": len(ms)},
+			entry:     map[string]any{"id": d.ID, "body": p.Body, "member_count": memberCount},
 			freshness: fresh,
 		})
 	}

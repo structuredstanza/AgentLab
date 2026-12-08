@@ -565,36 +565,63 @@ ORDER BY a.id`, taskID)
 			}
 		}
 	}
-	for root := range missingRoots {
-		var id, companyID int64
-		err := s.db.QueryRow(`SELECT id, COALESCE(company_id,0) FROM assets
-WHERE type='root_domain' AND domain=$1 LIMIT 1`, root).Scan(&id, &companyID)
-		var node CoverageGraphNode
-		if err == nil && id > 0 {
-			node = CoverageGraphNode{Key: assetKey(id), Kind: "root_domain", AssetID: id,
-				CompanyID: companyID, Domain: root, Label: root}
-			if companyID > 0 {
-				companyIDs[companyID] = true
-			}
-		} else {
-			node = CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
+	if len(missingRoots) > 0 {
+		rootList := make([]string, 0, len(missingRoots))
+		for root := range missingRoots {
+			rootList = append(rootList, root)
 		}
-		add(node)
-		rootByDomain[root] = node.Key
+		type rootMatch struct {
+			id        int64
+			companyID int64
+		}
+		matchedRoots := map[string]rootMatch{}
+		if rRows, err := s.db.Query(`SELECT DISTINCT ON (domain) domain, id, COALESCE(company_id,0)
+FROM assets WHERE type='root_domain' AND domain = ANY($1) ORDER BY domain, id`, rootList); err == nil {
+			for rRows.Next() {
+				var dom string
+				var m rootMatch
+				if rRows.Scan(&dom, &m.id, &m.companyID) == nil {
+					matchedRoots[dom] = m
+				}
+			}
+			rRows.Close()
+		}
+		for _, root := range rootList {
+			m, ok := matchedRoots[root]
+			var node CoverageGraphNode
+			if ok && m.id > 0 {
+				node = CoverageGraphNode{Key: assetKey(m.id), Kind: "root_domain", AssetID: m.id,
+					CompanyID: m.companyID, Domain: root, Label: root}
+				if m.companyID > 0 {
+					companyIDs[m.companyID] = true
+				}
+			} else {
+				node = CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
+			}
+			add(node)
+			rootByDomain[root] = node.Key
+		}
 	}
 
 	// Company nodes for every referenced company id — always gray context.
+	var missingCompanyIDs []int64
 	for id := range companyIDs {
-		key := companyKey(id)
-		if _, ok := byKey[key]; ok {
-			continue
+		if _, ok := byKey[companyKey(id)]; !ok {
+			missingCompanyIDs = append(missingCompanyIDs, id)
 		}
-		var name string
-		if err := s.db.QueryRow(`SELECT name FROM companies WHERE id=$1`, id).Scan(&name); err != nil {
-			continue
+	}
+	if len(missingCompanyIDs) > 0 {
+		if cRows, err := s.db.Query(`SELECT id, name FROM companies WHERE id = ANY($1)`, missingCompanyIDs); err == nil {
+			for cRows.Next() {
+				var id int64
+				var name string
+				if cRows.Scan(&id, &name) == nil {
+					add(CoverageGraphNode{Key: companyKey(id), Kind: "company", CompanyID: id,
+						Label: name, AssetID: 0})
+				}
+			}
+			cRows.Close()
 		}
-		add(CoverageGraphNode{Key: key, Kind: "company", CompanyID: id,
-			Label: name, AssetID: 0})
 	}
 
 	// Derived containment edges (only when the parent node exists).
@@ -658,44 +685,4 @@ func coverageNodeLabel(n *CoverageGraphNode) string {
 		}
 	}
 	return n.Key
-}
-
-// ListUntestedAssets returns a task's in-scope, not-yet-tested assets, optionally
-// filtered by asset type, paginated. Returns the page + the total count. limit<=0 → 10.
-func (s *AssetStore) ListUntestedAssets(taskID, expID int64, typ string, limit, offset int) ([]CoverageAsset, int, error) {
-	if limit <= 0 {
-		limit = 10
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	typeFilter := ""
-	args := []any{taskID, expID}
-	if typ != "" {
-		typeFilter = " AND t.type = $3"
-		args = append(args, typ)
-	}
-	var total int
-	_ = s.db.QueryRow(`WITH `+covTargetCTE+`
-SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total)
-	pageArgs := append(append([]any{}, args...), limit, offset)
-	limPos := strconv.Itoa(len(args) + 1)
-	offPos := strconv.Itoa(len(args) + 2)
-	rows, err := s.db.Query(`WITH `+covTargetCTE+`
-SELECT t.id, t.type, t.label FROM target t
-WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
-ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
-	if err != nil {
-		return nil, total, err
-	}
-	defer rows.Close()
-	out := []CoverageAsset{}
-	for rows.Next() {
-		var a CoverageAsset
-		if err := rows.Scan(&a.ID, &a.Type, &a.Label); err != nil {
-			return nil, total, err
-		}
-		out = append(out, a)
-	}
-	return out, total, rows.Err()
 }

@@ -131,8 +131,10 @@ type Server struct {
 	browsers browserSessions
 
 	// Profile changes and OAuth reconciliation share one cross-store mutation order.
-	profileMu    sync.Mutex
-	oauthApplied map[int64]string
+	profileMu      sync.Mutex
+	oauthApplied   map[int64]string
+	usageCacheInst *usageCache
+	usageCacheOnce sync.Once
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -1320,20 +1322,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["exploration"] = st
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
-	}
+	inFlight, goalsTotal, goalsMet, _ := t.Store.TaskNodeCounts()
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
@@ -1363,7 +1352,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
+		"goals_total":   goalsTotal,
 		"goals_met":     goalsMet,
 	}
 	writeJSON(w, 200, out)
@@ -1377,14 +1366,10 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 	list := s.m.List()
 	metrics, _ := s.m.PG().TaskListMetricsAll()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
-	blockedReasons, _ := s.m.PG().TaskBlockedReasons()
-	speedProfiles, _ := s.m.PG().TaskSpeedProfiles()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
 		applyTaskArchiveBlocker(&dto, archiveBlockers)
-		applyTaskBlockedReason(&dto, blockedReasons)
-		applyTaskSpeedProfile(&dto, speedProfiles)
 		s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
 		dtos = append(dtos, dto)
 	}
@@ -1406,6 +1391,12 @@ func (s *Server) applyTaskMetrics(dto *TaskDTO, t *Task, metric db.TaskListMetri
 	dto.GoalsTotal = metric.Goals.Total
 	dto.GoalsMet = metric.Goals.Met
 	dto.InFlight = metric.RunningIntents
+	if metric.BlockedReason != "" {
+		dto.BlockedReason = metric.BlockedReason
+	}
+	if metric.SpeedProfile != "" {
+		dto.SpeedProfile = metric.SpeedProfile
+	}
 	dto.Findings = FindingSeverityDTO{
 		Critical: metric.Findings.Critical,
 		High:     metric.Findings.High,
@@ -2301,12 +2292,15 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("[tasks] detail metrics query failed for %s — metrics zeroed: %v", t.ID, err)
 	}
-	s.applyTaskMetrics(&dto, t, metrics[t.ExpID])
+	metric, hasMetric := metrics[t.ExpID]
+	s.applyTaskMetrics(&dto, t, metric)
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
-	blockedReasons, _ := s.m.PG().TaskBlockedReasons()
-	applyTaskBlockedReason(&dto, blockedReasons)
-	s.applyTaskSpeedProfileOne(&dto)
+	if err != nil || !hasMetric {
+		blockedReasons, _ := s.m.PG().TaskBlockedReasons()
+		applyTaskBlockedReason(&dto, blockedReasons)
+		s.applyTaskSpeedProfileOne(&dto)
+	}
 	writeJSON(w, 200, dto)
 }
 
@@ -3621,10 +3615,9 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
+	writeSSE := func(a db.Activity) {
 		b, _ := json.Marshal(activityDTO(a))
 		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
-		flusher.Flush()
 	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
@@ -3642,7 +3635,10 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		for _, a := range items {
-			sendSSE(a)
+			writeSSE(a)
+		}
+		if len(items) > 0 {
+			flusher.Flush()
 		}
 		if cursor > since {
 			since = cursor
@@ -3651,7 +3647,6 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	flusher.Flush()
 
 	ctx := r.Context()
 	ping := time.NewTicker(20 * time.Second)
@@ -3671,7 +3666,8 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // scoped session: only this intent's steps
 			}
 			since = a.ID
-			sendSSE(a)
+			writeSSE(a)
+			flusher.Flush()
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()

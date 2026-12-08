@@ -1308,18 +1308,23 @@ func (e *Engine) llmUsageTotal(taskID string) agent.Spend {
 	return agent.Spend{Tokens: tokens, Turns: turns}
 }
 
-// llmUsageSince returns the task's spend on rows written after sinceID.
-func (e *Engine) llmUsageSince(taskID string, sinceID int64) agent.Spend {
+// llmUsageSnapshot returns the task's lifetime spend and spend after sinceID in
+// one query so budgetTick avoids two round-trips per tick.
+func (e *Engine) llmUsageSnapshot(taskID string, sinceID int64) (total, since agent.Spend) {
 	pg := e.pg()
 	if pg == nil {
-		return agent.Spend{}
+		return agent.Spend{}, agent.Spend{}
 	}
-	var tokens, turns int64
-	if err := pg.QueryRow(`SELECT COALESCE(SUM(input_tokens+output_tokens),0), COUNT(*) FROM llm_usage WHERE task_id=$1 AND id>$2`, taskID, sinceID).
-		Scan(&tokens, &turns); err != nil {
-		return agent.Spend{}
+	if err := pg.QueryRow(`SELECT
+		COALESCE(SUM(input_tokens+output_tokens),0),
+		COUNT(*),
+		COALESCE(SUM(CASE WHEN id>$2 THEN input_tokens+output_tokens ELSE 0 END),0),
+		COUNT(*) FILTER (WHERE id>$2)
+		FROM llm_usage WHERE task_id=$1`, taskID, sinceID).
+		Scan(&total.Tokens, &total.Turns, &since.Tokens, &since.Turns); err != nil {
+		return agent.Spend{}, agent.Spend{}
 	}
-	return agent.Spend{Tokens: tokens, Turns: turns}
+	return total, since
 }
 
 // llmUsageMaxID is the intent run's baseline: rows after it belong to this run.
@@ -1335,28 +1340,37 @@ func (e *Engine) llmUsageMaxID(taskID string) int64 {
 	return id
 }
 
-// budgetTick syncs the task ledger and the run meter from llm_usage, then
-// cancels the run with a named cause once either ceiling is reached.
-func (e *Engine) budgetTick(taskID string, ledger *agent.BudgetLedger, meter *agent.IntentMeter, since int64, cancel context.CancelCauseFunc) {
-	ledger.SyncSpent(e.llmUsageTotal(taskID))
-	meter.SetSpent(e.llmUsageSince(taskID, since))
+func checkBudgetCancel(ledger *agent.BudgetLedger, meter *agent.IntentMeter, cancel context.CancelCauseFunc) bool {
 	if ledger.State().HardExhausted {
 		cancel(agent.AbortTaskBudgetExhausted)
-		return
+		return true
 	}
 	if meter.Exhausted() {
 		cancel(agent.AbortIntentBudgetExhausted)
+		return true
 	}
+	return false
 }
 
-// startIntentBudgetWatch polls the task's metered spend and cancels the run with
-// a named cause once the intent's effective budget (or the task's lifetime
-// budget) is exhausted. The returned stop function ends the watcher.
+// budgetTick syncs the task ledger and the run meter from llm_usage, then
+// cancels the run with a named cause once either ceiling is reached.
+func (e *Engine) budgetTick(taskID string, ledger *agent.BudgetLedger, meter *agent.IntentMeter, since int64, cancel context.CancelCauseFunc) {
+	total, sinceSpend := e.llmUsageSnapshot(taskID, since)
+	ledger.SyncSpent(total)
+	meter.SetSpent(sinceSpend)
+	checkBudgetCancel(ledger, meter, cancel)
+}
+
+// startIntentBudgetWatch watches the task's in-memory BudgetLedger updates for
+// instant exhaustion cancellation, backed by a low-frequency llm_usage fallback
+// poll. The returned stop function ends the watcher.
 func (e *Engine) startIntentBudgetWatch(ctx context.Context, taskID string, ledger *agent.BudgetLedger, meter *agent.IntentMeter, cancel context.CancelCauseFunc) func() {
 	done := make(chan struct{})
 	since := e.llmUsageMaxID(taskID)
+	watchCh, unwatch := ledger.Watch()
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		defer unwatch()
+		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
@@ -1364,9 +1378,11 @@ func (e *Engine) startIntentBudgetWatch(ctx context.Context, taskID string, ledg
 				return
 			case <-done:
 				return
+			case <-watchCh:
+				checkBudgetCancel(ledger, meter, cancel)
 			case <-ticker.C:
+				e.budgetTick(taskID, ledger, meter, since, cancel)
 			}
-			e.budgetTick(taskID, ledger, meter, since, cancel)
 		}
 	}()
 	return func() { close(done) }

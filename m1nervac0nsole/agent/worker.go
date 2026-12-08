@@ -15,10 +15,8 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/execbox"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/llmrec"
-	"github.com/structuredstanza/norma/agentcore"
 	"github.com/structuredstanza/norma/harness"
 	"github.com/structuredstanza/norma/llm"
-	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
 	"github.com/structuredstanza/norma/transcript"
 )
@@ -468,18 +466,24 @@ func (w *Worker) ExecuteOutcome(ctx context.Context, name string, taskID int64, 
 	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, "", "")
 }
 
-// ExecuteWithMessage runs the next turn in the same intent conversation with a
-// human-authored message. The HTTP handler does not edit the transcript;
-// agentcore records the message as a normal user turn when this Worker starts.
-// This keeps Worker continuation identical to the regular agent chat flow.
-func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
-	out, err := w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
-	return harness.TerminalReason(out.TerminalReason), out.Writes, err
-}
-
 // ExecuteWithMessageOutcome continues an intent conversation with a human-authored message and returns structured outcome metadata.
 func (w *Worker) ExecuteWithMessageOutcome(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (IntentOutcome, error) {
 	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
+}
+
+func buildWorkerSystem(proxyAddr, proxyCACert, workDir, noiseBlock, constraints string, def DeferredInfo, lessonsBlock, runDir string, intent *db.Node, memoryBlock string) ([]string, int) {
+	staticPrefix := workerStaticSystem(proxyAddr, proxyCACert, workDir) + noiseBlock
+	if constraints != "" {
+		staticPrefix += constraints // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
+	}
+	system, boundary := deferredSystem(staticPrefix, def)
+	// Place lessonsBlock after DynamicBoundary because frameLessonsBlock generates a
+	// fresh per-run nonce; keeping it in dynamicTail preserves the static system
+	// prefix cache across worker runs.
+	dynamicTail := frameLessonsBlock(lessonsBlock) + workerArtifactSpec(runDir) + renderIntentTask(intent, frameMemoryBlock(memoryBlock))
+	dynamicTail += "\n\nBegin the intent above: do only it, produce only facts, assets and findings, and stop when done."
+	system = append(system, dynamicTail)
+	return system, boundary
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (IntentOutcome, error) {
@@ -542,15 +546,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	staticPrefix := workerStaticSystem(w.proxyAddr, w.proxyCACert, w.workDir) + w.noiseBlock + frameLessonsBlock(w.lessonsBlock)
+	constraints := ""
 	if w.wantConstraints() {
-		staticPrefix += constraintBlock(ts) // Operation constraints (if any) are injected into the system prompt, and the worker strictly complies with them during execution
+		constraints = constraintBlock(ts)
 	}
-	system, _ := deferredSystem(staticPrefix, def)
-	boundary := len(system)
-	dynamicTail := workerArtifactSpec(runDir) + renderIntentTask(intent, frameMemoryBlock(reflectionsBlock(ctx, w.reflections)))
-	dynamicTail += "\n\nBegin the intent above: do only it, produce only facts, assets and findings, and stop when done."
-	system = append(system, dynamicTail)
+	system, boundary := buildWorkerSystem(w.proxyAddr, w.proxyCACert, w.workDir, w.noiseBlock, constraints, def, w.lessonsBlock, runDir, intent, reflectionsBlock(ctx, w.reflections))
 	// The task-level deadline (injected via ctx) clamps this run's wall-clock budget and determines the wrap-up wording (see taskclock.go).
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
@@ -558,60 +558,31 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped, tools...)
 	}
-	// The gateway accepts no anonymous request, so both the Bash env and WebFetch
-	// carry this run's session credential, never the bare address.
-	proxy := runProxyURL(ctx, w.proxyAddr)
-	opts := agentcore.Options{
-		Provider:        w.prov,
+	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	opts := baseAgentOptions(baseAgentSpec{
+		Provider:        WithIntentBudget(w.prov, IntentMeterFrom(ctx)),
 		SystemPrompt:    system,
 		DynamicBoundary: boundary,
 		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		// WebFetch goes through the recording proxy, so its HTTP is traced just like curl's; loading the proxy CA lets HTTPS certificates re-signed via MITM
-		// The re-signed HTTPS certificate passes verification normally (rather than disabling verification). If proxy is empty, connect directly.
-		EnableWebFetch: true,
-		WebFetchProxy:  proxy,
-		WebFetchCACert: w.proxyCACert,
-		// Web search (optional). ddgs requires no key; brave-free requires BraveKey; tavily requires TavilyKey.
-		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic; if empty, connect directly.
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
-		// HTTP from Bash subcommands goes through the recording proxy by default, and trusts its CA (tools need no -x/-k).
-		BashEnv:    ProxyEnv(proxy, w.proxyCACert),
-		WorkingDir: runDir,
-		MaxTurns:   w.turnCap(ctx), // 0 = unlimited (configurable in agent management), clamped by the intent budget
-		// Wall-clock budget, checked at turn boundaries; never interrupts mid-turn. 0 = unlimited. When a task-level deadline exists, clamp to min(own budget,
-		// time remaining until the deadline), so this run naturally enters wrap-up when the task reaches its deadline (see taskclock.go).
-		MaxDuration: maxDur,
-		// When a budget is hit (turns OR duration), the SDK runs one wrap-up turn (Bash hidden) to write back the already-identified items and avoid a tail-off.
-		// When clamped (limited by the task deadline), use PromptByReason: a timeout means the task deadline was reached, so use the task-timeout wording;
-		// if the cause is steps, the step count within the clamped window was exhausted first, so fall back to the per-run wording. When not clamped, stay purely per-run.
-		Settlement: settle,
-		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
-		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
-		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // Session-level temporary to-do list (TodoWrite), for planning only; discarded on exit.
-		NonStreaming:  w.nonStreaming(),                       // When this profile selects non-streaming, call Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = no upper limit on sending; the server-side default decides
-		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
-		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
-	}
-	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
-		opts.Hooks = hooks
-	}
-	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
-		opts.Transcript = w.tx
-		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
-	}
+		Deferred:        def,
+		Proxy:           runProxyURL(ctx, w.proxyAddr),
+		ProxyCACert:     w.proxyCACert,
+		WebSearch:       w.webSearch,
+		WorkingDir:      runDir,
+		MaxTurns:        w.turnCap(ctx),
+		MaxDuration:     maxDur,
+		Window:          w.compactionWindow(),
+		Todos:           actool.NewTodoStore(),
+		Settlement:      settle,
+		Hooks:           hooks,
+		Transcript:      w.tx,
+		SessionID:       noaSession,
+		NonStreaming:    w.nonStreaming(),
+		MaxTokens:       w.maxTokens(),
+		NoaEnabled:      w.noaEnabledFn,
+		NoaArchiveRoot:  w.workDir,
+		NoaSessionID:    noaSession,
+	})
 	intentID := intent.ID
 	var resultSummary string
 	emitWrap := func(r db.Activity) {
@@ -628,9 +599,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 
-	// Experimental feature: when enabled, context compression is taken over by noa (archives are kept persistently under <workDir>/noa/<SessionID>).
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
-	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx, s := newSession(ctx, opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
 
@@ -672,7 +640,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		}
 	}
 	initialOverview := func() string {
-		overview := renderWorkerGraphOverview(tsx.graphOverviewData(), workerEnv)
+		overview := renderWorkerGraphOverview(tsx.workerGraphOverviewData(), workerEnv)
 		if assetsBlock != "" {
 			if strings.TrimSpace(overview) == "" {
 				overview = workerEnv.intro()

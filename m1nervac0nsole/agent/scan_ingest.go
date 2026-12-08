@@ -202,8 +202,7 @@ type nmapHost struct {
 		} `xml:"service"`
 	} `xml:"ports>port"`
 	OS []struct {
-		Name     string `xml:"name,attr"`
-		Accuracy string `xml:"accuracy,attr"`
+		Name string `xml:"name,attr"`
 	} `xml:"os>osmatch"`
 }
 

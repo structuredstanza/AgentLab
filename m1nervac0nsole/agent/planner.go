@@ -11,10 +11,8 @@ import (
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/db"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/guard"
 	"github.com/structuredstanza/AgentLab/m1nervac0nsole/intercept"
-	"github.com/structuredstanza/norma/agentcore"
 	"github.com/structuredstanza/norma/harness"
 	"github.com/structuredstanza/norma/llm"
-	"github.com/structuredstanza/norma/permission"
 	actool "github.com/structuredstanza/norma/tool"
 	"github.com/structuredstanza/norma/transcript"
 )
@@ -516,6 +514,21 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return body + untrustedDataRules + artifactSpec(workDir) + plannerMemoryGuidance + evidenceResearchGuidance + systemPromptGuidance
 }
 
+func buildPlannerSystem(goal, workDir, taskDir, constraints string, def DeferredInfo, lessonsBlock string) ([]string, int) {
+	sysBody := plannerSystem(goal, workDir, taskDir)
+	if constraints != "" {
+		sysBody += constraints // Operational constraints (if any) are injected into the system prompt to frame the exploration boundary
+	}
+	system, boundary := deferredSystem(sysBody, def)
+	// Place lessonsBlock after DynamicBoundary because frameLessonsBlock generates
+	// a fresh per-round nonce; keeping it in the dynamic tail preserves the static
+	// system prefix cache across consecutive planner rounds.
+	if lessons := frameLessonsBlock(lessonsBlock); lessons != "" {
+		system = append(system, lessons)
+	}
+	return system, boundary
+}
+
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
 // planner is the intent generator and was previously a black box). Returns whether
@@ -531,10 +544,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = intercept.WithTaskContext(ctx, fmt.Sprint(taskID), "planner", emit)
 	// cold-digest §2.3/§7: advance this task's planner-round counter, maintain the
 	// cold_since_round stamps, and (if a threshold is hit) kick off background
-	// compaction. Synchronous part is cheap (a few queries); the LLM compaction
-	// runs in a detached goroutine so it never adds latency to this round.
-	p.compactor.OnPlannerRound(ctx, ts)
+	// compaction. Synchronous part is cheap; the returned graph snapshot is reused
+	// by graphOverviewData below to avoid reloading nodes, edges, and digests.
+	snap := p.compactor.OnPlannerRoundSnapshot(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
+	tsx.setOverviewSnapshot(snap)
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
@@ -574,13 +588,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// The working directory for this task is <workDir>/tasks/<taskID>; create it first.
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	sysBody := plannerSystem(goal, p.workDir, taskDir) + frameLessonsBlock(p.lessonsBlock)
 	constraints := ""
 	if p.wantConstraints() {
 		constraints = constraintBlock(ts)
-		sysBody += constraints // Operational constraints (if any) are injected into the system prompt to frame the exploration boundary
 	}
-	system, boundary := deferredSystem(sysBody, def)
+	system, boundary := buildPlannerSystem(goal, p.workDir, taskDir, constraints, def, p.lessonsBlock)
 	// The planner has no wall-clock budget of its own; when a deadline is set, clamp MaxDuration to the remaining time so that the planning round in progress
 	// wraps up when the task reaches its deadline (on timeout, use the task-timeout wording; on step exhaustion, use the per-run wording).
 	// On the final timeout verdict round (tc.Final), the deadline has already passed; leave MaxDuration unbounded so turn-1 tools are not aborted at 1s.
@@ -593,58 +605,35 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.DeadlineUnix > 0 && !tc.Final {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
-	// The gateway accepts no anonymous request, so both the Bash env and WebFetch
-	// carry this run's session credential, never the bare address.
-	proxy := runProxyURL(ctx, p.proxyAddr)
-	opts := agentcore.Options{
-		Provider:        WithPlanningBudget(p.prov, budgetRoundFrom(ctx).Meter),
-		SystemPrompt:    system,
-		DynamicBoundary: boundary,
-		Tools:           tools,
-		DeferredTools:   def.Deferred,
-		UnlockSet:       def.Unlock,
-		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // Go through the recording proxy to leave a trace; load the proxy CA to verify the HTTPS certificates re-signed by MITM
-		WebFetchProxy:   proxy,
-		WebFetchCACert:  p.proxyCACert,
-		// Web search (optional). ddgs requires no key; brave-free requires BraveKey; tavily requires TavilyKey.
-		// WebSearchProxy is a standalone egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic; if empty, connect directly.
-		EnableWebSearch:       p.webSearch.Enabled,
-		WebSearchBackend:      p.webSearch.Backend,
-		BraveSearchAPIKey:     p.webSearch.BraveKey,
-		TavilySearchAPIKey:    p.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: p.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
-		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               ProxyEnv(proxy, p.proxyCACert), // Bash subcommands go through the proxy and trust the CA by default
-		WorkingDir:            taskDir,                        // Working directory for this task: <workDir>/tasks/<taskID>
-		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.turnCap(ctx), // 0 = unlimited (configurable in agent management), clamped by the round budget
-		MaxDuration:           maxDur,         // 0 = unlimited; when a deadline is set, = remaining time until the deadline
-		Compaction:            compactionConfig(p.compactionWindow()),
-		// Planning to-do items shared across wake-ups, so that the serial chain persists across rounds (the session is new, but the store is not).
-		Todos: p.todoFor(ts.ID()),
-		// When the step budget for this round is hit, the SDK runs a wrap-up: it settles the conclusions already reached this round (dispatching add_intent where due, recording prove_goal where provable, and logging the serial chain via TodoWrite), rather than stopping to plan — the planner will still be woken repeatedly afterward.
-		// When clamped (constrained by the task deadline), PromptByReason is used instead (see wrapupSettlementForTask).
-		Settlement:   settle,
-		NonStreaming: p.nonStreaming(), // When this profile selects non-streaming, call Provider.Complete
-		MaxTokens:    p.maxTokens(),    // 0 = no upper limit on sending; the server-side default decides
-		// On by default; the untrusted_boundary setting opts out: nonce-frame tool output as untrusted data.
-		UntrustedOutputBoundary: untrustedBoundaryEnabled(),
-	}
 	var plannerHooks harness.HookRunner
 	if p.guard != nil {
 		plannerHooks = p.guard.Hooks()
 	}
-	opts.Hooks = WrapPlannerBudgetHooks(plannerHooks, budgetRoundFrom(ctx))
-	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
-		opts.Transcript = p.tx
-		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
-	}
-	// Experimental feature: when enabled, context compression is taken over by noa (archives are kept persistently under <workDir>/noa/<SessionID>).
 	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
-	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
+	opts := baseAgentOptions(baseAgentSpec{
+		Provider:        WithPlanningBudget(p.prov, budgetRoundFrom(ctx).Meter),
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		Deferred:        def,
+		Proxy:           runProxyURL(ctx, p.proxyAddr),
+		ProxyCACert:     p.proxyCACert,
+		WebSearch:       p.webSearch,
+		WorkingDir:      taskDir,
+		MaxTurns:        p.turnCap(ctx),
+		MaxDuration:     maxDur,
+		Window:          p.compactionWindow(),
+		Todos:           p.todoFor(ts.ID()),
+		Settlement:      settle,
+		Hooks:           WrapPlannerBudgetHooks(plannerHooks, budgetRoundFrom(ctx)),
+		Transcript:      p.tx,
+		SessionID:       fmt.Sprintf("exp%d-planner", ts.ID()),
+		NonStreaming:    p.nonStreaming(),
+		MaxTokens:       p.maxTokens(),
+		NoaEnabled:      p.noaEnabledFn,
+		NoaArchiveRoot:  p.workDir,
+		NoaSessionID:    noaSession,
+	})
 	// The situation (the just-completed intent plus the full graph) is now assembled into this round's user input (see input below). The user message also contains
 	// Instructions + cross-wakeup todo list (the todo is the model's own planning notes; it is regenerable, so placing it in the user message is fine).
 	// The opening depends on whether this round has concrete changes: if so, point to the [Actual changes] block below; if not

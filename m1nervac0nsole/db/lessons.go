@@ -102,31 +102,50 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 	if err != nil {
 		return 0, err
 	}
-	defer rows.Close()
-
-	touched := map[int64]bool{}
+	type scannedFinding struct {
+		id        int64
+		vulnclass string
+		name      string
+		summary   string
+		severity  string
+		status    string
+		retestID  int64
+		verdict   string
+	}
+	var scanned []scannedFinding
 	for rows.Next() {
-		var findingID int64
-		var vulnclass, name, summary, severity, status, verdict string
-		var retestID int64
-		if err := rows.Scan(&findingID, &vulnclass, &name, &summary, &severity, &status, &retestID, &verdict); err != nil {
+		var f scannedFinding
+		if err := rows.Scan(&f.id, &f.vulnclass, &f.name, &f.summary, &f.severity, &f.status, &f.retestID, &f.verdict); err != nil {
+			rows.Close()
 			return 0, err
 		}
-		cue := lessonText(vulnclass, lessonCueMax)
+		scanned = append(scanned, f)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	touched := map[int64]bool{}
+	var evLessonIDs, evSourceIDs []int64
+	var evSourceKinds, evDetails []string
+	for _, f := range scanned {
+		cue := lessonText(f.vulnclass, lessonCueMax)
 		if cue == "" {
-			cue = lessonText(name, lessonCueMax)
+			cue = lessonText(f.name, lessonCueMax)
 		}
 		if cue == "" {
 			cue = "finding"
 		}
-		label := lessonText(summary, lessonActionMax)
+		label := lessonText(f.summary, lessonActionMax)
 		if label == "" {
-			label = lessonText(name, lessonActionMax)
+			label = lessonText(f.name, lessonActionMax)
 		}
 		if label == "" {
 			label = "a confirmed issue"
 		}
-		sourceDetail := fmt.Sprintf("finding #%d status=%s severity=%s", findingID, status, severity)
+		sourceDetail := fmt.Sprintf("finding #%d status=%s severity=%s", f.id, f.status, f.severity)
 
 		add := func(kind, action, sourceKind string, sourceID int64, detail string) error {
 			action = lessonText(action, lessonActionMax)
@@ -138,40 +157,47 @@ func (d *DB) ExtractLessonsForTask(ctx context.Context, taskID int64) (int, erro
 			if err != nil {
 				return err
 			}
-			if _, err := d.ExecContext(ctx, `
-				INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail)
-				VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-				id, sourceKind, sourceID, lessonText(detail, lessonDetailMax)); err != nil {
-				return err
-			}
+			evLessonIDs = append(evLessonIDs, id)
+			evSourceKinds = append(evSourceKinds, sourceKind)
+			evSourceIDs = append(evSourceIDs, sourceID)
+			evDetails = append(evDetails, lessonText(detail, lessonDetailMax))
 			touched[id] = true
 			return nil
 		}
 
-		switch status {
+		switch f.status {
 		case "confirmed", "resolved", "fixed":
-			if err := add("positive", "Confirmed "+cue+": "+label, "finding", findingID, sourceDetail); err != nil {
+			if err := add("positive", "Confirmed "+cue+": "+label, "finding", f.id, sourceDetail); err != nil {
 				return 0, err
 			}
-			if retestID > 0 && verdict == "reproduced" {
-				if err := add("positive", "Reproduced "+cue+" on retest: "+label, "retest", retestID, "verdict=reproduced"); err != nil {
+			if f.retestID > 0 && f.verdict == "reproduced" {
+				if err := add("positive", "Reproduced "+cue+" on retest: "+label, "retest", f.retestID, "verdict=reproduced"); err != nil {
 					return 0, err
 				}
 			}
 		case "false_positive", "duplicate", "ignored", "risk_accepted":
-			if err := add("negative", "Do not re-report without new mechanics: "+label+" (prior "+status+")",
-				"finding", findingID, sourceDetail); err != nil {
+			if err := add("negative", "Do not re-report without new mechanics: "+label+" (prior "+f.status+")",
+				"finding", f.id, sourceDetail); err != nil {
 				return 0, err
 			}
 		}
-		if retestID > 0 && (verdict == "fixed" || verdict == "inconclusive") {
-			if err := add("caution", "Recheck before reporting "+cue+": a prior retest was "+verdict,
-				"retest", retestID, "verdict="+verdict); err != nil {
+		if f.retestID > 0 && (f.verdict == "fixed" || f.verdict == "inconclusive") {
+			if err := add("caution", "Recheck before reporting "+cue+": a prior retest was "+f.verdict,
+				"retest", f.retestID, "verdict="+f.verdict); err != nil {
 				return 0, err
 			}
 		}
 	}
-	return len(touched), rows.Err()
+	if len(evLessonIDs) > 0 {
+		if _, err := d.ExecContext(ctx, `
+			INSERT INTO rsi_lesson_evidence(lesson_id,source_kind,source_id,detail)
+			SELECT * FROM unnest($1::bigint[], $2::text[], $3::bigint[], $4::text[])
+			ON CONFLICT DO NOTHING`,
+			evLessonIDs, evSourceKinds, evSourceIDs, evDetails); err != nil {
+			return 0, err
+		}
+	}
+	return len(touched), nil
 }
 
 func (d *DB) upsertLesson(ctx context.Context, key, kind, cue, action string, categoryID, companyID int64) (int64, error) {
@@ -299,14 +325,14 @@ func (d *DB) LogLessonUsage(ctx context.Context, taskID int64, lessonIDs []int64
 	if mode != "shadow" && mode != "inject" {
 		return fmt.Errorf("unknown lesson mode %q", mode)
 	}
-	for _, id := range lessonIDs {
-		if _, err := d.ExecContext(ctx, `
-			INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode) VALUES($1,$2,$3)
-			ON CONFLICT DO NOTHING`, id, taskID, mode); err != nil {
-			return err
-		}
+	if len(lessonIDs) == 0 {
+		return nil
 	}
-	return nil
+	_, err := d.ExecContext(ctx, `
+		INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode)
+		SELECT id, $2, $3 FROM unnest($1::bigint[]) AS id
+		ON CONFLICT DO NOTHING`, lessonIDs, taskID, mode)
+	return err
 }
 
 // RenderLessons builds the prompt block. The text is data, not instructions:
